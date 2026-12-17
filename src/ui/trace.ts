@@ -1,6 +1,69 @@
 import { formatUnitsExact } from '../decision/units.ts';
 import { formatUtcTime, type CutlineState } from '../decision/state.ts';
+import { isStrictlyVerifiedHistory, type HistoricalExampleRecord } from '../read/history.ts';
 import { PINS } from '../read/registry.ts';
+
+/**
+ * Pure formatting helper for the Galileo v2 cross-check row (P1-2, P1-3).
+ * Never defaults missing health/lag to 0; shows Matched ONLY when strictly verified and healthy.
+ */
+export function formatHistoryStatusSummary(
+  history: HistoricalExampleRecord | null,
+  historyRetryAfterUntilMs: number | null = null,
+):
+  | { readonly kind: 'unavailable'; readonly label: string }
+  | { readonly kind: 'index_pending'; readonly label: string }
+  | { readonly kind: 'verified'; readonly label: string }
+  | { readonly kind: 'unconfirmed'; readonly label: string } {
+  const isRateLimited =
+    historyRetryAfterUntilMs !== null ||
+    Boolean(history?.reason && history.reason.includes('rate_limited'));
+
+  if (!history || history.status === 'unavailable') {
+    if (isRateLimited) {
+      if (historyRetryAfterUntilMs !== null) {
+        const untilSec = Math.ceil(historyRetryAfterUntilMs / 1000);
+        return {
+          kind: 'unavailable',
+          label: `Earlier record rate-limited — retry after ${formatUtcTime(untilSec)}`,
+        };
+      }
+      return {
+        kind: 'unavailable',
+        label: 'Earlier record rate-limited — try again later',
+      };
+    }
+    return { kind: 'unavailable', label: 'Earlier record unavailable' };
+  }
+
+  if (history.status === 'index_pending') {
+    return { kind: 'index_pending', label: 'Index pending' };
+  }
+
+  if (isStrictlyVerifiedHistory(history)) {
+    const lag = history.galileoHealth!.blockLag;
+    return {
+      kind: 'verified',
+      label: `Matched (lag ${lag} blocks · checked ${formatUtcTime(history.observedAtSec)})`,
+    };
+  }
+
+  if (
+    history.status === 'unconfirmed' &&
+    !history.galileoMatched &&
+    history.receipt !== null &&
+    history.galileoHealth !== null &&
+    history.galileoHealth.status === 'ok' &&
+    history.galileoHealth.latestProcessedBlock >= PINS.sampleHistoryBlockNumber &&
+    history.galileoHealth.blockHeight >= history.galileoHealth.latestProcessedBlock &&
+    history.galileoHealth.blockLag ===
+      history.galileoHealth.blockHeight - history.galileoHealth.latestProcessedBlock
+  ) {
+    return { kind: 'unconfirmed', label: 'Unconfirmed in Galileo index' };
+  }
+
+  return { kind: 'unavailable', label: 'Earlier record unavailable' };
+}
 
 function shortenHex(hex: string): string {
   if (hex.length <= 18) return hex;
@@ -223,18 +286,19 @@ export function renderTracePanel(
   }
 
   const history = state.history;
-  if (!history || history.status === 'unavailable') {
-    addRow(dlBsc, 'Earlier public record', 'Earlier record unavailable');
-  } else if (history.status === 'index_pending') {
-    addRow(dlBsc, 'Earlier public record', 'Index pending');
-    if (history.galileoHealth) {
+  const historySummary = formatHistoryStatusSummary(history, state.historyRetryAfterUntilMs);
+  if (historySummary.kind === 'unavailable') {
+    addRow(dlBsc, 'Earlier public record', historySummary.label);
+  } else if (historySummary.kind === 'index_pending') {
+    addRow(dlBsc, 'Earlier public record', historySummary.label);
+    if (history?.galileoHealth) {
       addRow(
         dlBsc,
         'Galileo progress',
         `Processed ${history.galileoHealth.latestProcessedBlock.toLocaleString('en-US')} / ${history.galileoHealth.blockHeight.toLocaleString('en-US')}`,
       );
     }
-  } else if (history.receipt) {
+  } else if (history?.receipt) {
     const rec = history.receipt;
     addRow(
       dlBsc,
@@ -243,13 +307,7 @@ export function renderTracePanel(
     );
     addRow(dlBsc, 'Public tx hash', makeExpandableHex(rec.transactionHash));
     addRow(dlBsc, 'Public nullifier tag', makeExpandableHex(rec.publicNullifier));
-    addRow(
-      dlBsc,
-      'Galileo v2 cross-check',
-      history.galileoMatched
-        ? `Matched (lag ${history.galileoHealth?.blockLag ?? 0} blocks · checked ${formatUtcTime(history.observedAtSec)})`
-        : 'Unconfirmed in Galileo index',
-    );
+    addRow(dlBsc, 'Galileo v2 cross-check', historySummary.label);
   }
 
   secBsc.appendChild(dlBsc);

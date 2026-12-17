@@ -7,6 +7,7 @@ import {
   applyTimingTick,
   createInitialState,
   deriveDecisionView,
+  formatMetaLine,
   startNewGeneration,
   type PublicBscSummary,
   type PublicBuildSummary,
@@ -501,13 +502,18 @@ describe('Config projection, quote & router verification, timing & generations (
     st = applyTimingTick(st, wall0 + 54_000, mono0 + 54_000);
     assert.equal(st.phase, 'comparable');
 
-    // At +55s (5s remaining): refresh_required
+    // At +55s (5s remaining): refresh_required — meta line shows Expires, NOT Expired (P2-1)
     st = applyTimingTick(st, wall0 + 55_000, mono0 + 55_000);
     assert.equal(st.phase, 'refresh_required');
+    const metaAt55 = formatMetaLine(st, wall0 + 55_000, mono0 + 55_000);
+    assert.ok(metaAt55.includes('Expires '), metaAt55);
+    assert.equal(metaAt55.includes('Expired'), false, metaAt55);
 
-    // At +60s (0s remaining): quote_expired
+    // At +60s (0s remaining): quote_expired — meta line now shows Expired
     st = applyTimingTick(st, wall0 + 60_000, mono0 + 60_000);
     assert.equal(st.phase, 'quote_expired');
+    const metaAt60 = formatMetaLine(st, wall0 + 60_000, mono0 + 60_000);
+    assert.ok(metaAt60.includes('Expired '), metaAt60);
   });
 
   it('T31: Backward wall-clock jump does not resurrect expiry; >15s block drift holds as check_device_time; >60s H staleness expires', () => {

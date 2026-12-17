@@ -6,25 +6,34 @@ import { dirname, resolve } from 'node:path';
 import { fetchBscLiveState, parseBscPinnedBatchResults, parseRelayBscStatePayload } from '../../src/read/bsc.ts';
 import {
   fetchHistoricalExample,
+  fetchRelayHistoryWithWire,
+  isStrictlyVerifiedHistory,
   parseRelayHistoryPayload,
+  runWithHistoryTimeout,
   verifyFixedHistoricalReceipt,
   verifyGalileoHealth,
   verifyGalileoNullifyingResponse,
+  type HistoricalExampleRecord,
 } from '../../src/read/history.ts';
 import { PINS, buildFixedQuoteUrl, projectBscConfiguration, verifyQuoteResponse } from '../../src/read/registry.ts';
 import { ReadWireClient, BYTE_LIMITS, parseRetryAfterSeconds } from '../../src/read/wire.ts';
 import { buildSampleSwapLocally } from '../../src/build/route.ts';
 import { handleReadonlyRelayRequest } from '../../edge/readonly.ts';
+import { toHex } from '@anomaorg/anoma-app-sdk/primitives';
+import { formatHistoryStatusSummary } from '../../src/ui/trace.ts';
 import {
   applyBscAndQuote,
   applyBuildSuccess,
   applyGenerationFailure,
+  applyHistoryResult,
   applyTimingTick,
   createInitialState,
   deriveDecisionView,
   editTargetText,
+  formatMetaLine,
   resetTargetToSample,
   setTargetAtomic,
+  shouldSkipHistoryFetch,
   startNewGeneration,
   undoTarget,
   type PublicBscSummary,
@@ -35,6 +44,10 @@ import {
   Q1_BEBOP_AMOUNT,
   Q1_EXPIRY_SEC,
   Q1_RECEIVED_SEC,
+  Q2_BEBOP_AMOUNT,
+  Q2_EXPIRY_SEC,
+  Q2_RECEIVED_SEC,
+  encodeSyntheticBebopSwapData,
   installOfflineWasmOnlyFetch,
   makeSyntheticBinding,
   makeSyntheticBscPinnedBatch,
@@ -657,12 +670,16 @@ describe('BSC state, historical isolation, transport/relay, privacy & a11y (T46â
   });
 
   it('T58: 100 target edits/moves/undos make 0 network/worker calls; two full sessions with different T emit byte-identical requests', async () => {
-    const wall = Q1_RECEIVED_SEC * 1000;
+    const wall1 = Q1_RECEIVED_SEC * 1000;
+    const wall2 = Q2_RECEIVED_SEC * 1000;
+    const fxHist = makeSyntheticHistoricalFixtures();
 
-    async function runRecordedSession(targetText: string) {
-      const recorded: Array<{ url: string; method: string; body: string | null }> = [];
+    async function runTwoGenRecordedSession(targetText: string) {
+      const outboundRequests: Array<{ url: string; method: string; body: string | null }> = [];
+      const workerMessages: Array<{ worker: 'network' | 'arm'; payload: unknown }> = [];
+
       const wire = new ReadWireClient(async (url, init) => {
-        recorded.push({
+        outboundRequests.push({
           url,
           method: init?.method ?? 'GET',
           body: init?.body ? String(init.body) : null,
@@ -679,7 +696,29 @@ describe('BSC state, historical isolation, transport/relay, privacy & a11y (T46â
             headers: { 'Content-Type': 'application/json' },
           });
         }
+        if (url.includes('/health')) {
+          return new Response(JSON.stringify(fxHist.galileoHealth), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        if (url.includes('/nullifying-transactions')) {
+          return new Response(JSON.stringify(fxHist.galileoNullifiers), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
         const reqs = JSON.parse(String(init?.body)) as Array<{ id: number }>;
+        if (reqs.some((r) => r.id === 101)) {
+          return new Response(
+            JSON.stringify([
+              { jsonrpc: '2.0', id: 101, result: '0x38' },
+              { jsonrpc: '2.0', id: 102, result: fxHist.receipt },
+              { jsonrpc: '2.0', id: 103, result: fxHist.block },
+            ]),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
         if (reqs.some((r) => r.id === 1)) {
           return new Response(
             JSON.stringify([
@@ -701,81 +740,133 @@ describe('BSC state, historical isolation, transport/relay, privacy & a11y (T46â
         });
       });
 
-      const cfgRes = await wire.requestJson({
-        url: 'https://pay.v2.prod.heliax.app/configuration/all',
-        method: 'GET',
-        maxBytes: BYTE_LIMITS.config,
-      });
-      assert.equal(cfgRes.ok, true);
-      const bscRes = await fetchBscLiveState(wire);
-      assert.equal(bscRes.ok, true);
-      const qRes = await wire.requestJson({
-        url: buildFixedQuoteUrl('spyb'),
-        method: 'GET',
-        maxBytes: BYTE_LIMITS.quote,
-      });
-      assert.equal(qRes.ok, true);
+      const runGenerationReads = async (
+        st: ReturnType<typeof createInitialState>,
+        wallMs: number,
+        monoMs: number,
+        receivedSec: number,
+        expirySec: number,
+        amount: bigint,
+      ) => {
+        const skipHistory = shouldSkipHistoryFetch(st, wallMs);
+        workerMessages.push({ worker: 'arm', payload: { type: 'warmup' } });
+        workerMessages.push({ worker: 'arm', payload: { type: 'attach_channel', generation: st.generation } });
+        workerMessages.push({
+          worker: 'network',
+          payload: {
+            type: 'start',
+            generation: st.generation,
+            route: st.route,
+            transportMode: 'direct',
+            skipHistory,
+          },
+        });
 
-      let st = startNewGeneration(createInitialState('spyb'), 'spyb');
-      const binding = makeSyntheticBinding({ generation: st.generation });
-      const bsc: PublicBscSummary = {
-        ...bscRes.state,
-        observedWallMs: wall,
-        observedMonoMs: 1000,
+        const cfgRes = await wire.requestJson({
+          url: 'https://pay.v2.prod.heliax.app/configuration/all',
+          method: 'GET',
+          maxBytes: BYTE_LIMITS.config,
+        });
+        assert.equal(cfgRes.ok, true);
+        const bscRes = await fetchBscLiveState(wire);
+        assert.equal(bscRes.ok, true);
+        const qRes = await wire.requestJson({
+          url: buildFixedQuoteUrl('spyb'),
+          method: 'GET',
+          maxBytes: BYTE_LIMITS.quote,
+        });
+        assert.equal(qRes.ok, true);
+        const histRes = await fetchHistoricalExample(wire, { nowSec: () => receivedSec });
+        assert.equal(histRes.status, 'verified');
+
+        const binding = makeSyntheticBinding({ generation: st.generation, minBuyAmount: amount, expirySec });
+        const bsc: PublicBscSummary = {
+          ...bscRes.state,
+          blockTimestampSec: receivedSec - 1,
+          observedAtSec: receivedSec,
+          observedWallMs: wallMs,
+          observedMonoMs: monoMs,
+        };
+        const quote: PublicQuoteSummary = {
+          route: 'spyb',
+          pairLabel: '10 USDT â†’ SPYB',
+          sellSymbol: 'USDT',
+          buySymbol: 'SPYB',
+          sellAmount: PINS.fixedSellAmount,
+          buyAmount: amount,
+          minBuyAmount: amount,
+          provider: 'bebop',
+          receivedAtSec: receivedSec,
+          expirySec,
+          receivedWallMs: wallMs,
+          receivedMonoMs: monoMs,
+          transportMode: 'direct',
+          hooksCount: 1,
+          binding,
+          fyndReference: null,
+        };
+        const build: PublicBuildSummary = {
+          outputM: amount,
+          consumedCount: 3,
+          createdCount: 2,
+          ownedPersistentBCount: 1,
+          callCount: 3,
+          checksPassed: true,
+          binding,
+          feesExcluded: true,
+          sampleOnly: true,
+          noOrderSent: true,
+          steps: [
+            { id: 'CU1', title: 'Unwrap', detail: '' },
+            { id: 'CU2', title: 'Public trade', detail: '' },
+            { id: 'CU3', title: 'Wrap', detail: '' },
+          ],
+        };
+        let next = applyBscAndQuote(st, st.generation, bsc, quote, wallMs, monoMs);
+        next = applyBuildSuccess(next, next.generation, build, wallMs, monoMs);
+        next = applyHistoryResult(next, next.generation, histRes, wallMs);
+        return next;
       };
-      const quote: PublicQuoteSummary = {
-        route: 'spyb',
-        pairLabel: '10 USDT â†’ SPYB',
-        sellSymbol: 'USDT',
-        buySymbol: 'SPYB',
-        sellAmount: PINS.fixedSellAmount,
-        buyAmount: Q1_BEBOP_AMOUNT,
-        minBuyAmount: Q1_BEBOP_AMOUNT,
-        provider: 'bebop',
-        receivedAtSec: Q1_RECEIVED_SEC,
-        expirySec: Q1_EXPIRY_SEC,
-        receivedWallMs: wall,
-        receivedMonoMs: 1000,
-        transportMode: 'direct',
-        hooksCount: 1,
-        binding,
-        fyndReference: null,
-      };
-      const build: PublicBuildSummary = {
-        outputM: Q1_BEBOP_AMOUNT,
-        consumedCount: 3,
-        createdCount: 2,
-        ownedPersistentBCount: 1,
-        callCount: 3,
-        checksPassed: true,
-        binding,
-        feesExcluded: true,
-        sampleOnly: true,
-        noOrderSent: true,
-        steps: [
-          { id: 'CU1', title: 'Unwrap', detail: '' },
-          { id: 'CU2', title: 'Public trade', detail: '' },
-          { id: 'CU3', title: 'Wrap', detail: '' },
-        ],
-      };
-      st = applyBscAndQuote(st, st.generation, bsc, quote, wall, 1000);
-      st = applyBuildSuccess(st, st.generation, build, wall, 1000);
+
+      // Generation 1
+      let st = startNewGeneration(createInitialState('spyb'), 'spyb', { wallNowMs: wall1 });
+      st = await runGenerationReads(st, wall1, 1000, Q1_RECEIVED_SEC, Q1_EXPIRY_SEC, Q1_BEBOP_AMOUNT);
+
+      // Set/edit distinct T AND run 100 local edits/moves/undos/resets BEFORE Refresh quote (0 network & 0 worker calls)
+      const reqCountBeforeEdits = outboundRequests.length;
+      const msgCountBeforeEdits = workerMessages.length;
+      for (let i = 0; i < 100; i++) {
+        if (i % 4 === 0) st = editTargetText(st, `0.0139${i % 10}`);
+        else if (i % 4 === 1) st = setTargetAtomic(st, Q1_BEBOP_AMOUNT + BigInt(i - 50));
+        else if (i % 4 === 2) st = undoTarget(st);
+        else st = resetTargetToSample(st);
+      }
       st = editTargetText(st, targetText);
-      return { recorded, st };
+      assert.equal(outboundRequests.length, reqCountBeforeEdits);
+      assert.equal(workerMessages.length, msgCountBeforeEdits);
+
+      // Generation 2 (Refresh quote) WITH distinct T already set in state
+      st = startNewGeneration(st, 'spyb', { wallNowMs: wall2 });
+      st = await runGenerationReads(st, wall2, 2000, Q2_RECEIVED_SEC, Q2_EXPIRY_SEC, Q2_BEBOP_AMOUNT);
+      return { outboundRequests, workerMessages, st };
     }
 
-    const sessionA = await runRecordedSession('0.013999999999999999');
-    const sessionB = await runRecordedSession('0.013800000000000001');
-    assert.deepEqual(sessionA.recorded, sessionB.recorded);
+    const sessionA = await runTwoGenRecordedSession('0.013999999999999999');
+    const sessionB = await runTwoGenRecordedSession('0.013800000000000001');
 
-    // 100 local edits/moves/undos/resets â€” globalThis.fetch throws on any outbound HTTP call
-    let st = sessionA.st;
-    for (let i = 0; i < 100; i++) {
-      if (i % 4 === 0) st = editTargetText(st, `0.0139${i % 10}`);
-      else if (i % 4 === 1) st = setTargetAtomic(st, Q1_BEBOP_AMOUNT + BigInt(i - 50));
-      else if (i % 4 === 2) st = undoTarget(st);
-      else st = resetTargetToSample(st);
-    }
+    // Verify 2 full generations (each has config + 3 BSC RPC + quote + history RPC + Galileo health + Galileo tag = 8 calls -> 16 total)
+    assert.equal(sessionA.outboundRequests.length, 16);
+    assert.deepEqual(sessionA.outboundRequests, sessionB.outboundRequests);
+    assert.deepEqual(sessionA.workerMessages, sessionB.workerMessages);
+    assert.equal(deriveDecisionView(sessionA.st).comparison?.verdict, 'below');
+    assert.equal(deriveDecisionView(sessionB.st).comparison?.verdict, 'above');
+
+    const serializedA = JSON.stringify({
+      outbound: sessionA.outboundRequests,
+      worker: sessionA.workerMessages,
+    });
+    assert.equal(serializedA.includes('0.013999999999999999'), false);
+    assert.equal(serializedA.includes('0.013800000000000001'), false);
 
     const parsed = new URL(buildFixedQuoteUrl('spyb'));
     assert.deepEqual([...parsed.searchParams.keys()].sort(), [
@@ -788,51 +879,156 @@ describe('BSC state, historical isolation, transport/relay, privacy & a11y (T46â
 
   it('T59: Canary synthetic target, keyring keys, nullifierKey, and witness never leak into public summaries, URLs, or CSP headers (P1-6)', async () => {
     const canaryTarget = '0.013977777777777777';
-    let st = startNewGeneration(createInitialState('spyb'), 'spyb');
-    st = editTargetText(st, canaryTarget);
-
-    // Run real WASM build and verify PublicBuildSummary leaks ZERO private key / nullifierKey / witness / quoteId bytes
-    const cfg = projectBscConfiguration(makeSyntheticConfigAll(), 'spyb');
-    const q = verifyQuoteResponse(makeSyntheticQuoteResponse({ quoteId: 'CANARY-QUOTE-ID-999' }), 'spyb', Q1_RECEIVED_SEC);
-    assert.equal(cfg.ok && q.ok, true);
-    if (!cfg.ok || !q.ok) return;
+    const canaryQuoteId = 'CANARY-QUOTE-ID-999';
+    const canarySeedHex = '5a'.repeat(32);
     const canarySeed = new Uint8Array(32).fill(0x5a) as Uint8Array<ArrayBuffer>;
-    const built = await buildSampleSwapLocally({ config: cfg.config, quote: q.quote, seed: canarySeed });
-    assert.equal(built.ok, true);
-    if (!built.ok) return;
 
-    const r0 = built.artifacts.parameters.resources[0]!;
-    assert.ok('consumed' in r0);
-    const leakedSensitiveNeedles = [
-      canaryTarget,
-      '777777',
-      'CANARY-QUOTE-ID-999',
-      r0.consumed.nullifierKey,
-      r0.consumed.resource.randSeed,
-      q.quote.txData.slice(10, 42),
-    ];
-    const serializedPublicSummary = JSON.stringify(built.artifacts.summary, (_k, v) =>
-      typeof v === 'bigint' ? v.toString() : v,
-    );
-    const fixedUrl = buildFixedQuoteUrl('spyb');
-    for (const needle of leakedSensitiveNeedles) {
-      assert.equal(serializedPublicSummary.includes(needle), false, `PublicBuildSummary leaked sensitive value`);
-      assert.equal(fixedUrl.includes(needle), false, `Fixed URL leaked sensitive value`);
+    // Spy on console.* during entire run to assert zero console leaks
+    const consoleCalls: string[] = [];
+    const origConsole = {
+      log: console.log,
+      info: console.info,
+      debug: console.debug,
+      warn: console.warn,
+      error: console.error,
+    };
+    const spy = (...args: unknown[]) => {
+      consoleCalls.push(args.map((a) => String(a)).join(' '));
+    };
+    console.log = spy;
+    console.info = spy;
+    console.debug = spy;
+    console.warn = spy;
+    console.error = spy;
+
+    try {
+      let st = startNewGeneration(createInitialState('spyb'), 'spyb');
+      st = editTargetText(st, canaryTarget);
+
+      // Run real WASM build with canary seed & canary quoteId
+      const cfg = projectBscConfiguration(makeSyntheticConfigAll(), 'spyb');
+      const canaryTxData = encodeSyntheticBebopSwapData({
+        toAmount: Q1_BEBOP_AMOUNT,
+        toToken: PINS.spybAddress,
+        expirySec: Q1_EXPIRY_SEC,
+      });
+      const q = verifyQuoteResponse(
+        makeSyntheticQuoteResponse({ quoteId: canaryQuoteId, txData: canaryTxData }),
+        'spyb',
+        Q1_RECEIVED_SEC,
+      );
+      assert.equal(cfg.ok && q.ok, true);
+      if (!cfg.ok || !q.ok) return;
+
+      const built = await buildSampleSwapLocally({ config: cfg.config, quote: q.quote, seed: canarySeed });
+      assert.equal(built.ok, true);
+      if (!built.ok) return;
+
+      const r0 = built.artifacts.parameters.resources[0]!;
+      assert.ok('consumed' in r0);
+      const r2 = built.artifacts.parameters.resources[2]!;
+      assert.ok('consumed' in r2);
+      const witnessSerialized = JSON.stringify(built.artifacts.parameters.resources, (_k, v) =>
+        typeof v === 'bigint' ? v.toString() : v,
+      );
+      // Extract concrete witness substring (serialized generic call data base64)
+      const genericCallMatch = witnessSerialized.match(/"data":"([A-Za-z0-9+/=]{24,})"/);
+      assert.ok(genericCallMatch && genericCallMatch[1], 'Expected base64 witness call bytes');
+      const witnessCanaryChunk = genericCallMatch[1]!.slice(0, 32);
+
+      const kr = built.artifacts.keyring;
+      const sensitiveCanaries = [
+        canaryTarget,
+        '77777777',
+        canaryQuoteId,
+        canarySeedHex,
+        canarySeedHex.slice(0, 24),
+        toHex(kr.authorityKeyPair.privateKey).slice(2),
+        toHex(kr.authorityKeyPair.publicKey).slice(2),
+        toHex(kr.encryptionKeyPair.privateKey).slice(2),
+        toHex(kr.encryptionKeyPair.publicKey).slice(2),
+        toHex(kr.discoveryKeyPair.privateKey).slice(2),
+        toHex(kr.discoveryKeyPair.publicKey).slice(2),
+        toHex(kr.nullifierKeyPair.nk).slice(2),
+        toHex(kr.nullifierKeyPair.cnk).slice(2),
+        r0.consumed.nullifierKey,
+        r0.consumed.resource.randSeed,
+        witnessCanaryChunk,
+        q.quote.txData.slice(10, 42),
+      ].filter((s) => s.length >= 8);
+
+      // Also exercise error paths (bad quote + relay upstream error body with canary text)
+      const badQuoteErr = verifyQuoteResponse(
+        makeSyntheticQuoteResponse({ quoteId: canaryQuoteId, network: 'evil-chain' }),
+        'spyb',
+        Q1_RECEIVED_SEC,
+      );
+      assert.equal(badQuoteErr.ok, false);
+      const relayErrResp = await handleReadonlyRelayRequest(
+        new Request('https://cutline.example/read/config'),
+        {},
+        async () =>
+          new Response(`upstream crash ${canaryQuoteId} ${r0.consumed.nullifierKey} ${witnessCanaryChunk}`, {
+            status: 500,
+            headers: { 'Content-Type': 'text/plain' },
+          }),
+      );
+      const relayErrBody = await relayErrResp.text();
+
+      const serializedPublicSummary = JSON.stringify(built.artifacts.summary, (_k, v) =>
+        typeof v === 'bigint' ? v.toString() : v,
+      );
+      const serializedErrors = JSON.stringify({ badQuoteErr, relayErrBody });
+      const workerControlPayloads = JSON.stringify([
+        { type: 'warmup' },
+        { type: 'attach_channel', generation: st.generation },
+        { type: 'start', generation: st.generation, route: st.route, transportMode: 'direct', skipHistory: false },
+        { type: 'build_ok', generation: st.generation, summary: built.artifacts.summary },
+      ], (_k, v) => (typeof v === 'bigint' ? v.toString() : v));
+      const fixedUrl = buildFixedQuoteUrl('spyb');
+      const metaLine = formatMetaLine(st, Q1_RECEIVED_SEC * 1000, 1000);
+      const consoleDump = consoleCalls.join('\n');
+
+      for (const needle of sensitiveCanaries) {
+        assert.equal(serializedPublicSummary.includes(needle), false, `PublicBuildSummary leaked sensitive value`);
+        assert.equal(serializedErrors.includes(needle), false, `Error payload leaked sensitive value`);
+        assert.equal(workerControlPayloads.includes(needle), false, `Worker postMessage leaked sensitive value`);
+        assert.equal(fixedUrl.includes(needle), false, `Fixed URL leaked sensitive value`);
+        assert.equal(metaLine.includes(needle), false, `Meta line leaked sensitive value`);
+        assert.equal(consoleDump.includes(needle), false, `Console output leaked sensitive value`);
+      }
+      assert.equal(consoleCalls.length, 0, 'Expected zero console calls during build and validation');
+    } finally {
+      console.log = origConsole.log;
+      console.info = origConsole.info;
+      console.debug = origConsole.debug;
+      console.warn = origConsole.warn;
+      console.error = origConsole.error;
     }
 
-    // Verify production source contains zero localStorage/sessionStorage/cookie/console.log/POST transfer/analytics calls
+    // Verify ALL production source files contain zero localStorage/sessionStorage/cookie/console.log/POST transfer/analytics calls
     const filesToScan = [
       'src/main.ts',
+      'src/decision/state.ts',
+      'src/decision/units.ts',
       'src/ui/ruler.ts',
       'src/ui/trace.ts',
       'src/read/network.worker.ts',
+      'src/read/wire.ts',
+      'src/read/registry.ts',
+      'src/read/bsc.ts',
+      'src/read/history.ts',
       'src/build/arm.worker.ts',
+      'src/build/route.ts',
+      'src/build/invariants.ts',
+      'edge/readonly.ts',
       'public/_headers',
     ];
     for (const rel of filesToScan) {
       const content = readFileSync(resolve(REPO_ROOT, rel), 'utf8');
-      assert.equal(/localStorage|sessionStorage|document\.cookie|sendBeacon|\/transfer|withAuthorization/.test(content), false, `Forbidden API in ${rel}`);
-      assert.equal(/console\.(log|info|debug|warn|error)/.test(content), false, `Console leak in ${rel}`);
+      const codeOnly = content.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/gm, '');
+      assert.equal(/localStorage|sessionStorage|document\.cookie|sendBeacon|\/transfer|withAuthorization/.test(codeOnly), false, `Forbidden API in ${rel}`);
+      assert.equal(/console\.(log|info|debug|warn|error)/.test(codeOnly), false, `Console leak in ${rel}`);
     }
 
     // P1-6: Verify public/_headers under real host APPEND semantics gives EVERY route exactly 1 non-overlapping CSP header
@@ -868,6 +1064,317 @@ describe('BSC state, historical isolation, transport/relay, privacy & a11y (T46â
     assert.ok(netWorkerCsp[0]!.includes('https://pay.v2.prod.heliax.app'));
     assert.ok(armWorkerCsp[0]!.includes("'wasm-unsafe-eval'"));
     assert.equal(armWorkerCsp[0]!.includes("connect-src 'none'"), false);
+  });
+
+  it('P1-2: History 429 cooldown persists across Refresh quote for direct & relay without blocking main verdict, and detached history honors bounded timeout', async () => {
+    const wall0 = Q1_RECEIVED_SEC * 1000;
+    const mono0 = 1000;
+
+    // 1. Direct path: history RPC returns 429 with Retry-After: 7200
+    let directHistoryCalls = 0;
+    const directWire = new ReadWireClient(
+      async () => {
+        directHistoryCalls++;
+        return new Response('', { status: 429, headers: { 'Retry-After': '7200' } });
+      },
+      () => wall0,
+    );
+    const directHist = await fetchHistoricalExample(directWire, { nowSec: () => Q1_RECEIVED_SEC });
+    assert.equal(directHist.status, 'unavailable');
+    assert.equal(directHist.reason, 'rpc_rate_limited');
+    assert.equal(directHist.retryAfterSec, 7200);
+    assert.equal(directHistoryCalls, 1);
+
+    // Apply history 429 to state -> main verdict stays comparable and snapshot.retryAfterUntilMs stays null
+    let st = startNewGeneration(createInitialState('spyb'), 'spyb', { wallNowMs: wall0 });
+    st = applyHistoryResult(st, st.generation, directHist, wall0);
+    assert.equal(st.historyRetryAfterUntilMs, wall0 + 7_200_000);
+    assert.equal(st.snapshot.retryAfterUntilMs, null);
+
+    // Honest rate-limited notice in trace
+    const traceNotice = formatHistoryStatusSummary(st.history, st.historyRetryAfterUntilMs);
+    assert.equal(traceNotice.kind, 'unavailable');
+    assert.ok(traceNotice.label.includes('rate-limited'), traceNotice.label);
+
+    // Refresh quote 4,509ms later -> cooldown persists across new generation/worker and skips history fetch
+    const refreshWall = wall0 + 4_509;
+    st = startNewGeneration(st, 'spyb', { wallNowMs: refreshWall });
+    assert.equal(shouldSkipHistoryFetch(st, refreshWall), true);
+    assert.equal(st.historyRetryAfterUntilMs, wall0 + 7_200_000);
+    assert.equal(st.history?.reason, 'history_rate_limited');
+    assert.equal(st.history?.retryAfterSec, 7196);
+
+    // Main quote refresh is NOT blocked by history 429
+    const binding = makeSyntheticBinding({ generation: st.generation });
+    const bsc: PublicBscSummary = {
+      blockNumber: 139_908_258,
+      blockHash: '0x7b164e01e31253fe660a0cf21dd4f67c9d052f79b641f6efa4470132b7378858',
+      blockTimestampSec: Math.floor(refreshWall / 1000) - 1,
+      commitmentCount: 11_416n,
+      latestCommitmentTreeRoot: '0x4520a790be0388cf49e9b0e1c6e7050effc3c6cbd87ebbea373683897c7bc27a',
+      paused: false,
+      codeSizes: { protocolAdapter: 100, forwarder: 100, genericCallForwarder: 3829 },
+      observedAtSec: Math.floor(refreshWall / 1000),
+      observedWallMs: refreshWall,
+      observedMonoMs: mono0 + 4_509,
+    };
+    const quote: PublicQuoteSummary = {
+      route: 'spyb',
+      pairLabel: '10 USDT â†’ SPYB',
+      sellSymbol: 'USDT',
+      buySymbol: 'SPYB',
+      sellAmount: PINS.fixedSellAmount,
+      buyAmount: Q1_BEBOP_AMOUNT,
+      minBuyAmount: Q1_BEBOP_AMOUNT,
+      provider: 'bebop',
+      receivedAtSec: Math.floor(refreshWall / 1000),
+      expirySec: Math.floor(refreshWall / 1000) + 60,
+      receivedWallMs: refreshWall,
+      receivedMonoMs: mono0 + 4_509,
+      transportMode: 'direct',
+      hooksCount: 1,
+      binding: { ...binding, expirySec: Math.floor(refreshWall / 1000) + 60 },
+      fyndReference: null,
+    };
+    const build: PublicBuildSummary = {
+      outputM: Q1_BEBOP_AMOUNT,
+      consumedCount: 3,
+      createdCount: 2,
+      ownedPersistentBCount: 1,
+      callCount: 3,
+      checksPassed: true,
+      binding: quote.binding,
+      feesExcluded: true,
+      sampleOnly: true,
+      noOrderSent: true,
+      steps: [
+        { id: 'CU1', title: 'Unwrap', detail: '' },
+        { id: 'CU2', title: 'Public trade', detail: '' },
+        { id: 'CU3', title: 'Wrap', detail: '' },
+      ],
+    };
+    st = applyBscAndQuote(st, st.generation, bsc, quote, refreshWall, mono0 + 4_509);
+    st = applyBuildSuccess(st, st.generation, build, refreshWall, mono0 + 4_509);
+    assert.equal(st.phase, 'comparable');
+    assert.equal(deriveDecisionView(st).comparable, true);
+
+    // After 7200s elapse, applyTimingTick clears history cooldown
+    st = applyTimingTick(st, wall0 + 7_200_001, mono0 + 7_200_001);
+    assert.equal(st.historyRetryAfterUntilMs, null);
+    assert.equal(shouldSkipHistoryFetch(st, wall0 + 7_200_001), false);
+
+    // 2. Relay path: /read/history preserves full Retry-After on RPC 429 & Galileo 429, and fetchRelayHistoryWithWire preserves retryAfterSec
+    const relayRespRpc429 = await handleReadonlyRelayRequest(
+      new Request('https://cutline.example/read/history'),
+      {},
+      async () => new Response('', { status: 429, headers: { 'Retry-After': '7200' } }),
+    );
+    assert.equal(relayRespRpc429.status, 429);
+    assert.equal(relayRespRpc429.headers.get('retry-after'), '7200');
+
+    const fxHist = makeSyntheticHistoricalFixtures();
+    const relayRespGalileo429 = await handleReadonlyRelayRequest(
+      new Request('https://cutline.example/read/history'),
+      {},
+      async (url) => {
+        if (url.includes('galileo')) {
+          return new Response('', { status: 429, headers: { 'Retry-After': '3605' } });
+        }
+        return new Response(
+          JSON.stringify([
+            { jsonrpc: '2.0', id: 101, result: '0x38' },
+            { jsonrpc: '2.0', id: 102, result: fxHist.receipt },
+            { jsonrpc: '2.0', id: 103, result: fxHist.block },
+          ]),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      },
+    );
+    assert.equal(relayRespGalileo429.status, 429);
+    assert.equal(relayRespGalileo429.headers.get('retry-after'), '3605');
+
+    const relayClientWire = new ReadWireClient(
+      async (url) =>
+        await handleReadonlyRelayRequest(
+          new Request(`https://cutline.example${url}`),
+          {},
+          async () => new Response('', { status: 429, headers: { 'Retry-After': '7200' } }),
+        ),
+      () => wall0,
+    );
+    const relayHist = await fetchRelayHistoryWithWire(relayClientWire, { nowSec: () => Q1_RECEIVED_SEC });
+    assert.equal(relayHist.status, 'unavailable');
+    assert.equal(relayHist.reason, 'relay_rate_limited');
+    assert.equal(relayHist.retryAfterSec, 7200);
+
+    let stRelay = startNewGeneration(createInitialState('spyb'), 'spyb', { wallNowMs: wall0 });
+    stRelay = applyHistoryResult(stRelay, stRelay.generation, relayHist, wall0);
+    stRelay = startNewGeneration(stRelay, 'spyb', { wallNowMs: wall0 + 5_000 });
+    assert.equal(shouldSkipHistoryFetch(stRelay, wall0 + 5_000), true);
+    assert.equal(stRelay.historyRetryAfterUntilMs, wall0 + 7_200_000);
+
+    // 3. Bounded detached history timeout terminates hanging history fetch cleanly
+    const hangingWire = new ReadWireClient(async (_url, init) => {
+      return await new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener('abort', () => {
+          const err = new Error('aborted');
+          err.name = 'AbortError';
+          reject(err);
+        });
+      });
+    });
+    const tStart = Date.now();
+    const timedOutHist = await runWithHistoryTimeout(
+      (sig) => fetchHistoricalExample(hangingWire, { signal: sig, nowSec: () => Q1_RECEIVED_SEC }),
+      { timeoutMs: 40, nowSec: () => Q1_RECEIVED_SEC },
+    );
+    assert.ok(Date.now() - tStart < 1000);
+    assert.equal(timedOutHist.status, 'unavailable');
+    assert.equal(timedOutHist.reason, 'history_timeout');
+    assert.equal(timedOutHist.galileoMatched, false);
+  });
+
+  it('P1-3: parseRelayHistoryPayload rejects all 4 contradictory combinations and bad heights/lags; trace never defaults lag to 0', () => {
+    const fx = makeSyntheticHistoricalFixtures();
+    const recRes = verifyFixedHistoricalReceipt({
+      chainIdHex: '0x38',
+      receiptRaw: fx.receipt,
+      blockRaw: fx.block,
+    });
+    assert.equal(recRes.ok, true);
+    if (!recRes.ok) return;
+
+    const pendingLowHealth = {
+      status: 'index_pending' as const,
+      apiVersion: 'v2' as const,
+      blockHeight: 123,
+      latestProcessedBlock: 120,
+      blockLag: 3,
+    };
+
+    // All 4 contradictory R2 combinations (verified/unconfirmed x null/index_pending(120,123)) with galileoMatched=true
+    const fourContradictory: HistoricalExampleRecord[] = [
+      {
+        status: 'verified',
+        receipt: recRes.receipt,
+        galileoHealth: null,
+        galileoMatched: true,
+        observedAtSec: Q1_RECEIVED_SEC,
+      },
+      {
+        status: 'verified',
+        receipt: recRes.receipt,
+        galileoHealth: pendingLowHealth,
+        galileoMatched: true,
+        observedAtSec: Q1_RECEIVED_SEC,
+      },
+      {
+        status: 'unconfirmed',
+        receipt: recRes.receipt,
+        galileoHealth: null,
+        galileoMatched: true,
+        observedAtSec: Q1_RECEIVED_SEC,
+      },
+      {
+        status: 'unconfirmed',
+        receipt: recRes.receipt,
+        galileoHealth: pendingLowHealth,
+        galileoMatched: true,
+        observedAtSec: Q1_RECEIVED_SEC,
+      },
+    ];
+
+    for (const bad of fourContradictory) {
+      const parsed = parseRelayHistoryPayload(bad, Q1_RECEIVED_SEC);
+      assert.equal(parsed.status, 'unavailable');
+      assert.equal(parsed.galileoMatched, false);
+      assert.equal(parsed.receipt, null);
+      assert.equal(parsed.galileoHealth, null);
+      assert.equal(parsed.reason, 'relay_history_inconsistent');
+      assert.equal(isStrictlyVerifiedHistory(bad), false);
+
+      // Even if passed directly to trace formatting, MUST NEVER show Matched or default missing lag to 0
+      const traceSummary = formatHistoryStatusSummary(bad);
+      assert.notEqual(traceSummary.kind, 'verified');
+      assert.equal(traceSummary.label.includes('Matched'), false, traceSummary.label);
+      assert.equal(traceSummary.label.includes('lag 0'), false, traceSummary.label);
+    }
+
+    // Additional consistency checks: processedBlock < 139_890_683, chainBlock < processedBlock, lag != chainBlock - processedBlock
+    const extraBadPayloads = [
+      {
+        status: 'verified',
+        receipt: recRes.receipt,
+        galileoHealth: {
+          status: 'ok',
+          apiVersion: 'v2',
+          blockHeight: PINS.sampleHistoryBlockNumber,
+          latestProcessedBlock: PINS.sampleHistoryBlockNumber - 1,
+          blockLag: 1,
+        },
+        galileoMatched: true,
+        observedAtSec: Q1_RECEIVED_SEC,
+      },
+      {
+        status: 'verified',
+        receipt: recRes.receipt,
+        galileoHealth: {
+          status: 'ok',
+          apiVersion: 'v2',
+          blockHeight: PINS.sampleHistoryBlockNumber - 1,
+          latestProcessedBlock: PINS.sampleHistoryBlockNumber,
+          blockLag: 0,
+        },
+        galileoMatched: true,
+        observedAtSec: Q1_RECEIVED_SEC,
+      },
+      {
+        status: 'verified',
+        receipt: recRes.receipt,
+        galileoHealth: {
+          status: 'ok',
+          apiVersion: 'v2',
+          blockHeight: 139_908_525,
+          latestProcessedBlock: 139_908_521,
+          blockLag: 0,
+        },
+        galileoMatched: true,
+        observedAtSec: Q1_RECEIVED_SEC,
+      },
+    ];
+    for (const bad of extraBadPayloads) {
+      const parsed = parseRelayHistoryPayload(bad, Q1_RECEIVED_SEC);
+      assert.equal(parsed.status, 'unavailable');
+      assert.equal(parsed.galileoMatched, false);
+      assert.equal(parsed.reason, 'relay_history_inconsistent');
+    }
+
+    // Direct path verifyGalileoHealth also rejects chainBlock < processedBlock
+    const badDirectHealth = structuredClone(fx.galileoHealth);
+    badDirectHealth.indexing_progress[0]!.block_height = badDirectHealth.indexing_progress[0]!.latest_processed_block - 1;
+    assert.equal(verifyGalileoHealth(badDirectHealth).ok, false);
+
+    // Strictly valid verified relay payload IS accepted and renders exact lag
+    const goodPayload = {
+      status: 'verified',
+      receipt: recRes.receipt,
+      galileoHealth: {
+        status: 'ok',
+        apiVersion: 'v2',
+        blockHeight: 139_908_525,
+        latestProcessedBlock: 139_908_521,
+        blockLag: 4,
+      },
+      galileoMatched: true,
+      observedAtSec: Q1_RECEIVED_SEC,
+    };
+    const parsedGood = parseRelayHistoryPayload(goodPayload, Q1_RECEIVED_SEC);
+    assert.equal(parsedGood.status, 'verified');
+    assert.equal(parsedGood.galileoMatched, true);
+    assert.equal(isStrictlyVerifiedHistory(parsedGood), true);
+    const traceGood = formatHistoryStatusSummary(parsedGood);
+    assert.equal(traceGood.kind, 'verified');
+    assert.ok(traceGood.label.startsWith('Matched (lag 4 blocks Â· checked '), traceGood.label);
   });
 
   it('T60: Reduced motion, keyboard navigation, 360px layout, >=44px mobile handle, and 32/40 target typography invariants hold', () => {

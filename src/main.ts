@@ -2,6 +2,7 @@ import {
   applyBscAndQuote,
   applyBuildSuccess,
   applyGenerationFailure,
+  applyHistoryResult,
   applyOfflineTransition,
   applyOnlineTransition,
   applyTimingTick,
@@ -11,10 +12,11 @@ import {
   deriveDecisionView,
   editTargetText,
   endTargetDrag,
-  formatUtcTime,
+  formatMetaLine,
   getCommonMonoMs,
   resetTargetToSample,
   setTargetAtomic,
+  shouldSkipHistoryFetch,
   startNewGeneration,
   undoTarget,
   type CutlineState,
@@ -208,8 +210,9 @@ function beginGeneration(
     return;
   }
 
-  state = applyTimingTick(state, Date.now(), getCommonMonoMs());
-  if (state.snapshot.retryAfterUntilMs && Date.now() < state.snapshot.retryAfterUntilMs) {
+  const nowMs = Date.now();
+  state = applyTimingTick(state, nowMs, getCommonMonoMs());
+  if (state.snapshot.retryAfterUntilMs && nowMs < state.snapshot.retryAfterUntilMs) {
     scheduleRetryUnlock(state.snapshot.retryAfterUntilMs);
     render();
     return;
@@ -220,10 +223,11 @@ function beginGeneration(
     document.activeElement instanceof Node && traceRegionEl.contains(document.activeElement);
 
   clearGenerationTimeout();
-  state = startNewGeneration(state, route, options);
+  state = startNewGeneration(state, route, { ...options, wallNowMs: nowMs });
+  const skipHistory = shouldSkipHistoryFetch(state, nowMs);
   lastRenderedTraceKey = '';
   liveReadDoneForGen = 0;
-  historyDoneForGen = 0;
+  historyDoneForGen = skipHistory ? state.generation : 0;
 
   spawnGenerationWorkers();
   render();
@@ -262,6 +266,7 @@ function beginGeneration(
       generation: activeGen,
       route: state.route,
       transportMode: TRANSPORT_MODE,
+      skipHistory,
     },
     [channel.port1],
   );
@@ -272,7 +277,7 @@ function handleNetworkMessage(event: MessageEvent<NetworkWorkerOutMessage>): voi
   if (msg.type === 'history_ready') {
     if (msg.generation === state.generation) {
       historyDoneForGen = msg.generation;
-      state = { ...state, history: msg.history };
+      state = applyHistoryResult(state, msg.generation, msg.history, Date.now());
       if (state.traceOpen) {
         renderTraceIfChanged();
       }
@@ -450,7 +455,9 @@ function computeTraceRenderKey(st: CutlineState): string {
     q ? `${q.route}:${q.receivedAtSec}:${q.expirySec}:${q.minBuyAmount.toString()}` : 'no-q',
     b ? `${b.outputM.toString()}:${b.checksPassed}` : 'no-b',
     bsc ? `${bsc.blockNumber}:${bsc.observedAtSec}:${bsc.paused}` : 'no-bsc',
-    h ? `${h.status}:${h.observedAtSec}:${h.galileoMatched}` : 'no-h',
+    h
+      ? `${h.status}:${h.observedAtSec}:${h.galileoMatched}:${h.reason ?? ''}:${st.historyRetryAfterUntilMs ?? ''}`
+      : `no-h:${st.historyRetryAfterUntilMs ?? ''}`,
   ].join('|');
 }
 
@@ -540,14 +547,8 @@ function render(): void {
   const { quote, build } = state.snapshot;
   const buySymbol = state.route === 'spyb' ? 'SPYB' : 'WBNB';
 
-  // Meta line
-  if (quote && state.phase === 'comparable') {
-    metaLineEl.textContent = `${quote.pairLabel} · Bebop · ${formatUtcTime(quote.receivedAtSec)} · Expires ${formatUtcTime(quote.expirySec)}`;
-  } else if (quote && (state.phase === 'quote_expired' || state.phase === 'refresh_required')) {
-    metaLineEl.textContent = `${quote.pairLabel} · Bebop · Expired ${formatUtcTime(quote.expirySec)}`;
-  } else {
-    metaLineEl.textContent = `10 USDT → ${buySymbol} · ${state.statusMessage}`;
-  }
+  // Meta line (P2-1: show Expired ONLY when quote remaining time is actually <= 0)
+  metaLineEl.textContent = formatMetaLine(state, Date.now(), getCommonMonoMs());
 
   // Verdict & delta
   if (view.comparable && view.comparison) {

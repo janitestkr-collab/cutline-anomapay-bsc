@@ -21,9 +21,13 @@ import {
   projectRelayConfigResponse,
   projectRelayQuoteResponse,
 } from '../src/read/registry.ts';
-import { BYTE_LIMITS, ReadWireClient, type FetchLike } from '../src/read/wire.ts';
+import { BYTE_LIMITS, GENERATION_TIMEOUT_MS, ReadWireClient, type FetchLike } from '../src/read/wire.ts';
 import { fetchBscLiveState } from '../src/read/bsc.ts';
-import { fetchHistoricalExample, projectRelayHistoryPayload } from '../src/read/history.ts';
+import {
+  fetchHistoricalExample,
+  projectRelayHistoryPayload,
+  runWithHistoryTimeout,
+} from '../src/read/history.ts';
 
 export interface RelayEnv {
   readonly ALLOWED_ORIGIN?: string;
@@ -73,9 +77,13 @@ function upstreamFailureResponse(
 ): Response {
   if (code === 'rate_limited' || code === 'rpc_rate_limited') {
     const retry = retryAfterSec !== undefined && Number.isSafeInteger(retryAfterSec) && retryAfterSec >= 0 ? retryAfterSec : 30;
-    return errorCodeResponse('rate_limited', 429, originHeader, {
+    const extra: Record<string, string> = {
       'Retry-After': String(retry),
-    });
+    };
+    if (originHeader) {
+      extra['Access-Control-Expose-Headers'] = 'Retry-After';
+    }
+    return errorCodeResponse('rate_limited', 429, originHeader, extra);
   }
   return errorCodeResponse(code, 502, originHeader);
 }
@@ -199,11 +207,19 @@ export async function handleReadonlyRelayRequest(
   }
 
   if (parsedUrl.rawPath === '/read/history') {
-    const historyRes = await fetchHistoricalExample(wire, {
-      rpcUrl: ALLOWED_UPSTREAMS.bscPrimaryRpc,
-      galileoBaseUrl: ALLOWED_UPSTREAMS.galileoBase,
-    });
-    if (historyRes.status === 'unavailable' && historyRes.retryAfterSec !== undefined) {
+    const historyRes = await runWithHistoryTimeout(
+      (signal) =>
+        fetchHistoricalExample(wire, {
+          rpcUrl: ALLOWED_UPSTREAMS.bscPrimaryRpc,
+          galileoBaseUrl: ALLOWED_UPSTREAMS.galileoBase,
+          signal,
+        }),
+      { timeoutMs: GENERATION_TIMEOUT_MS },
+    );
+    if (
+      historyRes.status === 'unavailable' &&
+      (historyRes.retryAfterSec !== undefined || historyRes.reason?.endsWith('_rate_limited'))
+    ) {
       return upstreamFailureResponse('rate_limited', historyRes.retryAfterSec, allowedOrigin);
     }
     return jsonResponse(projectRelayHistoryPayload(historyRes), 200, allowedOrigin);

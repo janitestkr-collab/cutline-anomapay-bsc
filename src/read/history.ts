@@ -3,7 +3,7 @@ import { z } from 'zod';
 import { PROTOCOL_ADAPTER_EVENT_ABI } from './abi.ts';
 import { indexRpcBatchResponse, parseHexQuantityToNumber } from './bsc.ts';
 import { ALLOWED_UPSTREAMS, PINS, addressesMatch, isHexNoPrefix } from './registry.ts';
-import { BYTE_LIMITS, ReadWireClient } from './wire.ts';
+import { BYTE_LIMITS, GENERATION_TIMEOUT_MS, ReadWireClient } from './wire.ts';
 
 const HexQuantitySchema = z.string().regex(/^0x(0|[1-9a-fA-F][0-9a-fA-F]*)$/);
 const HexBytes32Schema = z.string().regex(/^0x[0-9a-fA-F]{64}$/);
@@ -279,7 +279,10 @@ export function verifyGalileoHealth(raw: unknown): { ok: true; health: GalileoHe
 
   const row = bscProgress[0]!;
   // Use indexing_progress.block_height - latest_processed_block (never indexed_chains[].last_block, T53)
-  const blockLag = Math.max(0, row.block_height - row.latest_processed_block);
+  if (row.block_height < row.latest_processed_block) {
+    return { ok: false, code: 'galileo_progress_inconsistent' };
+  }
+  const blockLag = row.block_height - row.latest_processed_block;
   const healthyAndCaughtUp = status === 'ok' && row.latest_processed_block >= PINS.sampleHistoryBlockNumber;
 
   return {
@@ -292,6 +295,24 @@ export function verifyGalileoHealth(raw: unknown): { ok: true; health: GalileoHe
       blockLag,
     },
   };
+}
+
+/**
+ * Single authoritative check for whether a HistoricalExampleRecord is strictly verified and healthy (P1-3).
+ * Used by both parseRelayHistoryPayload and the Trace UI so missing/unhealthy Galileo data can never render as Matched.
+ */
+export function isStrictlyVerifiedHistory(history: HistoricalExampleRecord): boolean {
+  const h = history.galileoHealth;
+  return (
+    history.status === 'verified' &&
+    history.galileoMatched === true &&
+    history.receipt !== null &&
+    h !== null &&
+    h.status === 'ok' &&
+    h.latestProcessedBlock >= PINS.sampleHistoryBlockNumber &&
+    h.blockHeight >= h.latestProcessedBlock &&
+    h.blockLag === h.blockHeight - h.latestProcessedBlock
+  );
 }
 
 export function verifyGalileoNullifyingResponse(
@@ -578,16 +599,68 @@ export function parseRelayHistoryPayload(raw: unknown, fallbackObservedAtSec: nu
       };
     }
   }
-  if (d.status === 'verified' && (!d.receipt || !d.galileoMatched)) {
-    return {
-      status: 'unavailable',
-      receipt: null,
-      galileoHealth: null,
-      galileoMatched: false,
-      observedAtSec: fallbackObservedAtSec,
-      reason: 'relay_history_inconsistent',
-    };
+  const inconsistent = (): HistoricalExampleRecord => ({
+    status: 'unavailable',
+    receipt: null,
+    galileoHealth: null,
+    galileoMatched: false,
+    observedAtSec: fallbackObservedAtSec,
+    reason: 'relay_history_inconsistent',
+  });
+
+  // Validate Galileo health internal consistency whenever present (P1-3)
+  if (d.galileoHealth !== null) {
+    const h = d.galileoHealth;
+    if (
+      h.blockHeight < h.latestProcessedBlock ||
+      h.blockLag !== h.blockHeight - h.latestProcessedBlock ||
+      (h.status === 'ok' && h.latestProcessedBlock < PINS.sampleHistoryBlockNumber)
+    ) {
+      return inconsistent();
+    }
   }
+
+  // Enforce exact direct-path consistency between status, receipt, galileoHealth, and galileoMatched (P1-3)
+  if (d.galileoMatched) {
+    if (
+      d.status !== 'verified' ||
+      d.receipt === null ||
+      d.galileoHealth === null ||
+      d.galileoHealth.status !== 'ok' ||
+      d.galileoHealth.latestProcessedBlock < PINS.sampleHistoryBlockNumber
+    ) {
+      return inconsistent();
+    }
+  }
+
+  if (d.status === 'verified') {
+    if (!d.galileoMatched || d.receipt === null || d.galileoHealth === null || d.galileoHealth.status !== 'ok') {
+      return inconsistent();
+    }
+  } else if (d.status === 'unconfirmed') {
+    if (
+      d.galileoMatched ||
+      d.receipt === null ||
+      d.galileoHealth === null ||
+      d.galileoHealth.status !== 'ok' ||
+      d.galileoHealth.latestProcessedBlock < PINS.sampleHistoryBlockNumber
+    ) {
+      return inconsistent();
+    }
+  } else if (d.status === 'index_pending') {
+    if (
+      d.galileoMatched ||
+      d.receipt === null ||
+      (d.galileoHealth !== null && d.galileoHealth.status !== 'index_pending')
+    ) {
+      return inconsistent();
+    }
+  } else if (d.status === 'unavailable') {
+    if (d.galileoMatched) {
+      return inconsistent();
+    }
+  }
+
   return {
     status: d.status,
     receipt: d.receipt
@@ -608,4 +681,102 @@ export function parseRelayHistoryPayload(raw: unknown, fallbackObservedAtSec: nu
     observedAtSec: d.observedAtSec,
     ...(d.reason ? { reason: d.reason } : {}),
   };
+}
+
+/**
+ * Fetch /read/history via the optional site relay while preserving full 429 retryAfterSec (P1-2).
+ */
+export async function fetchRelayHistoryWithWire(
+  wire: ReadWireClient,
+  options?: {
+    readonly url?: string;
+    readonly signal?: AbortSignal;
+    readonly nowSec?: () => number;
+  },
+): Promise<HistoricalExampleRecord> {
+  const url = options?.url ?? '/read/history';
+  const nowSec = options?.nowSec ?? (() => Math.floor(Date.now() / 1000));
+  const res = await wire.requestJson<unknown>({
+    url,
+    method: 'GET',
+    maxBytes: BYTE_LIMITS.galileo,
+    ...(options?.signal ? { signal: options.signal } : {}),
+    rateLimitKey: 'relay-history',
+  });
+  const observed = nowSec();
+  if (!res.ok) {
+    return {
+      status: 'unavailable',
+      receipt: null,
+      galileoHealth: null,
+      galileoMatched: false,
+      observedAtSec: observed,
+      reason: `relay_${res.code}`,
+      ...(res.retryAfterSec !== undefined ? { retryAfterSec: res.retryAfterSec } : {}),
+    };
+  }
+  return parseRelayHistoryPayload(res.data, observed);
+}
+
+/**
+ * Bound a detached history call with its own independent timeout linked to an optional parent AbortSignal (P1-2).
+ * Ensures a hanging history upstream terminates cleanly even after the main generation timer clears.
+ */
+export async function runWithHistoryTimeout(
+  task: (signal: AbortSignal) => Promise<HistoricalExampleRecord>,
+  options?: {
+    readonly parentSignal?: AbortSignal;
+    readonly timeoutMs?: number;
+    readonly nowSec?: () => number;
+  },
+): Promise<HistoricalExampleRecord> {
+  const timeoutMs = options?.timeoutMs ?? GENERATION_TIMEOUT_MS;
+  const nowSec = options?.nowSec ?? (() => Math.floor(Date.now() / 1000));
+  const controller = new AbortController();
+  let timedOut = false;
+
+  const onParentAbort = () => controller.abort();
+  if (options?.parentSignal) {
+    if (options.parentSignal.aborted) {
+      return {
+        status: 'unavailable',
+        receipt: null,
+        galileoHealth: null,
+        galileoMatched: false,
+        observedAtSec: nowSec(),
+        reason: 'history_aborted',
+      };
+    }
+    options.parentSignal.addEventListener('abort', onParentAbort, { once: true });
+  }
+
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+
+  try {
+    const result = await task(controller.signal);
+    if (timedOut && result.status === 'unavailable' && result.retryAfterSec === undefined) {
+      return {
+        ...result,
+        reason: 'history_timeout',
+      };
+    }
+    return result;
+  } catch {
+    return {
+      status: 'unavailable',
+      receipt: null,
+      galileoHealth: null,
+      galileoMatched: false,
+      observedAtSec: nowSec(),
+      reason: timedOut ? 'history_timeout' : 'history_error',
+    };
+  } finally {
+    clearTimeout(timer);
+    if (options?.parentSignal) {
+      options.parentSignal.removeEventListener('abort', onParentAbort);
+    }
+  }
 }

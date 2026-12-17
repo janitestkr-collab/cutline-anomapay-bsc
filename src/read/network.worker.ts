@@ -17,7 +17,12 @@ import {
 } from './registry.ts';
 import { BYTE_LIMITS, GENERATION_TIMEOUT_MS, ReadWireClient, type TransportMode } from './wire.ts';
 import { fetchBscLiveState, parseRelayBscStatePayload } from './bsc.ts';
-import { fetchHistoricalExample, parseRelayHistoryPayload, type HistoricalExampleRecord } from './history.ts';
+import {
+  fetchHistoricalExample,
+  fetchRelayHistoryWithWire,
+  runWithHistoryTimeout,
+  type HistoricalExampleRecord,
+} from './history.ts';
 import {
   getCommonMonoMs,
   type PublicBscSummary,
@@ -37,6 +42,7 @@ const StartReadSchema = z
     generation: z.number().int().positive(),
     route: z.enum(['spyb', 'wbnb']),
     transportMode: z.enum(['direct', 'relay']).default('direct'),
+    skipHistory: z.boolean().optional().default(false),
   })
   .strict();
 
@@ -81,6 +87,7 @@ async function runGeneration(
   generation: number,
   route: RouteId,
   transportMode: TransportMode,
+  skipHistory: boolean,
   armPort: MessagePort | undefined,
 ): Promise<void> {
   if (activeController) {
@@ -110,16 +117,24 @@ async function runGeneration(
     }
   };
 
-  // Launch isolated historical check in parallel (never blocks live decision)
-  const historyPromise = (async () => {
-    const history =
-      transportMode === 'relay'
-        ? await fetchRelayHistory(controller.signal)
-        : await fetchHistoricalExample(wire, { signal: controller.signal });
-    if (activeGeneration === generation) {
-      post({ type: 'history_ready', generation, history });
-    }
-  })();
+  // Launch isolated historical check in parallel with its own bounded timeout (never blocks live decision, P1-2)
+  const historyPromise = skipHistory
+    ? Promise.resolve()
+    : (async () => {
+        const history = await runWithHistoryTimeout(
+          (historySignal) =>
+            transportMode === 'relay'
+              ? fetchRelayHistoryWithWire(wire, { signal: historySignal })
+              : fetchHistoricalExample(wire, { signal: historySignal }),
+          {
+            parentSignal: controller.signal,
+            timeoutMs: GENERATION_TIMEOUT_MS,
+          },
+        );
+        if (activeGeneration === generation) {
+          post({ type: 'history_ready', generation, history });
+        }
+      })();
 
   try {
     // 1. Fetch configuration + BSC live state in parallel
@@ -337,28 +352,6 @@ async function fetchRelayBscState(signal: AbortSignal) {
   return parseRelayBscStatePayload(res.data, Date.now(), getCommonMonoMs());
 }
 
-async function fetchRelayHistory(signal: AbortSignal): Promise<HistoricalExampleRecord> {
-  const res = await wire.requestJson<unknown>({
-    url: '/read/history',
-    method: 'GET',
-    maxBytes: BYTE_LIMITS.galileo,
-    signal,
-    rateLimitKey: 'relay-history',
-  });
-  const nowSec = Math.floor(Date.now() / 1000);
-  if (!res.ok) {
-    return {
-      status: 'unavailable',
-      receipt: null,
-      galileoHealth: null,
-      galileoMatched: false,
-      observedAtSec: nowSec,
-      reason: `relay_${res.code}`,
-    };
-  }
-  return parseRelayHistoryPayload(res.data, nowSec);
-}
-
 ctx.addEventListener('message', (event: MessageEvent) => {
   const cancel = CancelReadSchema.safeParse(event.data);
   if (cancel.success) {
@@ -374,5 +367,11 @@ ctx.addEventListener('message', (event: MessageEvent) => {
   }
 
   const armPort = event.ports[0];
-  void runGeneration(start.data.generation, start.data.route, start.data.transportMode, armPort);
+  void runGeneration(
+    start.data.generation,
+    start.data.route,
+    start.data.transportMode,
+    start.data.skipHistory,
+    armPort,
+  );
 });

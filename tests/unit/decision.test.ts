@@ -13,10 +13,16 @@ import {
   applyBuildSuccess,
   applyOfflineTransition,
   applyOnlineTransition,
+  applyTimingTick,
+  beginTargetDrag,
   createInitialState,
   deriveDecisionView,
   editTargetText,
+  endTargetDrag,
+  formatMetaLine,
+  formatUtcTime,
   resetTargetToSample,
+  setTargetAtomic,
   startNewGeneration,
   undoTarget,
   type PublicBscSummary,
@@ -187,6 +193,38 @@ describe('Decision units, scale & state (T01–T11)', () => {
     assert.equal(v2.comparable, true);
     assert.equal(v2.comparison?.verdict, 'below');
     assert.equal(v2.comparison?.signedDelta, -382_010_412_217n);
+
+    // P1-1: 0.01380 -> Reset -> Escape -> Refresh quote must keep 0.01380 and Your target (isSampleTarget=false)
+    st = editTargetText(st, '0.01380');
+    assert.equal(st.target.isSampleTarget, false);
+    st = resetTargetToSample(st);
+    assert.equal(st.target.isSampleTarget, true);
+    assert.equal(st.target.previousValidTarget, 13_800_000_000_000_000n);
+    assert.equal(st.target.previousValidIsSample, false);
+
+    st = undoTarget(st);
+    assert.equal(st.target.targetAtomic, 13_800_000_000_000_000n);
+    assert.equal(st.target.isSampleTarget, false);
+    assert.equal(st.target.inputStatus, 'valid');
+    assert.equal(deriveDecisionView(st).comparison?.verdict, 'above');
+
+    const newM = 13_892_224_842_145_023n;
+    const t3Wall = (Q2_RECEIVED_SEC + 60) * 1000;
+    const t3Exp = Q2_RECEIVED_SEC + 120;
+    st = startNewGeneration(st, 'spyb', { wallNowMs: t3Wall });
+    st = applyBscAndQuote(
+      st,
+      st.generation,
+      makeBscSummary(Q2_RECEIVED_SEC + 59, t3Wall, 3000),
+      makeQuoteSummary(newM, Q2_RECEIVED_SEC + 60, t3Exp, t3Wall, 3000, st.generation),
+      t3Wall,
+      3000,
+    );
+    st = applyBuildSuccess(st, st.generation, makeBuildSummary(newM, st.generation, t3Exp), t3Wall, 3000);
+    assert.equal(st.target.targetAtomic, 13_800_000_000_000_000n);
+    assert.equal(st.target.isSampleTarget, false);
+    assert.equal(st.target.inputStatus, 'valid');
+    assert.equal(deriveDecisionView(st).comparison?.verdict, 'above');
   });
 
   it('T07: Exact formatting preserves 10 USDT and 18-decimal SPYB with zero Number round-trip', () => {
@@ -260,16 +298,38 @@ describe('Decision units, scale & state (T01–T11)', () => {
     assert.ok(st.target.targetAtomic! <= view.scale!.max);
     assert.equal(view.scale!.centerC - view.scale!.min, view.scale!.max - view.scale!.centerC);
 
-    // Undo restores previous valid target (sample 0.01393)
+    // Undo restores previous valid target (sample 0.01393) and sample flag atomically
     st = undoTarget(st);
     assert.equal(st.target.targetAtomic, 13_930_000_000_000_000n);
+    assert.equal(st.target.isSampleTarget, true);
+    assert.equal(st.target.inputStatus, 'sample');
 
-    // Edit again and Reset restores sample target and marks isSampleTarget=true
-    st = editTargetText(st, '0.01390');
+    // Drag from sample -> undo restores sample flag atomically
+    st = beginTargetDrag(st);
+    st = setTargetAtomic(st, 13_900_000_000_000_000n, { duringDrag: true, tickFracDigits: 5 });
+    st = endTargetDrag(st);
+    assert.equal(st.target.isSampleTarget, false);
+    st = undoTarget(st);
+    assert.equal(st.target.targetAtomic, 13_930_000_000_000_000n);
+    assert.equal(st.target.isSampleTarget, true);
+
+    // Edit to 0.01380 -> Reset -> Escape restores BOTH 0.01380 and isSampleTarget=false (P1-1)
+    st = editTargetText(st, '0.01380');
     assert.equal(st.target.isSampleTarget, false);
     st = resetTargetToSample(st);
     assert.equal(st.target.targetAtomic, 13_930_000_000_000_000n);
     assert.equal(st.target.isSampleTarget, true);
+    st = undoTarget(st);
+    assert.equal(st.target.targetAtomic, 13_800_000_000_000_000n);
+    assert.equal(st.target.isSampleTarget, false);
+    assert.equal(st.target.inputStatus, 'valid');
+    assert.equal(deriveDecisionView(st).comparison?.verdict, 'above');
+
+    // Second Escape toggles back to sample target with isSampleTarget=true
+    st = undoTarget(st);
+    assert.equal(st.target.targetAtomic, 13_930_000_000_000_000n);
+    assert.equal(st.target.isSampleTarget, true);
+    assert.equal(st.target.inputStatus, 'sample');
 
     // P0-1 regression: pasting 0.01389 then 0.01399 then Escape keeps inputText, targetAtomic, and verdict sign strictly aligned
     st = editTargetText(st, '0.01389');
@@ -313,5 +373,48 @@ describe('Decision units, scale & state (T01–T11)', () => {
     assert.equal(st.phase, 'refresh_required');
     assert.equal(st.snapshot.build, null);
     assert.equal(deriveDecisionView(st).comparable, false);
+  });
+
+  it('P2-1: formatMetaLine shows Expired only when remainingMs <= 0 and never prematurely on refresh_required or reconnect', () => {
+    const wall = Q1_RECEIVED_SEC * 1000;
+    const mono = 1000;
+    let st = startNewGeneration(createInitialState('spyb'), 'spyb', { wallNowMs: wall });
+    st = applyBscAndQuote(
+      st,
+      st.generation,
+      makeBscSummary(Q1_RECEIVED_SEC - 1, wall, mono),
+      makeQuoteSummary(Q1_BEBOP_AMOUNT, Q1_RECEIVED_SEC, Q1_EXPIRY_SEC, wall, mono, st.generation),
+      wall,
+      mono,
+    );
+    st = applyBuildSuccess(st, st.generation, makeBuildSummary(Q1_BEBOP_AMOUNT, st.generation), wall, mono);
+
+    const expiryUtc = formatUtcTime(Q1_EXPIRY_SEC);
+
+    // Comparable (remaining 30s)
+    const metaActive = formatMetaLine(st, wall + 30_000, mono + 30_000);
+    assert.ok(metaActive.includes(`Expires ${expiryUtc}`), metaActive);
+    assert.equal(metaActive.includes('Expired'), false, metaActive);
+
+    // refresh_required at +56.5s (3.5s remaining > 0) -> MUST show Expires, NEVER Expired
+    const stRefresh = applyTimingTick(st, wall + 56_500, mono + 56_500);
+    assert.equal(stRefresh.phase, 'refresh_required');
+    const metaRefresh = formatMetaLine(stRefresh, wall + 56_500, mono + 56_500);
+    assert.ok(metaRefresh.includes(`Expires ${expiryUtc}`), metaRefresh);
+    assert.equal(metaRefresh.includes('Expired'), false, metaRefresh);
+
+    // Post-reconnect while quote still has 30s remaining -> honest reconnect label + Expires, NEVER Expired
+    const stReconnected = applyOnlineTransition(applyOfflineTransition(st));
+    assert.equal(stReconnected.phase, 'refresh_required');
+    const metaReconnected = formatMetaLine(stReconnected, wall + 30_000, mono + 30_000);
+    assert.ok(metaReconnected.includes('Reconnected'), metaReconnected);
+    assert.ok(metaReconnected.includes(`Expires ${expiryUtc}`), metaReconnected);
+    assert.equal(metaReconnected.includes('Expired'), false, metaReconnected);
+
+    // Actually expired at +60s (remainingMs <= 0) -> shows Expired HH:MM:SS UTC
+    const stExpired = applyTimingTick(stRefresh, wall + 60_000, mono + 60_000);
+    assert.equal(stExpired.phase, 'quote_expired');
+    const metaExpired = formatMetaLine(stExpired, wall + 60_000, mono + 60_000);
+    assert.ok(metaExpired.includes(`Expired ${expiryUtc}`), metaExpired);
   });
 });

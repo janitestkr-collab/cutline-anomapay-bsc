@@ -14,11 +14,24 @@
  */
 
 import http from 'node:http';
+import { createHash, createHmac } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { extname, join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
+import { encodeFunctionData } from 'viem';
+import { BEBOP_ROUTER_SWAP_ABI } from '../../src/read/abi.ts';
+import { PINS } from '../../src/read/registry.ts';
+import {
+  Q1_BEBOP_AMOUNT,
+  Q2_BEBOP_AMOUNT,
+  makeSyntheticBscPinnedBatch,
+  makeSyntheticBscPostHeaderBatch,
+  makeSyntheticConfigAll,
+  makeSyntheticHistoricalFixtures,
+  makeSyntheticQuoteResponse,
+} from '../fixtures/synthetic.ts';
 
 const REPO_ROOT = resolve(fileURLToPath(new URL('../../', import.meta.url)));
 const DIST_DIR = join(REPO_ROOT, 'dist');
@@ -198,9 +211,9 @@ async function waitForComparable(evalJs, timeoutMs = 25_000) {
       wouldWrap: document.querySelector('.output-readout-value')?.textContent?.trim() || '',
       targetVal: document.getElementById('cutline-target-input')?.value || '',
       sliderText: document.querySelector('.ruler-handle-hit')?.getAttribute('aria-valuetext') || '',
-      scrollW: document.documentElement.scrollWidth,
+      scrollW: document.documentElement?.scrollWidth || 0,
       innerW: window.innerWidth,
-      scrollH: document.documentElement.scrollHeight,
+      scrollH: document.documentElement?.scrollHeight || 0,
       innerH: window.innerHeight
     }))()`);
     if (state.state === 'comparable') return state;
@@ -522,10 +535,89 @@ async function main() {
       throw new Error(`Reset failed to restore sample target: ${JSON.stringify(afterReset)}`);
     }
 
+    // P1-1 browser check: 0.01380 -> Reset -> focus handle -> Escape -> Refresh quote preserves 0.01380 & Your target
+    await evalJs(`(() => {
+      const input = document.getElementById('cutline-target-input');
+      input.focus();
+      input.value = '0.01380';
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      const resetBtn = document.querySelector('.target-control-anchor .text-action-btn');
+      resetBtn?.click();
+      const handle = document.querySelector('.ruler-handle-hit');
+      handle?.focus();
+    })()`);
+    await cdp.send('Input.dispatchKeyEvent', {
+      type: 'rawKeyDown',
+      key: 'Escape',
+      code: 'Escape',
+      windowsVirtualKeyCode: 27,
+      nativeVirtualKeyCode: 27,
+    });
+    await cdp.send('Input.dispatchKeyEvent', {
+      type: 'keyUp',
+      key: 'Escape',
+      code: 'Escape',
+      windowsVirtualKeyCode: 27,
+      nativeVirtualKeyCode: 27,
+    });
+    await new Promise((r) => setTimeout(r, 120));
+
+    const afterResetEscape = await evalJs(`(() => ({
+      targetVal: document.getElementById('cutline-target-input')?.value || '',
+      label: document.querySelector('.target-control-label')?.textContent?.trim() || '',
+      sliderText: document.querySelector('.ruler-handle-hit')?.getAttribute('aria-valuetext') || '',
+      verdict: document.getElementById('verdict-heading')?.textContent?.trim() || '',
+      resetHidden: Boolean(document.querySelector('.target-control-anchor .text-action-btn')?.hidden),
+    }))()`);
+    if (
+      afterResetEscape.targetVal !== '0.01380' ||
+      afterResetEscape.label !== 'Your target' ||
+      afterResetEscape.resetHidden !== false ||
+      !afterResetEscape.sliderText.startsWith('0.0138')
+    ) {
+      throw new Error(`P1-1 regression after Reset -> Escape: ${JSON.stringify(afterResetEscape)}`);
+    }
+
     recordingLocalEditRequests = false;
     if (localEditRequests.length !== 0) {
-      throw new Error(`Expected 0 network requests during drag/focus/type/Escape/exact-match, got ${localEditRequests.length}: ${JSON.stringify(localEditRequests)}`);
+      throw new Error(`Expected 0 network requests during drag/focus/type/Escape/exact-match/Reset-Escape, got ${localEditRequests.length}: ${JSON.stringify(localEditRequests)}`);
     }
+
+    // Now click Refresh quote and verify 0.01380 & Your target survive the new generation without being reset to sample
+    await evalJs(`(() => {
+      const btn = [...document.querySelectorAll('#secondary-actions button')].find((b) => b.textContent?.trim() === 'Refresh quote');
+      if (!btn) throw new Error('Refresh quote button not found');
+      btn.click();
+    })()`);
+    const afterRefreshState = await waitForComparable(evalJs, 25_000);
+    const afterResetEscapeRefresh = await evalJs(`(() => ({
+      targetVal: document.getElementById('cutline-target-input')?.value || '',
+      label: document.querySelector('.target-control-label')?.textContent?.trim() || '',
+      sliderText: document.querySelector('.ruler-handle-hit')?.getAttribute('aria-valuetext') || '',
+      verdict: document.getElementById('verdict-heading')?.textContent?.trim() || '',
+      wouldWrap: document.querySelector('.output-readout-value')?.textContent?.trim() || '',
+    }))()`);
+    const refreshedMText = afterResetEscapeRefresh.wouldWrap.split(' ')[0];
+    const [rmInt, rmFrac = ''] = refreshedMText.split('.');
+    const refreshedMAtomic = BigInt(rmInt) * 10n ** 18n + BigInt(rmFrac.padEnd(18, '0'));
+    const expectedAfterRefreshVerdict =
+      refreshedMAtomic > 13_800_000_000_000_000n
+        ? 'Above target'
+        : refreshedMAtomic < 13_800_000_000_000_000n
+          ? 'Below target'
+          : 'Exact match';
+    if (
+      afterRefreshState.state !== 'comparable' ||
+      afterResetEscapeRefresh.targetVal !== '0.01380' ||
+      afterResetEscapeRefresh.label !== 'Your target' ||
+      afterResetEscapeRefresh.verdict !== expectedAfterRefreshVerdict
+    ) {
+      throw new Error(`P1-1 regression after Reset -> Escape -> Refresh quote: expected 0.01380 / Your target / ${expectedAfterRefreshVerdict}, got ${JSON.stringify(afterResetEscapeRefresh)}`);
+    }
+
+    // Restore sample target before opening trace/viewport screenshots
+    await evalJs(`document.querySelector('.target-control-anchor .text-action-btn')?.click()`);
+    await new Promise((r) => setTimeout(r, 120));
 
     // 3. Open Trace this preview and ASSERT all required items including Exact atomic match & No order sent (P1-9)
     await evalJs(`document.getElementById('primary-cta').click()`);
@@ -650,9 +742,30 @@ async function main() {
     await evalJs(`window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }))`);
     const afterPageshow = await waitForComparable(evalJs, 25_000);
 
-    // Advance Date.now by +65s after pageshow restore -> watchdog MUST fire Quote expired!
+    // P2-1 check: advance Date.now by +56.5s -> refresh_required MUST show "Expires", NEVER premature "Expired"
     await evalJs(`(() => {
       window.__origDateNow = Date.now;
+      Date.now = () => window.__origDateNow() + 56500;
+    })()`);
+    await new Promise((r) => setTimeout(r, 1300));
+
+    const afterRefreshWindow = await evalJs(`(() => ({
+      verdict: document.getElementById('verdict-heading')?.textContent?.trim() || '',
+      state: document.getElementById('verdict-heading')?.dataset?.state || '',
+      meta: document.getElementById('meta-line')?.textContent?.trim() || '',
+      wouldWrap: document.querySelector('.output-readout-value')?.textContent?.trim() || '',
+    }))()`);
+    if (
+      afterRefreshWindow.verdict !== 'Refresh quote' ||
+      afterRefreshWindow.wouldWrap !== '—' ||
+      !afterRefreshWindow.meta.includes('Expires ') ||
+      afterRefreshWindow.meta.includes('Expired')
+    ) {
+      throw new Error(`P2-1 regression: premature Expired during refresh_required: ${JSON.stringify(afterRefreshWindow)}`);
+    }
+
+    // Now advance Date.now to +65s after pageshow restore -> watchdog MUST fire Quote expired with "Expired"
+    await evalJs(`(() => {
       Date.now = () => window.__origDateNow() + 65000;
     })()`);
     await new Promise((r) => setTimeout(r, 1500));
@@ -660,6 +773,7 @@ async function main() {
     const afterPostRestoreExpiry = await evalJs(`(() => ({
       verdict: document.getElementById('verdict-heading')?.textContent?.trim() || '',
       state: document.getElementById('verdict-heading')?.dataset?.state || '',
+      meta: document.getElementById('meta-line')?.textContent?.trim() || '',
       wouldWrap: document.querySelector('.output-readout-value')?.textContent?.trim() || '',
     }))()`);
 
@@ -674,9 +788,10 @@ async function main() {
     if (
       afterPostRestoreExpiry.verdict !== 'Quote expired' ||
       afterPostRestoreExpiry.state !== 'inactive' ||
-      afterPostRestoreExpiry.wouldWrap !== '—'
+      afterPostRestoreExpiry.wouldWrap !== '—' ||
+      !afterPostRestoreExpiry.meta.includes('Expired ')
     ) {
-      throw new Error(`P0-2 regression: expiry watchdog failed after pageshow restore: ${JSON.stringify(afterPostRestoreExpiry)}`);
+      throw new Error(`P0-2/P2-1 regression: expiry watchdog failed after pageshow restore: ${JSON.stringify(afterPostRestoreExpiry)}`);
     }
 
     // Refresh back to comparable, then test offline/online lifecycle (P0-2 + P1-9)
@@ -722,11 +837,20 @@ async function main() {
     const afterOnlineBeforeRefresh = await evalJs(`(() => ({
       onLine: navigator.onLine,
       state: document.getElementById('verdict-heading')?.dataset?.state || '',
+      meta: document.getElementById('meta-line')?.textContent?.trim() || '',
       ctaDisabled: Boolean(document.getElementById('primary-cta')?.disabled),
     }))()`);
-    if (afterOnlineBeforeRefresh.state === 'comparable' || afterOnlineBeforeRefresh.ctaDisabled) {
-      throw new Error(`Expected non-comparable with Refresh enabled after reconnect: ${JSON.stringify(afterOnlineBeforeRefresh)}`);
+    if (
+      afterOnlineBeforeRefresh.state === 'comparable' ||
+      afterOnlineBeforeRefresh.ctaDisabled ||
+      afterOnlineBeforeRefresh.meta.includes('Expired') ||
+      !afterOnlineBeforeRefresh.meta.includes('Expires ')
+    ) {
+      throw new Error(`Expected non-comparable with Refresh enabled and non-Expired meta after reconnect: ${JSON.stringify(afterOnlineBeforeRefresh)}`);
     }
+
+    // 5. Fixed-mock-H browser checks for P1-4 (T58 two-session + T59 canary leaks) and P1-2 (history 429 cooldown)
+    const mockedChecks = await runMockedBrowserSuite(debugPort, baseUrl);
 
     // 5. Validate real same-origin WASM load and zero forbidden endpoints
     const validWasm = wasmResponses.find(
@@ -750,6 +874,8 @@ async function main() {
       initialState,
       afterDragState,
       afterEscape,
+      afterResetEscape,
+      afterResetEscapeRefresh,
       exactMatchCheck,
       localEditNetworkRequests: localEditRequests.length,
       wasmLoad: validWasm,
@@ -758,10 +884,12 @@ async function main() {
       lifecycleChecks: {
         afterPagehide,
         afterPageshowVerdict: afterPageshow.verdict,
+        afterRefreshWindow,
         afterPostRestoreExpiry,
         afterOffline,
         afterOnlineBeforeRefresh,
       },
+      mockedChecks,
       consoleErrors: consoleErrors.length,
       pageErrors: pageErrors.length,
     };
@@ -779,6 +907,570 @@ async function main() {
       }
     }
   }
+}
+
+async function openIsolatedPageCdp(debugPort) {
+  const createResp = await fetch(`http://127.0.0.1:${debugPort}/json/new?about:blank`, { method: 'PUT' });
+  const target = await createResp.json();
+  const pageCdp = new CdpClient(target.webSocketDebuggerUrl);
+  await pageCdp.ready;
+  return {
+    targetId: target.id,
+    cdp: pageCdp,
+    async close() {
+      try {
+        pageCdp.close();
+      } catch {
+        // ignore
+      }
+      try {
+        await fetch(`http://127.0.0.1:${debugPort}/json/close/${target.id}`);
+      } catch {
+        // ignore
+      }
+    },
+  };
+}
+
+function buildMockUpstreamResponder({ mockBaseSec, quoteBodies, historyRpcStatus = 200, historyRetryAfter = '7200' }) {
+  const configBody = JSON.stringify(makeSyntheticConfigAll());
+  const bscHeadBody = JSON.stringify([
+    { jsonrpc: '2.0', id: 1, result: '0x38' },
+    { jsonrpc: '2.0', id: 2, result: '0x856d4a2' },
+  ]);
+  const bscPinnedBody = JSON.stringify(makeSyntheticBscPinnedBatch({ blockTimestampSec: mockBaseSec - 1 }));
+  const bscPostBody = JSON.stringify(makeSyntheticBscPostHeaderBatch({ blockTimestampSec: mockBaseSec - 1 }));
+  const fxHist = makeSyntheticHistoricalFixtures();
+  const histRpcBody = JSON.stringify([
+    { jsonrpc: '2.0', id: 101, result: '0x38' },
+    { jsonrpc: '2.0', id: 102, result: fxHist.receipt },
+    { jsonrpc: '2.0', id: 103, result: fxHist.block },
+  ]);
+  const galileoHealthBody = JSON.stringify(fxHist.galileoHealth);
+  const galileoTagBody = JSON.stringify(fxHist.galileoNullifiers);
+
+  let quoteIdx = 0;
+  let historyRpcCalls = 0;
+
+  return {
+    getHistoryRpcCalls: () => historyRpcCalls,
+    respond(url, method, postData) {
+      if (method === 'OPTIONS') {
+        return {
+          status: 204,
+          headers: [
+            { name: 'Access-Control-Allow-Origin', value: '*' },
+            { name: 'Access-Control-Allow-Methods', value: 'GET, POST, OPTIONS' },
+            { name: 'Access-Control-Allow-Headers', value: 'Content-Type, Accept' },
+          ],
+          body: '',
+        };
+      }
+      const corsHeaders = [
+        { name: 'Access-Control-Allow-Origin', value: '*' },
+        { name: 'Access-Control-Expose-Headers', value: 'Retry-After' },
+        { name: 'Content-Type', value: 'application/json' },
+      ];
+      if (url.includes('/configuration/all')) {
+        return { status: 200, headers: corsHeaders, body: configBody };
+      }
+      if (url.includes('/swap/bsc/quote')) {
+        const body = quoteBodies[Math.min(quoteIdx, quoteBodies.length - 1)];
+        quoteIdx++;
+        return { status: 200, headers: corsHeaders, body };
+      }
+      if (url.includes('/health')) {
+        return { status: 200, headers: corsHeaders, body: galileoHealthBody };
+      }
+      if (url.includes('/nullifying-transactions')) {
+        return { status: 200, headers: corsHeaders, body: galileoTagBody };
+      }
+      const reqs = JSON.parse(postData || '[]');
+      if (reqs.some((r) => r.id === 101)) {
+        historyRpcCalls++;
+        if (historyRpcStatus === 429) {
+          return {
+            status: 429,
+            headers: [...corsHeaders, { name: 'Retry-After', value: historyRetryAfter }],
+            body: '',
+          };
+        }
+        return { status: 200, headers: corsHeaders, body: histRpcBody };
+      }
+      if (reqs.some((r) => r.id === 1)) {
+        return { status: 200, headers: corsHeaders, body: bscHeadBody };
+      }
+      if (reqs.some((r) => r.id === 10)) {
+        return { status: 200, headers: corsHeaders, body: bscPinnedBody };
+      }
+      return { status: 200, headers: corsHeaders, body: bscPostBody };
+    },
+  };
+}
+
+async function runSingleMockedSession({
+  debugPort,
+  baseUrl,
+  responder,
+  armWorkerCanaryHook = false,
+  runBody,
+}) {
+  const handle = await openIsolatedPageCdp(debugPort);
+  const pageCdp = handle.cdp;
+  const outbound = [];
+  const consoleMessages = [];
+  const pageExceptions = [];
+
+  try {
+    pageCdp.on('Runtime.consoleAPICalled', (p) => {
+      consoleMessages.push({
+        type: p.type,
+        text: p.args.map((a) => a.value ?? a.description ?? '').join(' '),
+      });
+    });
+    pageCdp.on('Runtime.exceptionThrown', (p) => {
+      pageExceptions.push(p.exceptionDetails?.text || 'Uncaught exception');
+    });
+    pageCdp.on('Fetch.requestPaused', async (p, sessionId) => {
+      try {
+        if (p.request.method !== 'OPTIONS') {
+          outbound.push({
+            url: p.request.url,
+            method: p.request.method,
+            body: p.request.postData ?? null,
+          });
+        }
+        const reply = responder.respond(p.request.url, p.request.method, p.request.postData ?? null);
+        await pageCdp.send(
+          'Fetch.fulfillRequest',
+          {
+            requestId: p.requestId,
+            responseCode: reply.status,
+            responseHeaders: reply.headers,
+            body: Buffer.from(reply.body, 'utf8').toString('base64'),
+          },
+          sessionId,
+        );
+      } catch {
+        // Ignore if session closed mid-flight
+      }
+    });
+    pageCdp.on('Target.attachedToTarget', async (p) => {
+      try {
+        await pageCdp.send('Runtime.enable', {}, p.sessionId);
+        await pageCdp.send('Log.enable', {}, p.sessionId);
+        await pageCdp.send('Fetch.enable', { patterns: [{ urlPattern: 'https://*' }] }, p.sessionId);
+        if (armWorkerCanaryHook && (p.targetInfo?.url || '').includes('arm.worker')) {
+          await pageCdp.send(
+            'Runtime.evaluate',
+            {
+              expression: `(() => {
+                let callIdx = 0;
+                const origGetRandom = crypto.getRandomValues.bind(crypto);
+                crypto.getRandomValues = (arr) => {
+                  const out = origGetRandom(arr);
+                  if (arr instanceof Uint8Array && arr.length === 32) {
+                    callIdx++;
+                    arr.fill((0x50 + callIdx) & 0xff);
+                  }
+                  return out;
+                };
+              })();`,
+            },
+            p.sessionId,
+          );
+        }
+      } catch {
+        // Ignore short-lived workers
+      } finally {
+        try {
+          await pageCdp.send('Runtime.runIfWaitingForDebugger', {}, p.sessionId);
+        } catch {
+          // Ignore
+        }
+      }
+    });
+
+    await pageCdp.send('Page.enable');
+    await pageCdp.send('Runtime.enable');
+    await pageCdp.send('Log.enable');
+    await pageCdp.send('Fetch.enable', { patterns: [{ urlPattern: 'https://*' }] });
+    await pageCdp.send('Target.setAutoAttach', {
+      autoAttach: true,
+      waitForDebuggerOnStart: true,
+      flatten: true,
+    });
+
+    // Instrument Worker.postMessage (both page -> worker and worker -> page) inside test harness only
+    await pageCdp.send('Page.addScriptToEvaluateOnNewDocument', {
+      source: `(() => {
+        const serializeSafe = (v) => JSON.parse(JSON.stringify(v, (_k, val) => (typeof val === 'bigint' ? val.toString() : val)));
+        window.__workerSent = [];
+        window.__workerReceived = [];
+        const OrigWorker = window.Worker;
+        window.Worker = class InstrumentedWorker extends OrigWorker {
+          constructor(url, opts) {
+            super(url, opts);
+            const name = opts?.name || String(url);
+            this.addEventListener('message', (ev) => {
+              try {
+                window.__workerReceived.push({ name, data: serializeSafe(ev.data) });
+              } catch {
+                window.__workerReceived.push({ name, data: String(ev.data) });
+              }
+            });
+            const origPost = this.postMessage.bind(this);
+            this.postMessage = (msg, transfer) => {
+              window.__workerSent.push({
+                name,
+                msg: serializeSafe(msg),
+                transferCount: Array.isArray(transfer) ? transfer.length : 0,
+              });
+              return origPost(msg, transfer);
+            };
+          }
+        };
+      })();`,
+    });
+
+    await pageCdp.send('Page.navigate', { url: baseUrl });
+    await new Promise((r) => setTimeout(r, 150));
+    const evalJs = async (expression) => {
+      const r = await pageCdp.send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true });
+      if (r.exceptionDetails) {
+        const desc = r.exceptionDetails.exception?.description || r.exceptionDetails.text;
+        throw new Error(`Mocked eval error: ${desc}`);
+      }
+      return r.result?.value;
+    };
+
+    const result = await runBody({ pageCdp, evalJs, outbound, consoleMessages, pageExceptions });
+    if (pageExceptions.length > 0) {
+      throw new Error(`Page exceptions in mocked check: ${JSON.stringify(pageExceptions)}`);
+    }
+    return { result, outbound, consoleMessages, pageExceptions };
+  } finally {
+    await handle.close();
+  }
+}
+
+async function waitUntil(predicate, timeoutMs = 15_000, label = 'condition') {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (predicate()) return;
+    await new Promise((r) => setTimeout(r, 80));
+  }
+  throw new Error(`Timed out waiting for ${label}`);
+}
+
+async function runMockedBrowserSuite(debugPort, baseUrl) {
+  const mockBaseSec = Math.floor(Date.now() / 1000);
+  const mockExpirySec = mockBaseSec + 60;
+
+  // --- (A) T58: Fixed-mock-H two-session browser check with distinct T edited BEFORE Refresh quote ---
+  const t58QuoteBodies = [
+    JSON.stringify(makeSyntheticQuoteResponse({ buyAmount: Q1_BEBOP_AMOUNT, expirySec: mockExpirySec, quoteId: 't58-q1' })),
+    JSON.stringify(makeSyntheticQuoteResponse({ buyAmount: Q2_BEBOP_AMOUNT, expirySec: mockExpirySec, quoteId: 't58-q2' })),
+  ];
+
+  async function runT58Session(targetText) {
+    const responder = buildMockUpstreamResponder({ mockBaseSec, quoteBodies: t58QuoteBodies });
+    return await runSingleMockedSession({
+      debugPort,
+      baseUrl,
+      responder,
+      async runBody({ evalJs, outbound }) {
+        await waitForComparable(evalJs, 20_000);
+        await waitUntil(() => outbound.length >= 8, 10_000, 'T58 gen1 all 8 requests incl history');
+        const gen1Snapshot = outbound.slice();
+        const preEditWorkerCount = await evalJs(`window.__workerSent.length`);
+
+        // Edit T multiple times and settle on distinct targetText BEFORE Refresh quote
+        await evalJs(`(() => {
+          const input = document.getElementById('cutline-target-input');
+          input.focus();
+          for (const val of ['0.01395', '0.01385', ${JSON.stringify(targetText)}]) {
+            input.value = val;
+            input.dispatchEvent(new Event('input', { bubbles: true }));
+          }
+          input.blur();
+        })()`);
+        await new Promise((r) => setTimeout(r, 150));
+
+        const postEditWorkerCount = await evalJs(`window.__workerSent.length`);
+        if (outbound.length !== gen1Snapshot.length || postEditWorkerCount !== preEditWorkerCount) {
+          throw new Error(`T58 edit leaked outbound/worker traffic: req ${gen1Snapshot.length}->${outbound.length}, worker ${preEditWorkerCount}->${postEditWorkerCount}`);
+        }
+
+        // Click Refresh quote (Gen 2) WITH distinct T already set
+        await evalJs(`(() => {
+          const btn = [...document.querySelectorAll('#secondary-actions button')].find((b) => b.textContent?.trim() === 'Refresh quote');
+          if (!btn) throw new Error('Refresh quote button missing in T58');
+          btn.click();
+        })()`);
+        await waitUntil(() => outbound.length >= 16, 15_000, 'T58 gen2 all 8 requests incl history');
+        await waitForComparable(evalJs, 20_000);
+
+        const finalState = await evalJs(`(() => ({
+          verdict: document.getElementById('verdict-heading')?.textContent?.trim() || '',
+          targetVal: document.getElementById('cutline-target-input')?.value || '',
+          wouldWrap: document.querySelector('.output-readout-value')?.textContent?.trim() || '',
+          workerSent: window.__workerSent,
+        }))()`);
+        return { gen1Count: gen1Snapshot.length, finalState };
+      },
+    });
+  }
+
+  const sA = await runT58Session('0.013987654321098765');
+  const sB = await runT58Session('0.013812345678901234');
+
+  const canonicalize = (reqs) => {
+    const sortKey = (r) => `${r.url}\0${r.method}\0${r.body ?? ''}`;
+    const g1 = reqs.slice(0, 8).slice().sort((a, b) => sortKey(a).localeCompare(sortKey(b)));
+    const g2 = reqs.slice(8).slice().sort((a, b) => sortKey(a).localeCompare(sortKey(b)));
+    return [...g1, ...g2];
+  };
+  const canonA = canonicalize(sA.outbound);
+  const canonB = canonicalize(sB.outbound);
+  if (canonA.length !== 16 || JSON.stringify(canonA) !== JSON.stringify(canonB)) {
+    throw new Error(`T58 browser mismatch between distinct-T sessions: A=${JSON.stringify(canonA)} B=${JSON.stringify(canonB)}`);
+  }
+  if (JSON.stringify(sA.result.finalState.workerSent) !== JSON.stringify(sB.result.finalState.workerSent)) {
+    throw new Error(`T58 browser worker postMessage mismatch between distinct-T sessions`);
+  }
+  if (
+    sA.result.finalState.verdict !== 'Below target' ||
+    sB.result.finalState.verdict !== 'Above target' ||
+    sA.result.finalState.targetVal !== '0.013987654321098765' ||
+    sB.result.finalState.targetVal !== '0.013812345678901234'
+  ) {
+    throw new Error(`T58 browser final state unexpected: A=${JSON.stringify(sA.result.finalState)} B=${JSON.stringify(sB.result.finalState)}`);
+  }
+
+  // --- (B) T59: Browser synthetic canary leak check across ALL surfaces ---
+  const t59BaseSec = Math.floor(Date.now() / 1000);
+  const t59ExpirySec = t59BaseSec + 60;
+  const canaryTarget = '0.013977777777777777';
+  const canaryQuoteId = 'CANARY-QUOTE-ID-T59';
+  const canaryHookHex = 'cafebabe00112233445566778899aabbccddeeff';
+  const canaryHookBase64 = Buffer.from(canaryHookHex, 'hex').toString('base64').slice(0, 20);
+  const canaryTxData = encodeFunctionData({
+    abi: BEBOP_ROUTER_SWAP_ABI,
+    functionName: 'swap',
+    args: [
+      PINS.fixedSellAmount,
+      {
+        fromAmount: PINS.fixedSellAmount,
+        toAmount: Q1_BEBOP_AMOUNT,
+        limitAmount: 0n,
+        fromToken: PINS.usdtAddress,
+        toToken: PINS.spybAddress,
+        pmmFromToken: PINS.usdtAddress,
+        pmmToToken: PINS.spybAddress,
+        tokensOwner: PINS.genericCallForwarderAddress,
+        receiver: PINS.genericCallForwarderAddress,
+        originAddress: PINS.genericCallForwarderAddress,
+        oracle: '0x0000000000000000000000000000000000000000',
+        checker: '0x0000000000000000000000000000000000000000',
+        info: (BigInt(t59ExpirySec) << 64n) | 1n,
+        routerNonce: 1n,
+        unsignedFlags: 0n,
+      },
+      '0x',
+      '0x00000000000000000000000000000000',
+      '0x0000000000000000',
+      [
+        {
+          targetContract: PINS.bebopRouterAddress,
+          data: `0x${canaryHookHex}`,
+          hookSignature: '0x00',
+          flags: 0n,
+        },
+      ],
+    ],
+  });
+
+  // Compute exact deterministic keys derived from arm.worker's canary crypto.getRandomValues hook
+  const seedAuth = Buffer.alloc(32, 0x51);
+  const seedNull = Buffer.alloc(32, 0x52);
+  const seedEnc = Buffer.alloc(32, 0x53);
+  const seedDisc = Buffer.alloc(32, 0x54);
+  const nkBytes = createHmac('sha256', seedNull).update(Buffer.alloc(0)).digest();
+  const cnkBytes = createHash('sha256').update(nkBytes).digest();
+  const authPriv = createHmac('sha256', seedAuth).update(Buffer.alloc(0)).digest();
+  const encPriv = createHmac('sha256', seedEnc).update(Buffer.alloc(0)).digest();
+  const discPriv = createHmac('sha256', seedDisc).update(Buffer.alloc(0)).digest();
+
+  const nonTargetCanaries = [
+    canaryQuoteId,
+    canaryHookHex,
+    canaryHookBase64,
+    seedAuth.toString('hex').slice(0, 24),
+    seedNull.toString('hex').slice(0, 24),
+    seedEnc.toString('hex').slice(0, 24),
+    nkBytes.toString('hex'),
+    nkBytes.toString('base64'),
+    cnkBytes.toString('hex'),
+    authPriv.toString('hex'),
+    encPriv.toString('hex'),
+    discPriv.toString('hex'),
+    Buffer.alloc(32, 0x56).toString('base64').slice(0, 24),
+  ];
+  const targetCanaries = [canaryTarget, '77777777', '13977777777777777'];
+
+  const t59Responder = buildMockUpstreamResponder({
+    mockBaseSec: t59BaseSec,
+    quoteBodies: [
+      JSON.stringify(
+        makeSyntheticQuoteResponse({
+          buyAmount: Q1_BEBOP_AMOUNT,
+          expirySec: t59ExpirySec,
+          quoteId: canaryQuoteId,
+          txData: canaryTxData,
+        }),
+      ),
+    ],
+  });
+
+  const t59Run = await runSingleMockedSession({
+    debugPort,
+    baseUrl,
+    responder: t59Responder,
+    armWorkerCanaryHook: true,
+    async runBody({ evalJs, outbound, consoleMessages }) {
+      await waitForComparable(evalJs, 20_000);
+      await waitUntil(() => outbound.length >= 8, 10_000, 'T59 all 8 requests');
+
+      // Enter canary T, exercise validation error path, restore canary T, and open Trace panel
+      await evalJs(`(() => {
+        const input = document.getElementById('cutline-target-input');
+        input.focus();
+        input.value = ${JSON.stringify(canaryTarget)};
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        input.value = ${JSON.stringify(`${canaryTarget}bad`)};
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+        input.blur();
+        document.getElementById('primary-cta').click();
+      })()`);
+      await new Promise((r) => setTimeout(r, 250));
+
+      const snapshot = await evalJs(`(() => {
+        const clone = document.documentElement.cloneNode(true);
+        const cloneInput = clone.querySelector('#cutline-target-input');
+        if (cloneInput) {
+          cloneInput.value = '';
+          cloneInput.removeAttribute('value');
+        }
+        const cloneHandle = clone.querySelector('.ruler-handle-hit');
+        if (cloneHandle) {
+          cloneHandle.removeAttribute('aria-valuetext');
+        }
+        return {
+          localStorage: Object.entries(localStorage),
+          sessionStorage: Object.entries(sessionStorage),
+          cookie: document.cookie,
+          href: location.href,
+          fullDom: document.documentElement.outerHTML + '\\n' + (document.body.textContent || ''),
+          domExcludingAllowedTarget: clone.outerHTML + '\\n' + (clone.textContent || ''),
+          errorText: document.getElementById('target-error')?.textContent || '',
+          workerSent: window.__workerSent,
+          workerReceived: window.__workerReceived,
+        };
+      })()`);
+
+      const surfacesForAllCanaries = {
+        localStorage: JSON.stringify(snapshot.localStorage),
+        sessionStorage: JSON.stringify(snapshot.sessionStorage),
+        cookie: snapshot.cookie,
+        url: snapshot.href,
+        domExcludingAllowedTarget: snapshot.domExcludingAllowedTarget,
+        errors: snapshot.errorText,
+        console: JSON.stringify(consoleMessages),
+        workerSent: JSON.stringify(snapshot.workerSent),
+        workerReceivedAndPublicSummary: JSON.stringify(snapshot.workerReceived),
+        outboundRequests: JSON.stringify(outbound),
+      };
+
+      for (const [surfaceName, dump] of Object.entries(surfacesForAllCanaries)) {
+        for (const canary of [...targetCanaries, ...nonTargetCanaries]) {
+          if (dump.includes(canary)) {
+            throw new Error(`T59 browser leak detected in ${surfaceName}: leaked canary (${canary.slice(0, 12)}...)`);
+          }
+        }
+      }
+      // Non-target canaries (keys, nullifierKey, witness, quoteId) MUST NOT appear anywhere in fullDom either
+      for (const canary of nonTargetCanaries) {
+        if (snapshot.fullDom.includes(canary)) {
+          throw new Error(`T59 browser leak detected in fullDom: leaked non-target canary (${canary.slice(0, 12)}...)`);
+        }
+      }
+      if (snapshot.localStorage.length !== 0 || snapshot.sessionStorage.length !== 0 || snapshot.cookie !== '') {
+        throw new Error(`T59 browser expected empty storage/cookie`);
+      }
+      return {
+        canariesChecked: targetCanaries.length + nonTargetCanaries.length,
+        surfacesChecked: Object.keys(surfacesForAllCanaries).length + 1,
+        consoleCount: consoleMessages.length,
+      };
+    },
+  });
+
+  // --- (C) P1-2: Browser history 429 cooldown across Refresh quote ---
+  const p12BaseSec = Math.floor(Date.now() / 1000);
+  const p12ExpirySec = p12BaseSec + 60;
+  const p12Responder = buildMockUpstreamResponder({
+    mockBaseSec: p12BaseSec,
+    quoteBodies: [
+      JSON.stringify(makeSyntheticQuoteResponse({ buyAmount: Q1_BEBOP_AMOUNT, expirySec: p12ExpirySec, quoteId: 'p12-q1' })),
+      JSON.stringify(makeSyntheticQuoteResponse({ buyAmount: Q2_BEBOP_AMOUNT, expirySec: p12ExpirySec, quoteId: 'p12-q2' })),
+    ],
+    historyRpcStatus: 429,
+    historyRetryAfter: '7200',
+  });
+  const p12Run = await runSingleMockedSession({
+    debugPort,
+    baseUrl,
+    responder: p12Responder,
+    async runBody({ evalJs }) {
+      await waitForComparable(evalJs, 20_000);
+      await waitUntil(() => p12Responder.getHistoryRpcCalls() === 1, 10_000, 'P1-2 first history 429');
+      // Edit T and Refresh quote -> main verdict MUST succeed and history RPC MUST NOT fire a second time
+      await evalJs(`(() => {
+        const input = document.getElementById('cutline-target-input');
+        input.value = '0.01380';
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        const btn = [...document.querySelectorAll('#secondary-actions button')].find((b) => b.textContent?.trim() === 'Refresh quote');
+        if (!btn) throw new Error('Refresh quote button missing in P1-2');
+        btn.click();
+      })()`);
+      await waitForComparable(evalJs, 20_000);
+      await new Promise((r) => setTimeout(r, 800));
+      if (p12Responder.getHistoryRpcCalls() !== 1) {
+        throw new Error(`P1-2 browser regression: expected 1 history RPC call across Refresh quote, got ${p12Responder.getHistoryRpcCalls()}`);
+      }
+      await evalJs(`document.getElementById('primary-cta').click()`);
+      await new Promise((r) => setTimeout(r, 200));
+      const traceText = await evalJs(`document.getElementById('trace-region')?.textContent || ''`);
+      if (!traceText.includes('Earlier record rate-limited')) {
+        throw new Error(`P1-2 browser regression: expected honest rate-limited notice in Trace, got: ${traceText}`);
+      }
+      return { historyRpcCalls: p12Responder.getHistoryRpcCalls(), hasRateLimitedNotice: true };
+    },
+  });
+
+  return {
+    t58Browser: {
+      requestsPerSession: canonA.length,
+      byteIdenticalRequests: true,
+      byteIdenticalWorkerMessages: true,
+      verdictA: sA.result.finalState.verdict,
+      verdictB: sB.result.finalState.verdict,
+    },
+    t59Browser: t59Run.result,
+    p12History429Browser: p12Run.result,
+  };
 }
 
 main().catch((err) => {

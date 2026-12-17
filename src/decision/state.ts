@@ -110,11 +110,13 @@ export interface TargetMemoryState {
   readonly route: RouteId;
   readonly targetAtomic: bigint | null;
   readonly previousValidTarget: bigint | null;
+  readonly previousValidIsSample: boolean;
   readonly isSampleTarget: boolean;
   readonly inputText: string;
   readonly inputStatus: 'sample' | 'valid' | 'editing' | 'invalid';
   readonly inputError: string | null;
   readonly dragAnchorTarget: bigint | null;
+  readonly dragAnchorIsSample: boolean | null;
 }
 
 export interface CutlineState {
@@ -125,6 +127,7 @@ export interface CutlineState {
   readonly snapshot: GenerationSnapshot;
   readonly target: TargetMemoryState;
   readonly history: HistoricalExampleRecord | null;
+  readonly historyRetryAfterUntilMs: number | null;
   readonly traceOpen: boolean;
   readonly wasmRetryUsed: boolean;
 }
@@ -142,6 +145,26 @@ export const REFRESH_THRESHOLD_MS = 5_000;
  */
 export function getCommonMonoMs(): number {
   return performance.timeOrigin + performance.now();
+}
+
+export function createHistoryRateLimitedRecord(
+  retryAfterUntilMs: number,
+  wallNowMs: number,
+): HistoricalExampleRecord {
+  const remainingSec = Math.max(1, Math.ceil((retryAfterUntilMs - wallNowMs) / 1000));
+  return {
+    status: 'unavailable',
+    receipt: null,
+    galileoHealth: null,
+    galileoMatched: false,
+    observedAtSec: Math.floor(wallNowMs / 1000),
+    reason: 'history_rate_limited',
+    retryAfterSec: remainingSec,
+  };
+}
+
+export function shouldSkipHistoryFetch(state: CutlineState, wallNowMs: number): boolean {
+  return state.historyRetryAfterUntilMs !== null && wallNowMs < state.historyRetryAfterUntilMs;
 }
 
 export function createInitialState(route: RouteId = 'spyb'): CutlineState {
@@ -162,13 +185,16 @@ export function createInitialState(route: RouteId = 'spyb'): CutlineState {
       route,
       targetAtomic: null,
       previousValidTarget: null,
+      previousValidIsSample: true,
       isSampleTarget: true,
       inputText: '',
       inputStatus: 'sample',
       inputError: null,
       dragAnchorTarget: null,
+      dragAnchorIsSample: null,
     },
     history: null,
+    historyRetryAfterUntilMs: null,
     traceOpen: false,
     wasmRetryUsed: false,
   };
@@ -177,10 +203,11 @@ export function createInitialState(route: RouteId = 'spyb'): CutlineState {
 export function startNewGeneration(
   state: CutlineState,
   nextRoute: RouteId = state.route,
-  options?: { readonly resetWasmRetry?: boolean },
+  options?: { readonly resetWasmRetry?: boolean; readonly wallNowMs?: number },
 ): CutlineState {
   const nextGen = state.generation + 1;
   const routeChanged = nextRoute !== state.route;
+  const wallNowMs = options?.wallNowMs ?? Date.now();
 
   // Preserve direct user target T on same pair; clear completely when switching pairs (T06, T57)
   const nextTarget: TargetMemoryState = routeChanged
@@ -188,16 +215,25 @@ export function startNewGeneration(
         route: nextRoute,
         targetAtomic: null,
         previousValidTarget: null,
+        previousValidIsSample: true,
         isSampleTarget: true,
         inputText: '',
         inputStatus: 'sample',
         inputError: null,
         dragAnchorTarget: null,
+        dragAnchorIsSample: null,
       }
     : {
         ...state.target,
         dragAnchorTarget: null,
+        dragAnchorIsSample: null,
       };
+
+  // Persist history 429 cooldown outside per-generation worker lifecycle without blocking main verdict (P1-2)
+  const activeHistoryCooldown =
+    state.historyRetryAfterUntilMs !== null && wallNowMs < state.historyRetryAfterUntilMs
+      ? state.historyRetryAfterUntilMs
+      : null;
 
   return {
     ...state,
@@ -214,10 +250,26 @@ export function startNewGeneration(
       retryAfterUntilMs: state.snapshot.retryAfterUntilMs,
     },
     target: nextTarget,
-    history: null,
+    history:
+      activeHistoryCooldown !== null
+        ? createHistoryRateLimitedRecord(activeHistoryCooldown, wallNowMs)
+        : null,
+    historyRetryAfterUntilMs: activeHistoryCooldown,
     traceOpen: false,
     wasmRetryUsed: options?.resetWasmRetry ? false : state.wasmRetryUsed,
   };
+}
+
+export function getQuoteRemainingMs(
+  quote: PublicQuoteSummary,
+  wallNowMs: number,
+  monoNowMs: number,
+): number {
+  const wallElapsed = wallNowMs - quote.receivedWallMs;
+  const monoElapsed = monoNowMs - quote.receivedMonoMs;
+  const conservativeElapsedMs = Math.max(0, wallElapsed, monoElapsed);
+  const initialRemainingMs = quote.expirySec * 1000 - quote.receivedWallMs;
+  return initialRemainingMs - conservativeElapsedMs;
 }
 
 export function evaluateClockAndExpiry(
@@ -371,11 +423,13 @@ function tryFinalizeGeneration(
       route: state.route,
       targetAtomic: sample,
       previousValidTarget: sample,
+      previousValidIsSample: true,
       isSampleTarget: true,
       inputText: formatUnitsPadded(sample, 18, scale.tickFracDigits),
       inputStatus: 'sample',
       inputError: null,
       dragAnchorTarget: null,
+      dragAnchorIsSample: null,
     };
   }
 
@@ -551,6 +605,38 @@ export function applyOnlineTransition(state: CutlineState): CutlineState {
   };
 }
 
+export function applyHistoryResult(
+  state: CutlineState,
+  generation: number,
+  history: HistoricalExampleRecord,
+  wallNowMs: number,
+): CutlineState {
+  if (generation !== state.generation) {
+    return state;
+  }
+  let nextCooldown =
+    state.historyRetryAfterUntilMs !== null && wallNowMs < state.historyRetryAfterUntilMs
+      ? state.historyRetryAfterUntilMs
+      : null;
+
+  if (
+    history.retryAfterSec !== undefined &&
+    Number.isSafeInteger(history.retryAfterSec) &&
+    history.retryAfterSec > 0
+  ) {
+    const candidateUntil = wallNowMs + history.retryAfterSec * 1000;
+    nextCooldown = nextCooldown !== null ? Math.max(nextCooldown, candidateUntil) : candidateUntil;
+  } else if (history.status !== 'unavailable') {
+    nextCooldown = null;
+  }
+
+  return {
+    ...state,
+    history,
+    historyRetryAfterUntilMs: nextCooldown,
+  };
+}
+
 export function applyTimingTick(
   state: CutlineState,
   wallNowMs: number,
@@ -567,6 +653,16 @@ export function applyTimingTick(
         ...nextState.snapshot,
         retryAfterUntilMs: null,
       },
+    };
+  }
+
+  if (
+    nextState.historyRetryAfterUntilMs !== null &&
+    wallNowMs >= nextState.historyRetryAfterUntilMs
+  ) {
+    nextState = {
+      ...nextState,
+      historyRetryAfterUntilMs: null,
     };
   }
 
@@ -608,7 +704,6 @@ export function editTargetText(state: CutlineState, rawText: string): CutlineSta
         inputText: rawText,
         inputStatus: 'editing',
         inputError: null,
-        isSampleTarget: false,
       },
     };
   }
@@ -620,20 +715,19 @@ export function editTargetText(state: CutlineState, rawText: string): CutlineSta
         inputText: rawText,
         inputStatus: 'invalid',
         inputError: parsed.message,
-        isSampleTarget: false,
       },
     };
   }
-  const prev =
-    state.target.targetAtomic !== null && state.target.targetAtomic !== parsed.value
-      ? state.target.targetAtomic
-      : state.target.previousValidTarget;
+  const changed = state.target.targetAtomic !== null && state.target.targetAtomic !== parsed.value;
+  const prev = changed ? state.target.targetAtomic : state.target.previousValidTarget;
+  const prevIsSample = changed ? state.target.isSampleTarget : state.target.previousValidIsSample;
   return {
     ...state,
     target: {
       ...state.target,
       targetAtomic: parsed.value,
       previousValidTarget: prev,
+      previousValidIsSample: prevIsSample,
       isSampleTarget: false,
       inputText: rawText,
       inputStatus: 'valid',
@@ -668,6 +762,7 @@ export function beginTargetDrag(state: CutlineState): CutlineState {
     target: {
       ...state.target,
       dragAnchorTarget: state.target.targetAtomic,
+      dragAnchorIsSample: state.target.isSampleTarget,
     },
   };
 }
@@ -680,11 +775,18 @@ export function setTargetAtomic(
   value: bigint,
   options?: { readonly duringDrag?: boolean; readonly tickFracDigits?: number },
 ): CutlineState {
+  const changedDirect =
+    !options?.duringDrag && state.target.targetAtomic !== null && state.target.targetAtomic !== value;
   const prev = options?.duringDrag
     ? state.target.dragAnchorTarget ?? state.target.previousValidTarget
-    : state.target.targetAtomic !== null && state.target.targetAtomic !== value
+    : changedDirect
       ? state.target.targetAtomic
       : state.target.previousValidTarget;
+  const prevIsSample = options?.duringDrag
+    ? state.target.dragAnchorIsSample ?? state.target.previousValidIsSample
+    : changedDirect
+      ? state.target.isSampleTarget
+      : state.target.previousValidIsSample;
 
   const formatted =
     options?.tickFracDigits !== undefined
@@ -697,6 +799,7 @@ export function setTargetAtomic(
       ...state.target,
       targetAtomic: value,
       previousValidTarget: prev,
+      previousValidIsSample: prevIsSample,
       isSampleTarget: false,
       inputText: formatted,
       inputStatus: 'valid',
@@ -711,12 +814,13 @@ export function endTargetDrag(state: CutlineState): CutlineState {
     target: {
       ...state.target,
       dragAnchorTarget: null,
+      dragAnchorIsSample: null,
     },
   };
 }
 
 /**
- * Undo / Escape: restore previous valid target locally (0 network, 0 worker calls).
+ * Undo / Escape: restore previous valid target AND its sample flag atomically (0 network, 0 worker calls, P1-1).
  */
 export function undoTarget(state: CutlineState): CutlineState {
   const outputM = state.snapshot.build?.outputM;
@@ -738,6 +842,7 @@ export function undoTarget(state: CutlineState): CutlineState {
         inputStatus: state.target.isSampleTarget ? 'sample' : 'valid',
         inputError: null,
         dragAnchorTarget: null,
+        dragAnchorIsSample: null,
       },
     };
   }
@@ -746,19 +851,24 @@ export function undoTarget(state: CutlineState): CutlineState {
   if (fallback === null) {
     return resetTargetToSample(state);
   }
+  const fallbackIsSample = state.target.previousValidIsSample;
   const scale = outputM ? computeRulerScale(outputM, fallback) : null;
   const formatted = scale ? formatUnitsPadded(fallback, 18, scale.tickFracDigits) : formatUnitsExact(fallback, 18);
   const current = state.target.targetAtomic;
+  const currentIsSample = state.target.isSampleTarget;
   return {
     ...state,
     target: {
       ...state.target,
       targetAtomic: fallback,
       previousValidTarget: current ?? fallback,
+      previousValidIsSample: current !== null ? currentIsSample : fallbackIsSample,
+      isSampleTarget: fallbackIsSample,
       inputText: formatted,
-      inputStatus: state.target.isSampleTarget ? 'sample' : 'valid',
+      inputStatus: fallbackIsSample ? 'sample' : 'valid',
       inputError: null,
       dragAnchorTarget: null,
+      dragAnchorIsSample: null,
     },
   };
 }
@@ -779,11 +889,13 @@ export function resetTargetToSample(state: CutlineState): CutlineState {
       route: state.route,
       targetAtomic: sample,
       previousValidTarget: state.target.targetAtomic ?? sample,
+      previousValidIsSample: state.target.targetAtomic !== null ? state.target.isSampleTarget : true,
       isSampleTarget: true,
       inputText: formatUnitsPadded(sample, 18, scale.tickFracDigits),
       inputStatus: 'sample',
       inputError: null,
       dragAnchorTarget: null,
+      dragAnchorIsSample: null,
     },
   };
 }
@@ -827,4 +939,39 @@ export function formatUtcTime(unixSec: number): string {
   const mm = String(d.getUTCMinutes()).padStart(2, '0');
   const ss = String(d.getUTCSeconds()).padStart(2, '0');
   return `${hh}:${mm}:${ss} UTC`;
+}
+
+/**
+ * Format top meta line honestly (P2-1):
+ * Show "Expired HH:MM:SS UTC" ONLY when the quote's remaining time is actually <= 0.
+ * For refresh_required with remainingSec > 0 or post-reconnect, show "Expires HH:MM:SS UTC"
+ * (or honest reconnect label), never premature "Expired".
+ */
+export function formatMetaLine(
+  state: CutlineState,
+  wallNowMs: number,
+  monoNowMs: number,
+): string {
+  const quote = state.snapshot.quote;
+  const buySymbol = state.route === 'spyb' ? 'SPYB' : 'WBNB';
+
+  if (quote && state.phase === 'comparable') {
+    return `${quote.pairLabel} · Bebop · ${formatUtcTime(quote.receivedAtSec)} · Expires ${formatUtcTime(quote.expirySec)}`;
+  }
+
+  if (quote && (state.phase === 'quote_expired' || state.phase === 'refresh_required')) {
+    const remainingMs = getQuoteRemainingMs(quote, wallNowMs, monoNowMs);
+    if (remainingMs <= 0) {
+      return `${quote.pairLabel} · Bebop · Expired ${formatUtcTime(quote.expirySec)}`;
+    }
+    if (state.phase === 'refresh_required' && state.statusMessage === 'Back online — refresh quote') {
+      return `${quote.pairLabel} · Bebop · Reconnected — refresh required · Expires ${formatUtcTime(quote.expirySec)}`;
+    }
+    if (state.phase === 'refresh_required') {
+      return `${quote.pairLabel} · Bebop · ${formatUtcTime(quote.receivedAtSec)} · Expires ${formatUtcTime(quote.expirySec)}`;
+    }
+    return `${quote.pairLabel} · Bebop · Refresh required · Expires ${formatUtcTime(quote.expirySec)}`;
+  }
+
+  return `10 USDT → ${buySymbol} · ${state.statusMessage}`;
 }
