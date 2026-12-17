@@ -20,7 +20,9 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { extname, join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
+import { build as viteBuild } from 'vite';
 import { encodeFunctionData } from 'viem';
+import { handleReadonlyRelayRequest } from '../../edge/readonly.ts';
 import { BEBOP_ROUTER_SWAP_ABI } from '../../src/read/abi.ts';
 import { PINS } from '../../src/read/registry.ts';
 import {
@@ -91,48 +93,77 @@ const MIME_MAP = {
   '.json': 'application/json',
 };
 
-function startStaticServer() {
-  const headerRules = parseHeadersFile(join(DIST_DIR, '_headers'));
+function startStaticServer(distDir = DIST_DIR, options = {}) {
+  const headerRules = parseHeadersFile(join(distDir, '_headers'));
   return new Promise((resolveServer) => {
-    const server = http.createServer((req, res) => {
-      const urlPath = (req.url || '/').split('?')[0];
-      const rel = urlPath === '/' ? 'index.html' : urlPath.replace(/^\/+/, '');
-      const fullPath = resolve(DIST_DIR, rel);
-      if (!fullPath.startsWith(DIST_DIR) || !existsSync(fullPath)) {
-        res.writeHead(404);
-        res.end('Not found');
-        return;
-      }
+    const server = http.createServer(async (req, res) => {
+      try {
+        const urlPath = (req.url || '/').split('?')[0];
+        if (urlPath === '/__bfcache-blank.html') {
+          res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+          res.end('<!doctype html><html><head><title>blank</title></head><body>blank</body></html>');
+          return;
+        }
+        if (options.relayHandler && urlPath.startsWith('/read/')) {
+          const addr = server.address();
+          const reqUrl = `http://127.0.0.1:${addr.port}${req.url || urlPath}`;
+          const webReq = new Request(reqUrl, {
+            method: req.method || 'GET',
+            headers: Object.entries(req.headers).flatMap(([k, v]) =>
+              Array.isArray(v) ? v.map((val) => [k, val]) : v !== undefined ? [[k, v]] : [],
+            ),
+          });
+          const webResp = await options.relayHandler(webReq);
+          const hdrs = {};
+          webResp.headers.forEach((v, k) => {
+            hdrs[k] = v;
+          });
+          res.writeHead(webResp.status, hdrs);
+          res.end(Buffer.from(await webResp.arrayBuffer()));
+          return;
+        }
 
-      // Append duplicate headers across matching rules exactly like Cloudflare Pages / Workers Assets (P1-6)
-      const collected = new Map();
-      for (const rule of headerRules) {
-        if (matchPattern(rule.pattern, urlPath)) {
-          for (const [k, v] of rule.headers) {
-            const lower = k.toLowerCase();
-            const prev = collected.get(lower);
-            if (!prev) {
-              collected.set(lower, { name: k, values: [v] });
-            } else {
-              prev.values.push(v);
+        const rel = urlPath === '/' ? 'index.html' : urlPath.replace(/^\/+/, '');
+        const fullPath = resolve(distDir, rel);
+        if (!fullPath.startsWith(distDir) || !existsSync(fullPath)) {
+          res.writeHead(404);
+          res.end('Not found');
+          return;
+        }
+
+        // Append duplicate headers across matching rules exactly like Cloudflare Pages / Workers Assets (P1-6)
+        const collected = new Map();
+        for (const rule of headerRules) {
+          if (matchPattern(rule.pattern, urlPath)) {
+            for (const [k, v] of rule.headers) {
+              const lower = k.toLowerCase();
+              const prev = collected.get(lower);
+              if (!prev) {
+                collected.set(lower, { name: k, values: [v] });
+              } else {
+                prev.values.push(v);
+              }
             }
           }
         }
-      }
 
-      if (!collected.has('content-type')) {
-        collected.set('content-type', {
-          name: 'Content-Type',
-          values: [MIME_MAP[extname(fullPath)] || 'application/octet-stream'],
-        });
-      }
+        if (!collected.has('content-type')) {
+          collected.set('content-type', {
+            name: 'Content-Type',
+            values: [MIME_MAP[extname(fullPath)] || 'application/octet-stream'],
+          });
+        }
 
-      for (const { name, values } of collected.values()) {
-        res.setHeader(name, values.length === 1 ? values[0] : values);
-      }
+        for (const { name, values } of collected.values()) {
+          res.setHeader(name, values.length === 1 ? values[0] : values);
+        }
 
-      res.writeHead(200);
-      res.end(readFileSync(fullPath));
+        res.writeHead(200);
+        res.end(readFileSync(fullPath));
+      } catch (err) {
+        res.writeHead(500);
+        res.end(err instanceof Error ? err.message : 'Server error');
+      }
     });
     server.listen(0, '127.0.0.1', () => {
       const addr = server.address();
@@ -932,14 +963,21 @@ async function openIsolatedPageCdp(debugPort) {
   };
 }
 
-function buildMockUpstreamResponder({ mockBaseSec, quoteBodies, historyRpcStatus = 200, historyRetryAfter = '7200' }) {
+function buildMockUpstreamResponder({
+  mockBaseSec,
+  quoteBodies,
+  quoteAmounts = [Q1_BEBOP_AMOUNT, Q2_BEBOP_AMOUNT],
+  quoteWindowSec = 60,
+  historyRpcStatus = 200,
+  historyRetryAfter = '7200',
+  primaryQuoteStatus = 200,
+  primaryRetryAfter = '4',
+}) {
   const configBody = JSON.stringify(makeSyntheticConfigAll());
   const bscHeadBody = JSON.stringify([
     { jsonrpc: '2.0', id: 1, result: '0x38' },
     { jsonrpc: '2.0', id: 2, result: '0x856d4a2' },
   ]);
-  const bscPinnedBody = JSON.stringify(makeSyntheticBscPinnedBatch({ blockTimestampSec: mockBaseSec - 1 }));
-  const bscPostBody = JSON.stringify(makeSyntheticBscPostHeaderBatch({ blockTimestampSec: mockBaseSec - 1 }));
   const fxHist = makeSyntheticHistoricalFixtures();
   const histRpcBody = JSON.stringify([
     { jsonrpc: '2.0', id: 101, result: '0x38' },
@@ -951,9 +989,23 @@ function buildMockUpstreamResponder({ mockBaseSec, quoteBodies, historyRpcStatus
 
   let quoteIdx = 0;
   let historyRpcCalls = 0;
+  let primaryQuoteCalls = 0;
+  let clockOffsetSec = 0;
+  let currentHistoryRpcStatus = historyRpcStatus;
+  let currentPrimaryQuoteStatus = primaryQuoteStatus;
 
   return {
     getHistoryRpcCalls: () => historyRpcCalls,
+    getPrimaryQuoteCalls: () => primaryQuoteCalls,
+    setClockOffsetSec: (sec) => {
+      clockOffsetSec = sec;
+    },
+    setHistoryRpcStatus: (status) => {
+      currentHistoryRpcStatus = status;
+    },
+    setPrimaryQuoteStatus: (status) => {
+      currentPrimaryQuoteStatus = status;
+    },
     respond(url, method, postData) {
       if (method === 'OPTIONS') {
         return {
@@ -971,11 +1023,29 @@ function buildMockUpstreamResponder({ mockBaseSec, quoteBodies, historyRpcStatus
         { name: 'Access-Control-Expose-Headers', value: 'Retry-After' },
         { name: 'Content-Type', value: 'application/json' },
       ];
+      const nowSec = mockBaseSec + clockOffsetSec;
       if (url.includes('/configuration/all')) {
         return { status: 200, headers: corsHeaders, body: configBody };
       }
       if (url.includes('/swap/bsc/quote')) {
-        const body = quoteBodies[Math.min(quoteIdx, quoteBodies.length - 1)];
+        primaryQuoteCalls++;
+        if (currentPrimaryQuoteStatus === 429) {
+          return {
+            status: 429,
+            headers: [...corsHeaders, { name: 'Retry-After', value: primaryRetryAfter }],
+            body: '',
+          };
+        }
+        const body =
+          quoteBodies && clockOffsetSec === 0
+            ? quoteBodies[Math.min(quoteIdx, quoteBodies.length - 1)]
+            : JSON.stringify(
+                makeSyntheticQuoteResponse({
+                  buyAmount: quoteAmounts[Math.min(quoteIdx, quoteAmounts.length - 1)],
+                  expirySec: nowSec + quoteWindowSec,
+                  quoteId: `syn-q-${quoteIdx + 1}-${clockOffsetSec}`,
+                }),
+              );
         quoteIdx++;
         return { status: 200, headers: corsHeaders, body };
       }
@@ -988,7 +1058,7 @@ function buildMockUpstreamResponder({ mockBaseSec, quoteBodies, historyRpcStatus
       const reqs = JSON.parse(postData || '[]');
       if (reqs.some((r) => r.id === 101)) {
         historyRpcCalls++;
-        if (historyRpcStatus === 429) {
+        if (currentHistoryRpcStatus === 429) {
           return {
             status: 429,
             headers: [...corsHeaders, { name: 'Retry-After', value: historyRetryAfter }],
@@ -1001,9 +1071,17 @@ function buildMockUpstreamResponder({ mockBaseSec, quoteBodies, historyRpcStatus
         return { status: 200, headers: corsHeaders, body: bscHeadBody };
       }
       if (reqs.some((r) => r.id === 10)) {
-        return { status: 200, headers: corsHeaders, body: bscPinnedBody };
+        return {
+          status: 200,
+          headers: corsHeaders,
+          body: JSON.stringify(makeSyntheticBscPinnedBatch({ blockTimestampSec: nowSec - 1 })),
+        };
       }
-      return { status: 200, headers: corsHeaders, body: bscPostBody };
+      return {
+        status: 200,
+        headers: corsHeaders,
+        body: JSON.stringify(makeSyntheticBscPostHeaderBatch({ blockTimestampSec: nowSec - 1 })),
+      };
     },
   };
 }
@@ -1013,6 +1091,8 @@ async function runSingleMockedSession({
   baseUrl,
   responder,
   armWorkerCanaryHook = false,
+  enableHttpsInterception = true,
+  getWorkerClockOffsetMs = () => 0,
   runBody,
 }) {
   const handle = await openIsolatedPageCdp(debugPort);
@@ -1020,6 +1100,12 @@ async function runSingleMockedSession({
   const outbound = [];
   const consoleMessages = [];
   const pageExceptions = [];
+  const armHookState = {
+    attachedCount: 0,
+    injectedCount: 0,
+    invocations: 0,
+    injectionErrors: [],
+  };
 
   try {
     pageCdp.on('Runtime.consoleAPICalled', (p) => {
@@ -1031,37 +1117,60 @@ async function runSingleMockedSession({
     pageCdp.on('Runtime.exceptionThrown', (p) => {
       pageExceptions.push(p.exceptionDetails?.text || 'Uncaught exception');
     });
-    pageCdp.on('Fetch.requestPaused', async (p, sessionId) => {
-      try {
-        if (p.request.method !== 'OPTIONS') {
-          outbound.push({
-            url: p.request.url,
-            method: p.request.method,
-            body: p.request.postData ?? null,
-          });
-        }
-        const reply = responder.respond(p.request.url, p.request.method, p.request.postData ?? null);
-        await pageCdp.send(
-          'Fetch.fulfillRequest',
-          {
-            requestId: p.requestId,
-            responseCode: reply.status,
-            responseHeaders: reply.headers,
-            body: Buffer.from(reply.body, 'utf8').toString('base64'),
-          },
-          sessionId,
-        );
-      } catch {
-        // Ignore if session closed mid-flight
+    pageCdp.on('Runtime.bindingCalled', (p) => {
+      if (p.name === '__cutlineRngTick') {
+        armHookState.invocations++;
       }
     });
+    if (enableHttpsInterception) {
+      pageCdp.on('Fetch.requestPaused', async (p, sessionId) => {
+        try {
+          if (p.request.method !== 'OPTIONS') {
+            outbound.push({
+              url: p.request.url,
+              method: p.request.method,
+              body: p.request.postData ?? null,
+            });
+          }
+          const reply = responder.respond(p.request.url, p.request.method, p.request.postData ?? null);
+          await pageCdp.send(
+            'Fetch.fulfillRequest',
+            {
+              requestId: p.requestId,
+              responseCode: reply.status,
+              responseHeaders: reply.headers,
+              body: Buffer.from(reply.body, 'utf8').toString('base64'),
+            },
+            sessionId,
+          );
+        } catch {
+          // Ignore if session closed mid-flight
+        }
+      });
+    }
     pageCdp.on('Target.attachedToTarget', async (p) => {
+      const isArmWorker = (p.targetInfo?.url || '').includes('arm.worker');
       try {
         await pageCdp.send('Runtime.enable', {}, p.sessionId);
         await pageCdp.send('Log.enable', {}, p.sessionId);
-        await pageCdp.send('Fetch.enable', { patterns: [{ urlPattern: 'https://*' }] }, p.sessionId);
-        if (armWorkerCanaryHook && (p.targetInfo?.url || '').includes('arm.worker')) {
+        const workerClockOffsetMs = getWorkerClockOffsetMs();
+        if (workerClockOffsetMs > 0) {
           await pageCdp.send(
+            'Runtime.evaluate',
+            {
+              expression: `(() => {
+                const origNow = Date.now.bind(Date);
+                Date.now = () => origNow() + ${workerClockOffsetMs};
+              })();`,
+            },
+            p.sessionId,
+          );
+        }
+        // Do NOT call unsupported Fetch.enable on DedicatedWorker sessions; page-level Fetch.enable intercepts worker https requests (R3 P1-2)
+        if (armWorkerCanaryHook && isArmWorker) {
+          armHookState.attachedCount++;
+          await pageCdp.send('Runtime.addBinding', { name: '__cutlineRngTick' }, p.sessionId);
+          const injectRes = await pageCdp.send(
             'Runtime.evaluate',
             {
               expression: `(() => {
@@ -1072,16 +1181,36 @@ async function runSingleMockedSession({
                   if (arr instanceof Uint8Array && arr.length === 32) {
                     callIdx++;
                     arr.fill((0x50 + callIdx) & 0xff);
+                    if (typeof self.__cutlineRngTick === 'function') {
+                      self.__cutlineRngTick(String(callIdx));
+                    }
                   }
                   return out;
                 };
+                return true;
               })();`,
+              returnByValue: true,
             },
             p.sessionId,
           );
+          if (injectRes.exceptionDetails) {
+            armHookState.injectionErrors.push(
+              injectRes.exceptionDetails.exception?.description ||
+                injectRes.exceptionDetails.text ||
+                'ARM RNG injection exception',
+            );
+          } else if (injectRes.result?.value !== true) {
+            armHookState.injectionErrors.push(
+              `ARM RNG injection returned unexpected value: ${JSON.stringify(injectRes.result)}`,
+            );
+          } else {
+            armHookState.injectedCount++;
+          }
         }
-      } catch {
-        // Ignore short-lived workers
+      } catch (err) {
+        if (armWorkerCanaryHook && isArmWorker) {
+          armHookState.injectionErrors.push(err instanceof Error ? err.message : String(err));
+        }
       } finally {
         try {
           await pageCdp.send('Runtime.runIfWaitingForDebugger', {}, p.sessionId);
@@ -1094,19 +1223,25 @@ async function runSingleMockedSession({
     await pageCdp.send('Page.enable');
     await pageCdp.send('Runtime.enable');
     await pageCdp.send('Log.enable');
-    await pageCdp.send('Fetch.enable', { patterns: [{ urlPattern: 'https://*' }] });
+    if (enableHttpsInterception) {
+      await pageCdp.send('Fetch.enable', { patterns: [{ urlPattern: 'https://*' }] });
+    }
     await pageCdp.send('Target.setAutoAttach', {
       autoAttach: true,
       waitForDebuggerOnStart: true,
       flatten: true,
     });
 
-    // Instrument Worker.postMessage (both page -> worker and worker -> page) inside test harness only
+    // Instrument Worker.postMessage (both page -> worker and worker -> page) and pageshow inside test harness only
     await pageCdp.send('Page.addScriptToEvaluateOnNewDocument', {
       source: `(() => {
         const serializeSafe = (v) => JSON.parse(JSON.stringify(v, (_k, val) => (typeof val === 'bigint' ? val.toString() : val)));
         window.__workerSent = [];
         window.__workerReceived = [];
+        window.__pageshowEvents = [];
+        window.addEventListener('pageshow', (ev) => {
+          window.__pageshowEvents.push({ persisted: Boolean(ev.persisted) });
+        });
         const OrigWorker = window.Worker;
         window.Worker = class InstrumentedWorker extends OrigWorker {
           constructor(url, opts) {
@@ -1144,11 +1279,23 @@ async function runSingleMockedSession({
       return r.result?.value;
     };
 
-    const result = await runBody({ pageCdp, evalJs, outbound, consoleMessages, pageExceptions });
+    const result = await runBody({ pageCdp, evalJs, outbound, consoleMessages, pageExceptions, armHookState });
     if (pageExceptions.length > 0) {
       throw new Error(`Page exceptions in mocked check: ${JSON.stringify(pageExceptions)}`);
     }
-    return { result, outbound, consoleMessages, pageExceptions };
+    if (armWorkerCanaryHook) {
+      if (
+        armHookState.attachedCount < 1 ||
+        armHookState.injectedCount < 1 ||
+        armHookState.injectionErrors.length > 0 ||
+        armHookState.invocations <= 0
+      ) {
+        throw new Error(
+          `R3 P1-2 ARM RNG injection hard-assertion failed: ${JSON.stringify(armHookState)}`,
+        );
+      }
+    }
+    return { result, outbound, consoleMessages, pageExceptions, armHookState };
   } finally {
     await handle.close();
   }
@@ -1338,22 +1485,45 @@ async function runMockedBrowserSuite(debugPort, baseUrl) {
     baseUrl,
     responder: t59Responder,
     armWorkerCanaryHook: true,
-    async runBody({ evalJs, outbound, consoleMessages }) {
+    async runBody({ evalJs, outbound, consoleMessages, armHookState }) {
       await waitForComparable(evalJs, 20_000);
       await waitUntil(() => outbound.length >= 8, 10_000, 'T59 all 8 requests');
 
-      // Enter canary T, exercise validation error path, restore canary T, and open Trace panel
-      await evalJs(`(() => {
+      // Hard-assert ARM worker attached, RNG injected exception-free, and invocations > 0 (R3 P1-2)
+      if (
+        armHookState.attachedCount < 1 ||
+        armHookState.injectedCount < 1 ||
+        armHookState.injectionErrors.length > 0 ||
+        armHookState.invocations <= 0
+      ) {
+        throw new Error(
+          `T59 ARM synthetic RNG hook was not exercised: ${JSON.stringify(armHookState)}`,
+        );
+      }
+
+      // Enter canary T, trigger invalid input, capture inline error WHILE VISIBLE (before Escape), restore, and open Trace
+      const inlineErrorCapture = await evalJs(`(() => {
         const input = document.getElementById('cutline-target-input');
         input.focus();
         input.value = ${JSON.stringify(canaryTarget)};
         input.dispatchEvent(new Event('input', { bubbles: true }));
         input.value = ${JSON.stringify(`${canaryTarget}bad`)};
         input.dispatchEvent(new Event('input', { bubbles: true }));
+        const errEl = document.getElementById('target-error');
+        const captured = {
+          hidden: Boolean(errEl?.hidden),
+          text: errEl?.textContent || '',
+        };
         input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
         input.blur();
         document.getElementById('primary-cta').click();
+        return captured;
       })()`);
+      if (inlineErrorCapture.hidden || inlineErrorCapture.text.trim().length === 0) {
+        throw new Error(
+          `T59 expected visible non-empty inline error before Escape, got: ${JSON.stringify(inlineErrorCapture)}`,
+        );
+      }
       await new Promise((r) => setTimeout(r, 250));
 
       const snapshot = await evalJs(`(() => {
@@ -1374,7 +1544,6 @@ async function runMockedBrowserSuite(debugPort, baseUrl) {
           href: location.href,
           fullDom: document.documentElement.outerHTML + '\\n' + (document.body.textContent || ''),
           domExcludingAllowedTarget: clone.outerHTML + '\\n' + (clone.textContent || ''),
-          errorText: document.getElementById('target-error')?.textContent || '',
           workerSent: window.__workerSent,
           workerReceived: window.__workerReceived,
         };
@@ -1386,7 +1555,7 @@ async function runMockedBrowserSuite(debugPort, baseUrl) {
         cookie: snapshot.cookie,
         url: snapshot.href,
         domExcludingAllowedTarget: snapshot.domExcludingAllowedTarget,
-        errors: snapshot.errorText,
+        errors: inlineErrorCapture.text,
         console: JSON.stringify(consoleMessages),
         workerSent: JSON.stringify(snapshot.workerSent),
         workerReceivedAndPublicSummary: JSON.stringify(snapshot.workerReceived),
@@ -1396,14 +1565,14 @@ async function runMockedBrowserSuite(debugPort, baseUrl) {
       for (const [surfaceName, dump] of Object.entries(surfacesForAllCanaries)) {
         for (const canary of [...targetCanaries, ...nonTargetCanaries]) {
           if (dump.includes(canary)) {
-            throw new Error(`T59 browser leak detected in ${surfaceName}: leaked canary (${canary.slice(0, 12)}...)`);
+            throw new Error(`T59 browser leak detected in ${surfaceName}`);
           }
         }
       }
       // Non-target canaries (keys, nullifierKey, witness, quoteId) MUST NOT appear anywhere in fullDom either
       for (const canary of nonTargetCanaries) {
         if (snapshot.fullDom.includes(canary)) {
-          throw new Error(`T59 browser leak detected in fullDom: leaked non-target canary (${canary.slice(0, 12)}...)`);
+          throw new Error(`T59 browser leak detected in fullDom`);
         }
       }
       if (snapshot.localStorage.length !== 0 || snapshot.sessionStorage.length !== 0 || snapshot.cookie !== '') {
@@ -1413,50 +1582,403 @@ async function runMockedBrowserSuite(debugPort, baseUrl) {
         canariesChecked: targetCanaries.length + nonTargetCanaries.length,
         surfacesChecked: Object.keys(surfacesForAllCanaries).length + 1,
         consoleCount: consoleMessages.length,
+        armWorkerAttached: armHookState.attachedCount,
+        armRngInjected: armHookState.injectedCount,
+        armRngInvocations: armHookState.invocations,
+        inlineErrorLength: inlineErrorCapture.text.length,
       };
     },
   });
 
-  // --- (C) P1-2: Browser history 429 cooldown across Refresh quote ---
+  async function navigateBlankAndHistoryBack(evalJs, pageBaseUrl) {
+    const blankUrl = `${pageBaseUrl}__bfcache-blank.html`;
+    await evalJs(`(() => { window.location.assign(${JSON.stringify(blankUrl)}); })()`);
+    const blankDeadline = Date.now() + 10_000;
+    while (Date.now() < blankDeadline) {
+      try {
+        const path = await evalJs(`location.pathname`);
+        if (path === '/__bfcache-blank.html') break;
+      } catch {
+        // page transitioning
+      }
+      await new Promise((r) => setTimeout(r, 80));
+    }
+    const arrivedPath = await evalJs(`location.pathname`);
+    if (arrivedPath !== '/__bfcache-blank.html') {
+      throw new Error(`Failed to navigate to same-origin blank page, at ${arrivedPath}`);
+    }
+    await evalJs(`history.back()`);
+    const backDeadline = Date.now() + 10_000;
+    while (Date.now() < backDeadline) {
+      try {
+        const info = await evalJs(`({
+          path: location.pathname,
+          events: window.__pageshowEvents || [],
+        })`);
+        if (info.path === '/' && info.events.some((e) => e.persisted === true)) {
+          return info.events;
+        }
+      } catch {
+        // page transitioning
+      }
+      await new Promise((r) => setTimeout(r, 80));
+    }
+    const lastInfo = await evalJs(`({ path: location.pathname, events: window.__pageshowEvents || [] })`);
+    throw new Error(`Expected real history.back() BFCache restore with persisted===true, got: ${JSON.stringify(lastInfo)}`);
+  }
+
+  async function runHistory429BfcacheFlow({ pageBaseUrl, responder, enableHttpsInterception, expectedTransport }) {
+    let workerClockOffsetMs = 0;
+    return await runSingleMockedSession({
+      debugPort,
+      baseUrl: pageBaseUrl,
+      responder,
+      enableHttpsInterception,
+      getWorkerClockOffsetMs: () => workerClockOffsetMs,
+      async runBody({ evalJs }) {
+        await waitForComparable(evalJs, 20_000);
+        await waitUntil(() => responder.getHistoryRpcCalls() === 1, 10_000, 'history 429 first call');
+
+        // Edit T and Refresh quote (Gen 2) -> main succeeds, skipHistory=true, history RPC stays 1
+        await evalJs(`(() => {
+          const input = document.getElementById('cutline-target-input');
+          input.value = '0.01380';
+          input.dispatchEvent(new Event('input', { bubbles: true }));
+          const btn = [...document.querySelectorAll('#secondary-actions button')].find((b) => b.textContent?.trim() === 'Refresh quote');
+          if (!btn) throw new Error('Refresh quote button missing in history 429 flow');
+          btn.click();
+        })()`);
+        await waitForComparable(evalJs, 20_000);
+
+        // Real BFCache round-trip: navigate to same-origin blank page, then history.back()
+        const pageshowEvents = await navigateBlankAndHistoryBack(evalJs, pageBaseUrl);
+        await waitForComparable(evalJs, 20_000);
+        await new Promise((r) => setTimeout(r, 600));
+
+        const postBackCheck = await evalJs(`(() => {
+          const starts = (window.__workerSent || [])
+            .filter((e) => e.name === 'cutline-network' && e.msg?.type === 'start')
+            .map((e) => Boolean(e.msg.skipHistory));
+          return {
+            skipHistorySeq: starts,
+            targetLabel: document.querySelector('.target-control-label')?.textContent?.trim() || '',
+            targetVal: document.getElementById('cutline-target-input')?.value || '',
+            localStorageLen: localStorage.length,
+            sessionStorageLen: sessionStorage.length,
+            cookie: document.cookie,
+          };
+        })()`);
+
+        if (JSON.stringify(postBackCheck.skipHistorySeq) !== JSON.stringify([false, true, true])) {
+          throw new Error(
+            `R3 P1-1 regression: expected skipHistory [false, true, true] across initial/refresh/bfcache, got ${JSON.stringify(postBackCheck)}`,
+          );
+        }
+        if (responder.getHistoryRpcCalls() !== 1) {
+          throw new Error(
+            `R3 P1-1 regression: expected history RPC count 1 after BFCache restore, got ${responder.getHistoryRpcCalls()}`,
+          );
+        }
+        if (
+          postBackCheck.targetLabel !== 'Sample target' ||
+          postBackCheck.targetVal === '0.01380' ||
+          postBackCheck.localStorageLen !== 0 ||
+          postBackCheck.sessionStorageLen !== 0 ||
+          postBackCheck.cookie !== ''
+        ) {
+          throw new Error(`R3 P1-1 BFCache target/storage check failed: ${JSON.stringify(postBackCheck)}`);
+        }
+
+        await evalJs(`document.getElementById('primary-cta').click()`);
+        await new Promise((r) => setTimeout(r, 200));
+        const traceText = await evalJs(`document.getElementById('trace-region')?.textContent || ''`);
+        if (!traceText.includes('Earlier record rate-limited')) {
+          throw new Error(`Expected honest rate-limited notice in Trace after BFCache restore, got: ${traceText}`);
+        }
+        if (expectedTransport && !traceText.includes(expectedTransport)) {
+          throw new Error(`Expected Trace transport label '${expectedTransport}', got: ${traceText}`);
+        }
+
+        // Advance past 7200s Retry-After expiry -> history MUST refetch only after expiry
+        responder.setHistoryRpcStatus(200);
+        responder.setClockOffsetSec(7205);
+        workerClockOffsetMs = 7_205_000;
+        await evalJs(`(() => {
+          window.__origDateNowP11 = Date.now;
+          Date.now = () => window.__origDateNowP11() + 7205000;
+        })()`);
+        await new Promise((r) => setTimeout(r, 1300));
+        await evalJs(`document.getElementById('primary-cta').click()`);
+        await waitForComparable(evalJs, 20_000);
+        await waitUntil(() => responder.getHistoryRpcCalls() === 2, 10_000, 'history refetch after expiry');
+
+        const afterExpiryStarts = await evalJs(`(() => {
+          if (window.__origDateNowP11) {
+            Date.now = window.__origDateNowP11;
+            delete window.__origDateNowP11;
+          }
+          return (window.__workerSent || [])
+            .filter((e) => e.name === 'cutline-network' && e.msg?.type === 'start')
+            .map((e) => Boolean(e.msg.skipHistory));
+        })()`);
+        if (JSON.stringify(afterExpiryStarts) !== JSON.stringify([false, true, true, false])) {
+          throw new Error(
+            `R3 P1-1 expected skipHistory [false, true, true, false] after expiry, got ${JSON.stringify(afterExpiryStarts)}`,
+          );
+        }
+
+        return {
+          persistedCount: pageshowEvents.filter((e) => e.persisted).length,
+          skipHistoryBeforeExpiry: postBackCheck.skipHistorySeq,
+          skipHistoryAfterExpiry: afterExpiryStarts,
+          historyRpcCallsBeforeExpiry: 1,
+          historyRpcCallsAfterExpiry: responder.getHistoryRpcCalls(),
+          hasRateLimitedNotice: true,
+        };
+      },
+    });
+  }
+
+  // --- (C1) R3 P1-1 Direct: History 429 cooldown across Refresh + real BFCache history.back() + post-expiry refetch ---
   const p12BaseSec = Math.floor(Date.now() / 1000);
-  const p12ExpirySec = p12BaseSec + 60;
   const p12Responder = buildMockUpstreamResponder({
     mockBaseSec: p12BaseSec,
-    quoteBodies: [
-      JSON.stringify(makeSyntheticQuoteResponse({ buyAmount: Q1_BEBOP_AMOUNT, expirySec: p12ExpirySec, quoteId: 'p12-q1' })),
-      JSON.stringify(makeSyntheticQuoteResponse({ buyAmount: Q2_BEBOP_AMOUNT, expirySec: p12ExpirySec, quoteId: 'p12-q2' })),
-    ],
+    quoteAmounts: [Q1_BEBOP_AMOUNT, Q2_BEBOP_AMOUNT, Q1_BEBOP_AMOUNT, Q2_BEBOP_AMOUNT],
     historyRpcStatus: 429,
     historyRetryAfter: '7200',
   });
-  const p12Run = await runSingleMockedSession({
+  const p12DirectRun = await runHistory429BfcacheFlow({
+    pageBaseUrl: baseUrl,
+    responder: p12Responder,
+    enableHttpsInterception: true,
+    expectedTransport: 'Direct',
+  });
+
+  // --- (C2) R3 P1-1 Direct: Primary 429 cooldown survival across real BFCache history.back() + unlock on expiry ---
+  const primary429BaseSec = Math.floor(Date.now() / 1000);
+  const primary429Responder = buildMockUpstreamResponder({
+    mockBaseSec: primary429BaseSec,
+    quoteAmounts: [Q1_BEBOP_AMOUNT, Q2_BEBOP_AMOUNT],
+    primaryQuoteStatus: 429,
+    primaryRetryAfter: '4',
+  });
+  const primary429Run = await runSingleMockedSession({
     debugPort,
     baseUrl,
-    responder: p12Responder,
+    responder: primary429Responder,
+    async runBody({ evalJs }) {
+      await waitUntil(() => primary429Responder.getPrimaryQuoteCalls() === 1, 10_000, 'primary 429 first call');
+      const rateLimitedDeadline = Date.now() + 10_000;
+      while (Date.now() < rateLimitedDeadline) {
+        const st = await evalJs(`({
+          verdict: document.getElementById('verdict-heading')?.textContent?.trim() || '',
+          ctaDisabled: Boolean(document.getElementById('primary-cta')?.disabled),
+        })`);
+        if (st.verdict === 'Rate limited — try again shortly' && st.ctaDisabled) break;
+        await new Promise((r) => setTimeout(r, 80));
+      }
+
+      const pageshowEvents = await navigateBlankAndHistoryBack(evalJs, baseUrl);
+      await new Promise((r) => setTimeout(r, 500));
+
+      const afterBack = await evalJs(`({
+        verdict: document.getElementById('verdict-heading')?.textContent?.trim() || '',
+        ctaText: document.getElementById('primary-cta')?.textContent?.trim() || '',
+        ctaDisabled: Boolean(document.getElementById('primary-cta')?.disabled),
+        networkStartCount: (window.__workerSent || []).filter((e) => e.name === 'cutline-network' && e.msg?.type === 'start').length,
+        localStorageLen: localStorage.length,
+        sessionStorageLen: sessionStorage.length,
+        cookie: document.cookie,
+      })`);
+      if (
+        afterBack.verdict !== 'Rate limited — try again shortly' ||
+        afterBack.ctaText !== 'Refresh quote' ||
+        !afterBack.ctaDisabled ||
+        afterBack.networkStartCount !== 1 ||
+        primary429Responder.getPrimaryQuoteCalls() !== 1 ||
+        afterBack.localStorageLen !== 0 ||
+        afterBack.sessionStorageLen !== 0 ||
+        afterBack.cookie !== ''
+      ) {
+        throw new Error(
+          `R3 P1-1 primary 429 BFCache survival failed: calls=${primary429Responder.getPrimaryQuoteCalls()} state=${JSON.stringify(afterBack)}`,
+        );
+      }
+
+      // Wait for restarted unlock timer/watchdog to naturally unlock Refresh quote without auto-retrying
+      const unlockDeadline = Date.now() + 8_000;
+      while (Date.now() < unlockDeadline) {
+        const disabled = await evalJs(`Boolean(document.getElementById('primary-cta')?.disabled)`);
+        if (!disabled) break;
+        await new Promise((r) => setTimeout(r, 150));
+      }
+      const unlockedDisabled = await evalJs(`Boolean(document.getElementById('primary-cta')?.disabled)`);
+      if (unlockedDisabled || primary429Responder.getPrimaryQuoteCalls() !== 1) {
+        throw new Error(
+          `R3 P1-1 primary 429 unlock failed: disabled=${unlockedDisabled}, calls=${primary429Responder.getPrimaryQuoteCalls()}`,
+        );
+      }
+
+      // Now switch upstream back to 200 and manually click Refresh quote -> must succeed
+      primary429Responder.setPrimaryQuoteStatus(200);
+      await evalJs(`document.getElementById('primary-cta').click()`);
+      const recovered = await waitForComparable(evalJs, 20_000);
+      if (primary429Responder.getPrimaryQuoteCalls() !== 2 || recovered.verdict !== 'Below target') {
+        throw new Error(
+          `R3 P1-1 primary 429 recovery failed: calls=${primary429Responder.getPrimaryQuoteCalls()} state=${JSON.stringify(recovered)}`,
+        );
+      }
+      return {
+        persistedCount: pageshowEvents.filter((e) => e.persisted).length,
+        blockedDuringCooldownCalls: 1,
+        recoveredCalls: primary429Responder.getPrimaryQuoteCalls(),
+        recoveredVerdict: recovered.verdict,
+      };
+    },
+  });
+
+  // --- (C3) R3 P1-1 Relay parity: Real Vite relay build + real edge/readonly.ts + real BFCache history.back() ---
+  const tmpRelayDist = mkdtempSync(join(tmpdir(), 'cutline-relay-dist-'));
+  let relayServer = null;
+  let p12RelayRun = null;
+  const prevTransportEnv = process.env['VITE_CUTLINE_TRANSPORT'];
+  try {
+    process.env['VITE_CUTLINE_TRANSPORT'] = 'relay';
+    await viteBuild({
+      configFile: join(REPO_ROOT, 'vite.config.ts'),
+      mode: 'production',
+      logLevel: 'silent',
+      build: {
+        outDir: tmpRelayDist,
+        emptyOutDir: true,
+      },
+    });
+    if (prevTransportEnv === undefined) {
+      delete process.env['VITE_CUTLINE_TRANSPORT'];
+    } else {
+      process.env['VITE_CUTLINE_TRANSPORT'] = prevTransportEnv;
+    }
+
+    const relayBaseSec = Math.floor(Date.now() / 1000);
+    const relayResponder = buildMockUpstreamResponder({
+      mockBaseSec: relayBaseSec,
+      quoteAmounts: [Q1_BEBOP_AMOUNT, Q2_BEBOP_AMOUNT, Q1_BEBOP_AMOUNT, Q2_BEBOP_AMOUNT],
+      historyRpcStatus: 429,
+      historyRetryAfter: '7200',
+    });
+    const syntheticUpstreamFetch = async (url, init) => {
+      const method = (init?.method || 'GET').toUpperCase();
+      const body = typeof init?.body === 'string' ? init.body : null;
+      const reply = relayResponder.respond(String(url), method, body);
+      const headers = new Headers();
+      for (const h of reply.headers) {
+        headers.append(h.name, h.value);
+      }
+      return new Response(reply.body, { status: reply.status, headers });
+    };
+
+    const startedRelay = await startStaticServer(tmpRelayDist, {
+      relayHandler: (webReq) => handleReadonlyRelayRequest(webReq, {}, syntheticUpstreamFetch),
+    });
+    relayServer = startedRelay.server;
+    const relayBaseUrl = `http://127.0.0.1:${startedRelay.port}/`;
+
+    p12RelayRun = await runHistory429BfcacheFlow({
+      pageBaseUrl: relayBaseUrl,
+      responder: relayResponder,
+      enableHttpsInterception: false,
+      expectedTransport: 'Via site relay',
+    });
+  } finally {
+    if (prevTransportEnv === undefined) {
+      delete process.env['VITE_CUTLINE_TRANSPORT'];
+    } else {
+      process.env['VITE_CUTLINE_TRANSPORT'] = prevTransportEnv;
+    }
+    if (relayServer) relayServer.close();
+    rmSync(tmpRelayDist, { recursive: true, force: true });
+  }
+
+  // --- (D) R3 P2-1: 90s quote with stale H at +70s (consistent stale-block UI) -> +91s (Quote expired + Expired) ---
+  const p21BaseSec = Math.floor(Date.now() / 1000);
+  const p21Responder = buildMockUpstreamResponder({
+    mockBaseSec: p21BaseSec,
+    quoteAmounts: [Q1_BEBOP_AMOUNT],
+    quoteWindowSec: 90,
+  });
+  const p21StaleHRun = await runSingleMockedSession({
+    debugPort,
+    baseUrl,
+    responder: p21Responder,
     async runBody({ evalJs }) {
       await waitForComparable(evalJs, 20_000);
-      await waitUntil(() => p12Responder.getHistoryRpcCalls() === 1, 10_000, 'P1-2 first history 429');
-      // Edit T and Refresh quote -> main verdict MUST succeed and history RPC MUST NOT fire a second time
+
+      // Advance Date.now by +70s (H age > 60s, quote remaining = 20s > 0s)
       await evalJs(`(() => {
-        const input = document.getElementById('cutline-target-input');
-        input.value = '0.01380';
-        input.dispatchEvent(new Event('input', { bubbles: true }));
-        const btn = [...document.querySelectorAll('#secondary-actions button')].find((b) => b.textContent?.trim() === 'Refresh quote');
-        if (!btn) throw new Error('Refresh quote button missing in P1-2');
-        btn.click();
+        window.__origDateNowP21 = Date.now;
+        Date.now = () => window.__origDateNowP21() + 70000;
       })()`);
-      await waitForComparable(evalJs, 20_000);
-      await new Promise((r) => setTimeout(r, 800));
-      if (p12Responder.getHistoryRpcCalls() !== 1) {
-        throw new Error(`P1-2 browser regression: expected 1 history RPC call across Refresh quote, got ${p12Responder.getHistoryRpcCalls()}`);
+      await new Promise((r) => setTimeout(r, 1400));
+
+      const at70s = await evalJs(`(() => ({
+        verdict: document.getElementById('verdict-heading')?.textContent?.trim() || '',
+        state: document.getElementById('verdict-heading')?.dataset?.state || '',
+        meta: document.getElementById('meta-line')?.textContent?.trim() || '',
+        wouldWrap: document.querySelector('.output-readout-value')?.textContent?.trim() || '',
+        ctaText: document.getElementById('primary-cta')?.textContent?.trim() || '',
+        ctaDisabled: Boolean(document.getElementById('primary-cta')?.disabled),
+      }))()`);
+
+      if (
+        at70s.verdict !== 'Block state stale' ||
+        at70s.verdict.includes('Quote expired') ||
+        at70s.state !== 'inactive' ||
+        at70s.wouldWrap !== '—' ||
+        !at70s.meta.includes('Block checked ') ||
+        !at70s.meta.includes('(stale)') ||
+        !at70s.meta.includes('Expires ') ||
+        at70s.meta.includes('Expired') ||
+        at70s.ctaText !== 'Refresh quote' ||
+        at70s.ctaDisabled
+      ) {
+        throw new Error(`R3 P2-1 regression at +70s: ${JSON.stringify(at70s)}`);
       }
-      await evalJs(`document.getElementById('primary-cta').click()`);
-      await new Promise((r) => setTimeout(r, 200));
-      const traceText = await evalJs(`document.getElementById('trace-region')?.textContent || ''`);
-      if (!traceText.includes('Earlier record rate-limited')) {
-        throw new Error(`P1-2 browser regression: expected honest rate-limited notice in Trace, got: ${traceText}`);
+
+      // Advance Date.now to +91s (quote remaining <= 0s) -> watchdog must switch BOTH heading & meta to Quote expired / Expired
+      await evalJs(`(() => {
+        Date.now = () => window.__origDateNowP21() + 91000;
+      })()`);
+      await new Promise((r) => setTimeout(r, 1400));
+
+      const at91s = await evalJs(`(() => {
+        const res = {
+          verdict: document.getElementById('verdict-heading')?.textContent?.trim() || '',
+          state: document.getElementById('verdict-heading')?.dataset?.state || '',
+          meta: document.getElementById('meta-line')?.textContent?.trim() || '',
+          wouldWrap: document.querySelector('.output-readout-value')?.textContent?.trim() || '',
+          ctaText: document.getElementById('primary-cta')?.textContent?.trim() || '',
+          ctaDisabled: Boolean(document.getElementById('primary-cta')?.disabled),
+        };
+        if (window.__origDateNowP21) {
+          Date.now = window.__origDateNowP21;
+          delete window.__origDateNowP21;
+        }
+        return res;
+      })()`);
+
+      if (
+        at91s.verdict !== 'Quote expired' ||
+        at91s.state !== 'inactive' ||
+        at91s.wouldWrap !== '—' ||
+        !at91s.meta.includes('Expired ') ||
+        at91s.meta.includes('Expires ') ||
+        at91s.ctaText !== 'Refresh quote' ||
+        at91s.ctaDisabled
+      ) {
+        throw new Error(`R3 P2-1 regression at +91s: ${JSON.stringify(at91s)}`);
       }
-      return { historyRpcCalls: p12Responder.getHistoryRpcCalls(), hasRateLimitedNotice: true };
+
+      return { at70s, at91s };
     },
   });
 
@@ -1469,7 +1991,10 @@ async function runMockedBrowserSuite(debugPort, baseUrl) {
       verdictB: sB.result.finalState.verdict,
     },
     t59Browser: t59Run.result,
-    p12History429Browser: p12Run.result,
+    p11History429BfcacheDirect: p12DirectRun.result,
+    p11Primary429BfcacheDirect: primary429Run.result,
+    p11History429BfcacheRelay: p12RelayRun.result,
+    p21StaleH90sBrowser: p21StaleHRun.result,
   };
 }
 

@@ -14,6 +14,7 @@ import {
   endTargetDrag,
   formatMetaLine,
   getCommonMonoMs,
+  resetStateForPageLifecycle,
   resetTargetToSample,
   setTargetAtomic,
   shouldSkipHistoryFetch,
@@ -120,9 +121,15 @@ function ensureWatchdog(): void {
       return;
     }
     const prevPhase = state.phase;
+    const prevStatus = state.statusMessage;
+    const prevExpiryReason = state.expiryReason;
     const prevRetry = state.snapshot.retryAfterUntilMs;
     state = applyTimingTick(state, Date.now(), getCommonMonoMs());
-    if (state.phase !== prevPhase) {
+    if (
+      state.phase !== prevPhase ||
+      state.statusMessage !== prevStatus ||
+      state.expiryReason !== prevExpiryReason
+    ) {
       render();
     } else if (prevRetry !== state.snapshot.retryAfterUntilMs) {
       updatePrimaryCtaState();
@@ -666,9 +673,15 @@ document.addEventListener('visibilitychange', () => {
       return;
     }
     const prevPhase = state.phase;
+    const prevStatus = state.statusMessage;
+    const prevExpiryReason = state.expiryReason;
     const prevRetry = state.snapshot.retryAfterUntilMs;
     state = applyTimingTick(state, Date.now(), getCommonMonoMs());
-    if (state.phase !== prevPhase) {
+    if (
+      state.phase !== prevPhase ||
+      state.statusMessage !== prevStatus ||
+      state.expiryReason !== prevExpiryReason
+    ) {
       render();
     } else if (prevRetry !== state.snapshot.retryAfterUntilMs) {
       updatePrimaryCtaState();
@@ -691,11 +704,14 @@ window.addEventListener('online', () => {
 });
 
 // Pagehide: wipe target memory, DOM, announcer, trace, timers & terminate workers (§2.9, P0-2)
+// Preserve unexpired 429 cooldown timestamps in document RAM only (R3 P1-1)
 window.addEventListener('pagehide', () => {
   stopWatchdog();
   clearGenerationTimeout();
   clearRetryUnlockTimeout();
   terminateWorkers();
+  liveReadDoneForGen = 0;
+  historyDoneForGen = 0;
   isDraggingTarget = false;
   lastRenderedVerdictKey = '';
   lastRenderedTraceKey = '';
@@ -703,7 +719,7 @@ window.addEventListener('pagehide', () => {
   announcerEl.textContent = '';
   traceRegionEl.textContent = '';
   traceRegionEl.hidden = true;
-  state = createInitialState('spyb');
+  state = resetStateForPageLifecycle(state, Date.now(), 'spyb');
   ruler.resetDom();
   suppressAnnouncement = true;
   try {
@@ -713,11 +729,11 @@ window.addEventListener('pagehide', () => {
   }
 });
 
-// Bfcache restore: restart single watchdog and start a brand-new generation (§2.9, P0-2)
+// Bfcache restore: restart watchdog/unlock timer and start a brand-new generation unless primary 429 cooldown is active (§2.9, P0-2, R3 P1-1)
 window.addEventListener('pageshow', (event: PageTransitionEvent) => {
   ensureWatchdog();
   if (event.persisted) {
-    state = createInitialState('spyb');
+    state = resetStateForPageLifecycle(state, Date.now(), 'spyb');
     beginGeneration('spyb', { resetWasmRetry: true });
   }
 });

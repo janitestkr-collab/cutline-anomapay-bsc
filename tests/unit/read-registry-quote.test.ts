@@ -597,6 +597,12 @@ describe('Config projection, quote & router verification, timing & generations (
     assert.equal(stHStale.phase, 'comparable');
     stHStale = applyTimingTick(stHStale, wall0 + 61_000, mono0 + 61_000);
     assert.equal(stHStale.phase, 'quote_expired');
+    assert.equal(stHStale.expiryReason, 'block_stale');
+    assert.equal(stHStale.statusMessage, 'Block state stale');
+    stHStale = applyTimingTick(stHStale, wall0 + 91_000, mono0 + 91_000);
+    assert.equal(stHStale.phase, 'quote_expired');
+    assert.equal(stHStale.expiryReason, 'quote');
+    assert.equal(stHStale.statusMessage, 'Quote expired');
   });
 
   it('T32: Late cross-generation Q1 discarded; same-generation out-of-order build_ok before read_ready converges; mismatched route/binding rejected (P1-2)', () => {

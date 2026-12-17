@@ -26,6 +26,8 @@ export type AppPhase =
   | 'rate_limited'
   | 'network_error';
 
+export type ExpiryReason = 'quote' | 'block_stale';
+
 /**
  * Ephemeral per-generation binding linking network.worker quote verification
  * and arm.worker local WASM build (§2.2 step 2). Never rendered in UI.
@@ -123,6 +125,7 @@ export interface CutlineState {
   readonly generation: number;
   readonly route: RouteId;
   readonly phase: AppPhase;
+  readonly expiryReason: ExpiryReason | null;
   readonly statusMessage: string;
   readonly snapshot: GenerationSnapshot;
   readonly target: TargetMemoryState;
@@ -172,6 +175,7 @@ export function createInitialState(route: RouteId = 'spyb'): CutlineState {
     generation: 0,
     route,
     phase: 'reading_chain',
+    expiryReason: null,
     statusMessage: 'Reading BNB Chain',
     snapshot: {
       generation: 0,
@@ -197,6 +201,45 @@ export function createInitialState(route: RouteId = 'spyb'): CutlineState {
     historyRetryAfterUntilMs: null,
     traceOpen: false,
     wasmRetryUsed: false,
+  };
+}
+
+/**
+ * Wipe target, generation, snapshot, trace, and WASM retry state on pagehide/bfcache restore,
+ * preserving only unexpired 429 cooldown timestamps in document RAM (never web storage).
+ */
+export function resetStateForPageLifecycle(
+  state: CutlineState,
+  wallNowMs: number,
+  route: RouteId = 'spyb',
+): CutlineState {
+  const fresh = createInitialState(route);
+  const activePrimaryCooldown =
+    state.snapshot.retryAfterUntilMs !== null && wallNowMs < state.snapshot.retryAfterUntilMs
+      ? state.snapshot.retryAfterUntilMs
+      : null;
+  const activeHistoryCooldown =
+    state.historyRetryAfterUntilMs !== null && wallNowMs < state.historyRetryAfterUntilMs
+      ? state.historyRetryAfterUntilMs
+      : null;
+
+  return {
+    ...fresh,
+    ...(activePrimaryCooldown !== null
+      ? {
+          phase: 'rate_limited' as const,
+          statusMessage: 'Rate limited — try again shortly',
+        }
+      : {}),
+    snapshot: {
+      ...fresh.snapshot,
+      retryAfterUntilMs: activePrimaryCooldown,
+    },
+    history:
+      activeHistoryCooldown !== null
+        ? createHistoryRateLimitedRecord(activeHistoryCooldown, wallNowMs)
+        : null,
+    historyRetryAfterUntilMs: activeHistoryCooldown,
   };
 }
 
@@ -230,6 +273,10 @@ export function startNewGeneration(
       };
 
   // Persist history 429 cooldown outside per-generation worker lifecycle without blocking main verdict (P1-2)
+  const activePrimaryCooldown =
+    state.snapshot.retryAfterUntilMs !== null && wallNowMs < state.snapshot.retryAfterUntilMs
+      ? state.snapshot.retryAfterUntilMs
+      : null;
   const activeHistoryCooldown =
     state.historyRetryAfterUntilMs !== null && wallNowMs < state.historyRetryAfterUntilMs
       ? state.historyRetryAfterUntilMs
@@ -240,6 +287,7 @@ export function startNewGeneration(
     generation: nextGen,
     route: nextRoute,
     phase: 'reading_chain',
+    expiryReason: null,
     statusMessage: 'Reading BNB Chain',
     snapshot: {
       generation: nextGen,
@@ -247,7 +295,7 @@ export function startNewGeneration(
       quote: null,
       bsc: null,
       build: null,
-      retryAfterUntilMs: state.snapshot.retryAfterUntilMs,
+      retryAfterUntilMs: activePrimaryCooldown,
     },
     target: nextTarget,
     history:
@@ -281,7 +329,8 @@ export function evaluateClockAndExpiry(
   | { readonly status: 'ok'; readonly remainingMs: number }
   | { readonly status: 'check_device_time' }
   | { readonly status: 'refresh_required'; readonly remainingMs: number }
-  | { readonly status: 'quote_expired'; readonly remainingMs: 0 } {
+  | { readonly status: 'quote_expired'; readonly remainingMs: 0; readonly reason: ExpiryReason } {
+  let isBscStale = false;
   if (snapshot.bsc) {
     const blockObservedWallSec = Math.floor(snapshot.bsc.observedWallMs / 1000);
     if (Math.abs(snapshot.bsc.blockTimestampSec - blockObservedWallSec) > CLOCK_DRIFT_LIMIT_SEC) {
@@ -291,11 +340,14 @@ export function evaluateClockAndExpiry(
     const bscMonoElapsed = monoNowMs - snapshot.bsc.observedMonoMs;
     const bscElapsedMs = Math.max(0, bscWallElapsed, bscMonoElapsed);
     if (bscElapsedMs > BLOCK_STALENESS_LIMIT_MS) {
-      return { status: 'quote_expired', remainingMs: 0 };
+      isBscStale = true;
     }
   }
 
   if (!snapshot.quote) {
+    if (isBscStale) {
+      return { status: 'quote_expired', remainingMs: 0, reason: 'block_stale' };
+    }
     return { status: 'ok', remainingMs: 0 };
   }
 
@@ -308,12 +360,15 @@ export function evaluateClockAndExpiry(
   const effectiveRemainingMs = initialRemainingMs - conservativeElapsedMs;
 
   if (effectiveRemainingMs <= 0) {
-    return { status: 'quote_expired', remainingMs: 0 };
+    return { status: 'quote_expired', remainingMs: 0, reason: 'quote' };
+  }
+  if (options?.initialDisplay && initialRemainingMs > MAX_INITIAL_REMAINING_MS) {
+    return { status: 'quote_expired', remainingMs: 0, reason: 'quote' };
+  }
+  if (isBscStale) {
+    return { status: 'quote_expired', remainingMs: 0, reason: 'block_stale' };
   }
   if (options?.initialDisplay) {
-    if (initialRemainingMs > MAX_INITIAL_REMAINING_MS) {
-      return { status: 'quote_expired', remainingMs: 0 };
-    }
     if (effectiveRemainingMs < INITIAL_DISPLAY_MIN_REMAINING_MS) {
       return { status: 'refresh_required', remainingMs: effectiveRemainingMs };
     }
@@ -323,6 +378,10 @@ export function evaluateClockAndExpiry(
     return { status: 'refresh_required', remainingMs: effectiveRemainingMs };
   }
   return { status: 'ok', remainingMs: effectiveRemainingMs };
+}
+
+function expiryStatusMessage(reason: ExpiryReason): string {
+  return reason === 'block_stale' ? 'Block state stale' : 'Quote expired';
 }
 
 function bindingsMatch(
@@ -392,6 +451,7 @@ function tryFinalizeGeneration(
     return {
       ...state,
       phase: 'check_device_time',
+      expiryReason: null,
       statusMessage: 'Check device time',
       snapshot: nextSnapshot,
     };
@@ -400,7 +460,8 @@ function tryFinalizeGeneration(
     return {
       ...state,
       phase: 'quote_expired',
-      statusMessage: 'Quote expired',
+      expiryReason: timing.reason,
+      statusMessage: expiryStatusMessage(timing.reason),
       snapshot: nextSnapshot,
     };
   }
@@ -408,6 +469,7 @@ function tryFinalizeGeneration(
     return {
       ...state,
       phase: 'refresh_required',
+      expiryReason: null,
       statusMessage: 'Refresh quote',
       snapshot: nextSnapshot,
     };
@@ -436,6 +498,7 @@ function tryFinalizeGeneration(
   return {
     ...state,
     phase: 'comparable',
+    expiryReason: null,
     statusMessage: '',
     snapshot: nextSnapshot,
     target: nextTarget,
@@ -491,6 +554,7 @@ export function applyBscAndQuote(
     return {
       ...state,
       phase: 'check_device_time',
+      expiryReason: null,
       statusMessage: 'Check device time',
       snapshot: nextSnapshot,
     };
@@ -499,7 +563,8 @@ export function applyBscAndQuote(
     return {
       ...state,
       phase: 'quote_expired',
-      statusMessage: 'Quote expired',
+      expiryReason: timing.reason,
+      statusMessage: expiryStatusMessage(timing.reason),
       snapshot: nextSnapshot,
     };
   }
@@ -507,6 +572,7 @@ export function applyBscAndQuote(
     return {
       ...state,
       phase: 'refresh_required',
+      expiryReason: null,
       statusMessage: 'Refresh quote',
       snapshot: nextSnapshot,
     };
@@ -515,6 +581,7 @@ export function applyBscAndQuote(
   return {
     ...state,
     phase: 'building_browser',
+    expiryReason: null,
     statusMessage: 'Building in this browser',
     snapshot: nextSnapshot,
   };
@@ -563,6 +630,7 @@ export function applyGenerationFailure(
   return {
     ...state,
     phase,
+    expiryReason: phase === 'quote_expired' ? 'quote' : null,
     statusMessage,
     snapshot: {
       ...state.snapshot,
@@ -581,6 +649,7 @@ export function applyOfflineTransition(state: CutlineState): CutlineState {
   return {
     ...state,
     phase: 'offline',
+    expiryReason: null,
     statusMessage: 'Offline — reconnect to refresh',
     snapshot: {
       ...state.snapshot,
@@ -597,6 +666,7 @@ export function applyOnlineTransition(state: CutlineState): CutlineState {
   return {
     ...state,
     phase: 'refresh_required',
+    expiryReason: null,
     statusMessage: 'Back online — refresh quote',
     snapshot: {
       ...state.snapshot,
@@ -666,11 +736,13 @@ export function applyTimingTick(
     };
   }
 
-  if (
-    nextState.phase !== 'comparable' &&
-    nextState.phase !== 'refresh_required' &&
-    nextState.phase !== 'building_browser'
-  ) {
+  const shouldEvaluateTiming =
+    nextState.phase === 'comparable' ||
+    nextState.phase === 'refresh_required' ||
+    nextState.phase === 'building_browser' ||
+    (nextState.phase === 'quote_expired' && nextState.expiryReason === 'block_stale');
+
+  if (!shouldEvaluateTiming) {
     return nextState;
   }
   if (!nextState.snapshot.quote && !nextState.snapshot.bsc) {
@@ -679,14 +751,30 @@ export function applyTimingTick(
   const timing = evaluateClockAndExpiry(nextState.snapshot, wallNowMs, monoNowMs, {
     initialDisplay: nextState.phase === 'building_browser',
   });
+  if (nextState.phase === 'quote_expired' && nextState.expiryReason === 'block_stale') {
+    if (timing.status === 'quote_expired' && timing.reason === 'quote') {
+      return {
+        ...nextState,
+        phase: 'quote_expired',
+        expiryReason: 'quote',
+        statusMessage: 'Quote expired',
+      };
+    }
+    return nextState;
+  }
   if (timing.status === 'check_device_time') {
-    return { ...nextState, phase: 'check_device_time', statusMessage: 'Check device time' };
+    return { ...nextState, phase: 'check_device_time', expiryReason: null, statusMessage: 'Check device time' };
   }
   if (timing.status === 'quote_expired') {
-    return { ...nextState, phase: 'quote_expired', statusMessage: 'Quote expired' };
+    return {
+      ...nextState,
+      phase: 'quote_expired',
+      expiryReason: timing.reason,
+      statusMessage: expiryStatusMessage(timing.reason),
+    };
   }
   if (timing.status === 'refresh_required') {
-    return { ...nextState, phase: 'refresh_required', statusMessage: 'Refresh quote' };
+    return { ...nextState, phase: 'refresh_required', expiryReason: null, statusMessage: 'Refresh quote' };
   }
   return nextState;
 }
@@ -963,6 +1051,13 @@ export function formatMetaLine(
     const remainingMs = getQuoteRemainingMs(quote, wallNowMs, monoNowMs);
     if (remainingMs <= 0) {
       return `${quote.pairLabel} · Bebop · Expired ${formatUtcTime(quote.expirySec)}`;
+    }
+    if (state.phase === 'quote_expired' && state.expiryReason === 'block_stale') {
+      const bsc = state.snapshot.bsc;
+      const staleDetail = bsc
+        ? `Block checked ${formatUtcTime(bsc.observedAtSec)} (stale)`
+        : 'Block state stale';
+      return `${quote.pairLabel} · Bebop · ${staleDetail} · Expires ${formatUtcTime(quote.expirySec)}`;
     }
     if (state.phase === 'refresh_required' && state.statusMessage === 'Back online — refresh quote') {
       return `${quote.pairLabel} · Bebop · Reconnected — refresh required · Expires ${formatUtcTime(quote.expirySec)}`;

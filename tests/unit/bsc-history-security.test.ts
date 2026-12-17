@@ -31,6 +31,7 @@ import {
   deriveDecisionView,
   editTargetText,
   formatMetaLine,
+  resetStateForPageLifecycle,
   resetTargetToSample,
   setTargetAtomic,
   shouldSkipHistoryFetch,
@@ -1232,6 +1233,117 @@ describe('BSC state, historical isolation, transport/relay, privacy & a11y (T46�
     assert.equal(timedOutHist.status, 'unavailable');
     assert.equal(timedOutHist.reason, 'history_timeout');
     assert.equal(timedOutHist.galileoMatched, false);
+  });
+
+  it('R3 P1-1: pagehide and persisted pageshow wipe target/generation/trace while preserving unexpired history & primary 429 cooldowns (direct & relay)', async () => {
+    const wall0 = Q1_RECEIVED_SEC * 1000;
+    const mono0 = 2_000;
+
+    // 1. Direct history 429 -> user edits target & opens trace -> pagehide -> persisted pageshow
+    const directWire429 = new ReadWireClient(
+      async () => new Response('', { status: 429, headers: { 'Retry-After': '7200' } }),
+      () => wall0,
+    );
+    const directHist429 = await fetchHistoricalExample(directWire429, { nowSec: () => Q1_RECEIVED_SEC });
+    assert.equal(directHist429.retryAfterSec, 7200);
+
+    let st = startNewGeneration(createInitialState('spyb'), 'spyb', { wallNowMs: wall0 });
+    st = applyHistoryResult(st, st.generation, directHist429, wall0);
+    st = editTargetText(st, '0.01380');
+    st = { ...st, traceOpen: true, wasmRetryUsed: true };
+    assert.equal(st.target.inputText, '0.01380');
+    assert.equal(st.traceOpen, true);
+
+    // pagehide wipes target, generation, snapshot, trace, wasmRetryUsed, but preserves historyRetryAfterUntilMs
+    const afterPagehide = resetStateForPageLifecycle(st, wall0 + 2_000, 'spyb');
+    assert.equal(afterPagehide.generation, 0);
+    assert.equal(afterPagehide.target.targetAtomic, null);
+    assert.equal(afterPagehide.target.previousValidTarget, null);
+    assert.equal(afterPagehide.target.inputText, '');
+    assert.equal(afterPagehide.snapshot.quote, null);
+    assert.equal(afterPagehide.snapshot.bsc, null);
+    assert.equal(afterPagehide.snapshot.build, null);
+    assert.equal(afterPagehide.traceOpen, false);
+    assert.equal(afterPagehide.wasmRetryUsed, false);
+    assert.equal(afterPagehide.snapshot.retryAfterUntilMs, null);
+    assert.equal(afterPagehide.historyRetryAfterUntilMs, wall0 + 7_200_000);
+    assert.equal(afterPagehide.phase, 'reading_chain');
+
+    // pageshow(persisted=true) at +5s: cooldown survives, skipHistory is true, primary read succeeds
+    const afterRestore = resetStateForPageLifecycle(afterPagehide, wall0 + 5_000, 'spyb');
+    const genAfterRestore = startNewGeneration(afterRestore, 'spyb', { resetWasmRetry: true, wallNowMs: wall0 + 5_000 });
+    assert.equal(genAfterRestore.generation, 1);
+    assert.equal(shouldSkipHistoryFetch(genAfterRestore, wall0 + 5_000), true);
+    assert.equal(genAfterRestore.historyRetryAfterUntilMs, wall0 + 7_200_000);
+    assert.equal(genAfterRestore.history?.reason, 'history_rate_limited');
+    assert.ok(formatHistoryStatusSummary(genAfterRestore.history, genAfterRestore.historyRetryAfterUntilMs).label.includes('rate-limited'));
+
+    // After 7200s expiry, cooldown clears and history refetches again
+    const afterExpiry = applyTimingTick(genAfterRestore, wall0 + 7_200_001, mono0 + 7_200_001);
+    assert.equal(afterExpiry.historyRetryAfterUntilMs, null);
+    assert.equal(shouldSkipHistoryFetch(afterExpiry, wall0 + 7_200_001), false);
+
+    // 2. Relay parity: /read/history 429 preserves cooldown across pagehide/pageshow
+    const relayHistWire = new ReadWireClient(
+      async (url) =>
+        await handleReadonlyRelayRequest(
+          new Request(`https://cutline.example${url}`),
+          {},
+          async () => new Response('', { status: 429, headers: { 'Retry-After': '7200' } }),
+        ),
+      () => wall0,
+    );
+    const relayHist429 = await fetchRelayHistoryWithWire(relayHistWire, { nowSec: () => Q1_RECEIVED_SEC });
+    assert.equal(relayHist429.retryAfterSec, 7200);
+    let stRelay = startNewGeneration(createInitialState('spyb'), 'spyb', { wallNowMs: wall0 });
+    stRelay = applyHistoryResult(stRelay, stRelay.generation, relayHist429, wall0);
+    stRelay = editTargetText(stRelay, '0.01380');
+    stRelay = resetStateForPageLifecycle(stRelay, wall0 + 3_000, 'spyb');
+    stRelay = resetStateForPageLifecycle(stRelay, wall0 + 6_000, 'spyb');
+    assert.equal(stRelay.target.inputText, '');
+    assert.equal(stRelay.historyRetryAfterUntilMs, wall0 + 7_200_000);
+    const relayGen2 = startNewGeneration(stRelay, 'spyb', { resetWasmRetry: true, wallNowMs: wall0 + 6_000 });
+    assert.equal(shouldSkipHistoryFetch(relayGen2, wall0 + 6_000), true);
+
+    // 3. Primary 429 cooldown survival (direct & relay) across pagehide/pageshow
+    const relayQuote429 = await handleReadonlyRelayRequest(
+      new Request('https://cutline.example/read/quote/spyb'),
+      {},
+      async () => new Response('', { status: 429, headers: { 'Retry-After': '120' } }),
+    );
+    assert.equal(relayQuote429.status, 429);
+    assert.equal(relayQuote429.headers.get('retry-after'), '120');
+
+    let stPrimary = startNewGeneration(createInitialState('spyb'), 'spyb', { wallNowMs: wall0 });
+    stPrimary = editTargetText(stPrimary, '0.01380');
+    stPrimary = applyGenerationFailure(
+      stPrimary,
+      stPrimary.generation,
+      'rate_limited',
+      'Rate limited — try again shortly',
+      { retryAfterUntilMs: wall0 + 120_000 },
+    );
+    assert.equal(stPrimary.snapshot.retryAfterUntilMs, wall0 + 120_000);
+
+    const primaryAfterPagehide = resetStateForPageLifecycle(stPrimary, wall0 + 10_000, 'spyb');
+    assert.equal(primaryAfterPagehide.target.inputText, '');
+    assert.equal(primaryAfterPagehide.target.targetAtomic, null);
+    assert.equal(primaryAfterPagehide.generation, 0);
+    assert.equal(primaryAfterPagehide.phase, 'rate_limited');
+    assert.equal(primaryAfterPagehide.statusMessage, 'Rate limited — try again shortly');
+    assert.equal(primaryAfterPagehide.snapshot.retryAfterUntilMs, wall0 + 120_000);
+
+    // Persisted pageshow before expiry keeps primary blocked until expiry
+    const primaryAfterRestore = resetStateForPageLifecycle(primaryAfterPagehide, wall0 + 20_000, 'spyb');
+    assert.equal(primaryAfterRestore.phase, 'rate_limited');
+    assert.equal(primaryAfterRestore.snapshot.retryAfterUntilMs, wall0 + 120_000);
+
+    // After expiry, applyTimingTick unlocks primary refresh; pageshow after expiry starts clean
+    const primaryUnlocked = applyTimingTick(primaryAfterRestore, wall0 + 120_000, mono0 + 120_000);
+    assert.equal(primaryUnlocked.snapshot.retryAfterUntilMs, null);
+    const primaryRestoreAfterExpiry = resetStateForPageLifecycle(primaryAfterPagehide, wall0 + 120_001, 'spyb');
+    assert.equal(primaryRestoreAfterExpiry.phase, 'reading_chain');
+    assert.equal(primaryRestoreAfterExpiry.snapshot.retryAfterUntilMs, null);
   });
 
   it('P1-3: parseRelayHistoryPayload rejects all 4 contradictory combinations and bad heights/lags; trace never defaults lag to 0', () => {

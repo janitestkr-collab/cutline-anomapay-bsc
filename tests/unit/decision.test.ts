@@ -417,4 +417,60 @@ describe('Decision units, scale & state (T01–T11)', () => {
     const metaExpired = formatMetaLine(stExpired, wall + 60_000, mono + 60_000);
     assert.ok(metaExpired.includes(`Expired ${expiryUtc}`), metaExpired);
   });
+
+  it('R3 P2-1: 90s quote with stale H at +70s blocks comparison with consistent stale-block heading/meta, then switches both to Quote expired / Expired at +90s and +91s', () => {
+    const wall = Q1_RECEIVED_SEC * 1000;
+    const mono = 1_000;
+    const expiry90Sec = Q1_RECEIVED_SEC + 90;
+    const expiryUtc = formatUtcTime(expiry90Sec);
+    const bscUtc = formatUtcTime(Q1_RECEIVED_SEC);
+
+    let st = startNewGeneration(createInitialState('spyb'), 'spyb', { wallNowMs: wall });
+    st = applyBscAndQuote(
+      st,
+      st.generation,
+      makeBscSummary(Q1_RECEIVED_SEC - 1, wall, mono),
+      makeQuoteSummary(Q1_BEBOP_AMOUNT, Q1_RECEIVED_SEC, expiry90Sec, wall, mono, st.generation),
+      wall,
+      mono,
+    );
+    st = applyBuildSuccess(st, st.generation, makeBuildSummary(Q1_BEBOP_AMOUNT, st.generation, expiry90Sec), wall, mono);
+    assert.equal(st.phase, 'comparable');
+    assert.equal(deriveDecisionView(st).comparable, true);
+
+    // At +70s: H age > 60s, quote remaining is 20s > 0 -> phase stays quote_expired (T31) with reason 'block_stale'
+    const st70 = applyTimingTick(st, wall + 70_000, mono + 70_000);
+    assert.equal(st70.phase, 'quote_expired');
+    assert.equal(st70.expiryReason, 'block_stale');
+    assert.equal(st70.statusMessage, 'Block state stale');
+    assert.equal(st70.statusMessage.includes('Quote expired'), false);
+    assert.equal(deriveDecisionView(st70).comparable, false);
+    const meta70 = formatMetaLine(st70, wall + 70_000, mono + 70_000);
+    assert.ok(meta70.includes(`Block checked ${bscUtc} (stale)`), meta70);
+    assert.ok(meta70.includes(`Expires ${expiryUtc}`), meta70);
+    assert.equal(meta70.includes('Expired'), false, meta70);
+
+    // Backward wall-clock jump never resurrects comparable or refresh_required once block_stale
+    const stBackJump = applyTimingTick(st70, wall - 10_000, mono + 71_000);
+    assert.equal(stBackJump.phase, 'quote_expired');
+    assert.equal(stBackJump.expiryReason, 'block_stale');
+    assert.equal(deriveDecisionView(stBackJump).comparable, false);
+
+    // At +90s and +91s: watchdog transitions BOTH heading and meta to Quote expired / Expired
+    const st90 = applyTimingTick(st70, wall + 90_000, mono + 90_000);
+    assert.equal(st90.phase, 'quote_expired');
+    assert.equal(st90.expiryReason, 'quote');
+    assert.equal(st90.statusMessage, 'Quote expired');
+    const meta90 = formatMetaLine(st90, wall + 90_000, mono + 90_000);
+    assert.ok(meta90.includes(`Expired ${expiryUtc}`), meta90);
+    assert.equal(meta90.includes('Expires '), false, meta90);
+
+    const st91 = applyTimingTick(st70, wall + 91_000, mono + 91_000);
+    assert.equal(st91.phase, 'quote_expired');
+    assert.equal(st91.expiryReason, 'quote');
+    assert.equal(st91.statusMessage, 'Quote expired');
+    const meta91 = formatMetaLine(st91, wall + 91_000, mono + 91_000);
+    assert.ok(meta91.includes(`Expired ${expiryUtc}`), meta91);
+    assert.equal(meta91.includes('Expires '), false, meta91);
+  });
 });
