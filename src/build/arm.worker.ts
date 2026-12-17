@@ -11,7 +11,7 @@
 import { z } from 'zod';
 import { buildSampleSwapLocally, getOrInitTransferBuilder } from './route.ts';
 import { PINS, type ProjectedBscConfig, type VerifiedBebopQuote } from '../read/registry.ts';
-import type { PublicBuildSummary } from '../decision/state.ts';
+import type { PublicBuildSummary, QuoteBuildBinding } from '../decision/state.ts';
 
 const InitControlSchema = z
   .object({
@@ -30,6 +30,7 @@ const PortPayloadSchema = z
   .object({
     type: z.literal('build_swap'),
     generation: z.number().int().positive(),
+    bindingToken: z.string().min(16).max(128),
     config: z.custom<ProjectedBscConfig>((val) => typeof val === 'object' && val !== null),
     quote: z.custom<VerifiedBebopQuote>((val) => typeof val === 'object' && val !== null),
   })
@@ -87,9 +88,18 @@ ctx.addEventListener('message', (event: MessageEvent) => {
       return;
     }
 
-    const { generation, config, quote } = parsed.data;
+    const { generation, bindingToken, config, quote } = parsed.data;
+    const binding: QuoteBuildBinding = {
+      generation,
+      chainId: config.chainId,
+      route: quote.route,
+      sellAmount: quote.sellAmount,
+      minBuyAmount: quote.minBuyAmount,
+      expirySec: quote.expirySec,
+      bindingToken,
+    };
     try {
-      const result = await buildSampleSwapLocally({ config, quote });
+      const result = await buildSampleSwapLocally({ config, quote, binding });
       if (!result.ok) {
         post({
           type: 'build_error',

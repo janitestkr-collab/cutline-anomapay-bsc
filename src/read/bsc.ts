@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { PROTOCOL_ADAPTER_READ_ABI } from './abi.ts';
 import { ALLOWED_UPSTREAMS, PINS, addressesMatch } from './registry.ts';
 import { BYTE_LIMITS, ReadWireClient } from './wire.ts';
+import { getCommonMonoMs } from '../decision/state.ts';
 
 const HexQuantitySchema = z.string().regex(/^0x(0|[1-9a-fA-F][0-9a-fA-F]*)$/);
 const HexBytes32Schema = z.string().regex(/^0x[0-9a-fA-F]{64}$/);
@@ -41,12 +42,14 @@ export interface BscLiveState {
     readonly genericCallForwarder: number;
   };
   readonly observedAtSec: number;
+  readonly observedWallMs: number;
+  readonly observedMonoMs: number;
   readonly rpcEndpoint: string;
 }
 
 export type BscStateResult =
   | { readonly ok: true; readonly state: BscLiveState }
-  | { readonly ok: false; readonly code: string; readonly detail: string };
+  | { readonly ok: false; readonly code: string; readonly detail: string; readonly retryAfterSec?: number };
 
 export function parseHexQuantityToNumber(hex: string): number | null {
   if (!HexQuantitySchema.safeParse(hex).success) {
@@ -144,7 +147,12 @@ export function buildBscPinnedBatchRequests(blockNumberHex: Hex, baseId: number 
       method: 'eth_call',
       params: [{ to: PINS.protocolAdapterAddress, data: SELECTOR_PAUSED }, blockNumberHex],
     },
-    { jsonrpc: '2.0', id: baseId + 7, method: 'eth_getBlockByNumber', params: [blockNumberHex, false] },
+  ] as const;
+}
+
+export function buildBscPostHeaderRequest(blockNumberHex: Hex, id: number = 20) {
+  return [
+    { jsonrpc: '2.0', id, method: 'eth_getBlockByNumber', params: [blockNumberHex, false] },
   ] as const;
 }
 
@@ -152,11 +160,16 @@ export function parseBscPinnedBatchResults(params: {
   chainIdHex: unknown;
   blockNumberHex: Hex;
   pinnedBatchRaw: unknown;
+  postHeaderBatchRaw: unknown;
   baseId?: number;
+  postHeaderId?: number;
   observedAtSec: number;
+  observedWallMs?: number;
+  observedMonoMs?: number;
   rpcEndpoint: string;
 }): BscStateResult {
   const baseId = params.baseId ?? 10;
+  const postHeaderId = params.postHeaderId ?? 20;
   if (typeof params.chainIdHex !== 'string' || parseHexQuantityToNumber(params.chainIdHex) !== PINS.chainId) {
     return { ok: false, code: 'rpc_chain_mismatch', detail: 'BSC RPC returned unexpected chainId.' };
   }
@@ -166,28 +179,41 @@ export function parseBscPinnedBatchResults(params: {
     return { ok: false, code: 'rpc_block_invalid', detail: 'Invalid BSC block number.' };
   }
 
-  const expectedIds = [baseId, baseId + 1, baseId + 2, baseId + 3, baseId + 4, baseId + 5, baseId + 6, baseId + 7];
+  const expectedIds = [baseId, baseId + 1, baseId + 2, baseId + 3, baseId + 4, baseId + 5, baseId + 6];
   const indexed = indexRpcBatchResponse(params.pinnedBatchRaw, expectedIds);
   if (!indexed.ok) {
     return indexed;
   }
 
+  const postIndexed = indexRpcBatchResponse(params.postHeaderBatchRaw, [postHeaderId]);
+  if (!postIndexed.ok) {
+    return postIndexed;
+  }
+
   const headerStartParsed = BlockHeaderSchema.safeParse(indexed.byId.get(baseId));
-  const headerEndParsed = BlockHeaderSchema.safeParse(indexed.byId.get(baseId + 7));
+  const headerEndParsed = BlockHeaderSchema.safeParse(postIndexed.byId.get(postHeaderId));
   if (!headerStartParsed.success || !headerEndParsed.success) {
     return { ok: false, code: 'rpc_header_invalid', detail: 'BSC block header missing required fields.' };
   }
 
-  // Enforce identical block hash before and after reads (T48)
+  // Enforce identical block hash, height, and timestamp before and after reads (T48, P1-7)
   if (headerStartParsed.data.hash.toLowerCase() !== headerEndParsed.data.hash.toLowerCase()) {
     return { ok: false, code: 'rpc_reorg_detected', detail: 'Block hash changed during single-block read.' };
   }
 
-  const headerBlockNum = parseHexQuantityToNumber(headerStartParsed.data.number);
-  const blockTimestampSec = parseHexQuantityToNumber(headerStartParsed.data.timestamp);
-  if (headerBlockNum !== blockNumber || blockTimestampSec === null) {
-    return { ok: false, code: 'rpc_header_mismatch', detail: 'Block header number or timestamp mismatch.' };
+  const startBlockNum = parseHexQuantityToNumber(headerStartParsed.data.number);
+  const endBlockNum = parseHexQuantityToNumber(headerEndParsed.data.number);
+  const startTimestampSec = parseHexQuantityToNumber(headerStartParsed.data.timestamp);
+  const endTimestampSec = parseHexQuantityToNumber(headerEndParsed.data.timestamp);
+  if (
+    startBlockNum !== blockNumber ||
+    endBlockNum !== blockNumber ||
+    startTimestampSec === null ||
+    endTimestampSec !== startTimestampSec
+  ) {
+    return { ok: false, code: 'rpc_header_mismatch', detail: 'Pre/post block header number or timestamp mismatch.' };
   }
+  const blockTimestampSec = startTimestampSec;
 
   const codePa = indexed.byId.get(baseId + 1);
   const codeF = indexed.byId.get(baseId + 2);
@@ -268,6 +294,8 @@ export function parseBscPinnedBatchResults(params: {
         genericCallForwarder: gSize,
       },
       observedAtSec: params.observedAtSec,
+      observedWallMs: params.observedWallMs ?? params.observedAtSec * 1000,
+      observedMonoMs: params.observedMonoMs ?? getCommonMonoMs(),
       rpcEndpoint: params.rpcEndpoint,
     },
   };
@@ -278,11 +306,13 @@ export async function fetchBscLiveState(
   options?: {
     readonly rpcUrl?: string;
     readonly signal?: AbortSignal;
-    readonly nowSec?: () => number;
+    readonly nowWallMs?: () => number;
+    readonly nowMonoMs?: () => number;
   },
 ): Promise<BscStateResult> {
   const rpcUrl = options?.rpcUrl ?? ALLOWED_UPSTREAMS.bscPrimaryRpc;
-  const nowSec = options?.nowSec ?? (() => Math.floor(Date.now() / 1000));
+  const nowWallMs = options?.nowWallMs ?? (() => Date.now());
+  const nowMonoMs = options?.nowMonoMs ?? getCommonMonoMs;
 
   // Step 1: chainId + latest block number
   const headReq = [
@@ -298,7 +328,12 @@ export async function fetchBscLiveState(
     rateLimitKey: `bsc-head:${rpcUrl}`,
   });
   if (!headRes.ok) {
-    return { ok: false, code: `rpc_${headRes.code}`, detail: 'Failed to reach BSC RPC.' };
+    return {
+      ok: false,
+      code: `rpc_${headRes.code}`,
+      detail: 'Failed to reach BSC RPC.',
+      ...(headRes.retryAfterSec !== undefined ? { retryAfterSec: headRes.retryAfterSec } : {}),
+    };
   }
 
   const headIndexed = indexRpcBatchResponse(headRes.data, [1, 2]);
@@ -315,7 +350,7 @@ export async function fetchBscLiveState(
     return { ok: false, code: 'rpc_block_invalid', detail: 'Invalid eth_blockNumber hex.' };
   }
 
-  // Step 2: single-block pinned reads + end-of-batch header re-read
+  // Step 2: single-block pinned reads at H
   const pinnedReq = buildBscPinnedBatchRequests(blockNumberHex as Hex, 10);
   const pinnedRes = await wire.requestJson({
     url: rpcUrl,
@@ -326,19 +361,112 @@ export async function fetchBscLiveState(
     rateLimitKey: `bsc-state:${rpcUrl}`,
   });
   if (!pinnedRes.ok) {
-    return { ok: false, code: `rpc_${pinnedRes.code}`, detail: 'Failed to read pinned BSC state.' };
+    return {
+      ok: false,
+      code: `rpc_${pinnedRes.code}`,
+      detail: 'Failed to read pinned BSC state.',
+      ...(pinnedRes.retryAfterSec !== undefined ? { retryAfterSec: pinnedRes.retryAfterSec } : {}),
+    };
   }
+
+  // Step 3: separate sequential post-read of block H header to verify no reorg occurred across Step 2 (P1-7)
+  const postReq = buildBscPostHeaderRequest(blockNumberHex as Hex, 20);
+  const postRes = await wire.requestJson({
+    url: rpcUrl,
+    method: 'POST',
+    body: JSON.stringify(postReq),
+    maxBytes: BYTE_LIMITS.rpcBatch,
+    ...(options?.signal ? { signal: options.signal } : {}),
+    rateLimitKey: `bsc-post:${rpcUrl}`,
+  });
+  if (!postRes.ok) {
+    return {
+      ok: false,
+      code: `rpc_${postRes.code}`,
+      detail: 'Failed to re-read BSC block header after state batch.',
+      ...(postRes.retryAfterSec !== undefined ? { retryAfterSec: postRes.retryAfterSec } : {}),
+    };
+  }
+
+  // Stamp H immediately upon post-header RPC completion (before waiting on any other upstream, P1-3)
+  const observedWallMs = nowWallMs();
+  const observedMonoMs = nowMonoMs();
 
   return parseBscPinnedBatchResults({
     chainIdHex,
     blockNumberHex: blockNumberHex as Hex,
     pinnedBatchRaw: pinnedRes.data,
+    postHeaderBatchRaw: postRes.data,
     baseId: 10,
-    observedAtSec: nowSec(),
+    postHeaderId: 20,
+    observedAtSec: Math.floor(observedWallMs / 1000),
+    observedWallMs,
+    observedMonoMs,
     rpcEndpoint: rpcUrl,
   });
 }
 
 export function isSameAddress(a: string, b: string): boolean {
   return addressesMatch(a, b);
+}
+
+const RelayBscStateSchema = z
+  .object({
+    chainId: z.literal(56),
+    blockNumber: z.number().int().positive(),
+    blockNumberHex: HexQuantitySchema,
+    blockHash: HexBytes32Schema,
+    blockTimestampSec: z.number().int().positive(),
+    commitmentCount: z.string().regex(/^(0|[1-9][0-9]*)$/),
+    latestCommitmentTreeRoot: HexBytes32Schema,
+    paused: z.boolean(),
+    codeSizes: z
+      .object({
+        protocolAdapter: z.number().int().positive(),
+        forwarder: z.number().int().positive(),
+        genericCallForwarder: z.number().int().positive(),
+      })
+      .strict(),
+    observedAtSec: z.number().int().positive(),
+  })
+  .strict();
+
+/**
+ * Strictly validate /read/state payload from the optional relay (never fabricates chainId=56, rejects unknown keys, P1-8).
+ */
+export function parseRelayBscStatePayload(
+  raw: unknown,
+  observedWallMs: number,
+  observedMonoMs: number,
+): BscStateResult {
+  const parsed = RelayBscStateSchema.safeParse(raw);
+  if (!parsed.success) {
+    return { ok: false, code: 'rpc_relay_invalid', detail: 'Relay state payload failed strict schema validation.' };
+  }
+  const d = parsed.data;
+  if (parseHexQuantityToNumber(d.blockNumberHex) !== d.blockNumber) {
+    return { ok: false, code: 'rpc_relay_invalid', detail: 'Relay blockNumberHex disagrees with blockNumber.' };
+  }
+  return {
+    ok: true,
+    state: {
+      chainId: d.chainId,
+      blockNumber: d.blockNumber,
+      blockNumberHex: d.blockNumberHex as Hex,
+      blockHash: d.blockHash as Hex,
+      blockTimestampSec: d.blockTimestampSec,
+      commitmentCount: BigInt(d.commitmentCount),
+      latestCommitmentTreeRoot: d.latestCommitmentTreeRoot as Hex,
+      paused: d.paused,
+      codeSizes: {
+        protocolAdapter: d.codeSizes.protocolAdapter,
+        forwarder: d.codeSizes.forwarder,
+        genericCallForwarder: d.codeSizes.genericCallForwarder,
+      },
+      observedAtSec: d.observedAtSec,
+      observedWallMs,
+      observedMonoMs,
+      rpcEndpoint: 'Via site relay',
+    },
+  };
 }

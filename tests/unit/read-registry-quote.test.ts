@@ -6,6 +6,7 @@ import {
   applyBuildSuccess,
   applyTimingTick,
   createInitialState,
+  deriveDecisionView,
   startNewGeneration,
   type PublicBscSummary,
   type PublicBuildSummary,
@@ -22,6 +23,7 @@ import {
   Q2_RECEIVED_SEC,
   encodeSyntheticBebopSwapData,
   installOfflineWasmOnlyFetch,
+  makeSyntheticBinding,
   makeSyntheticConfigAll,
   makeSyntheticQuoteResponse,
 } from '../fixtures/synthetic.ts';
@@ -49,10 +51,24 @@ describe('Config projection, quote & router verification, timing & generations (
     assert.equal(projectBscConfiguration(makeSyntheticConfigAll({ caip2ChainId: 'eip155:1' }), 'spyb').ok, false);
   });
 
-  it('T14: One-char mutation in PA/F/G or swapping F and G fails pin validation', () => {
+  it('T14: One-char mutation in PA, F, or G, or swapping F and G fails pin validation', () => {
     assert.equal(
       projectBscConfiguration(
         makeSyntheticConfigAll({ protocolAdapterAddress: '0x96f77c57a9fd3c3bd9fa249ded3d81335bfd053a' }),
+        'spyb',
+      ).ok,
+      false,
+    );
+    assert.equal(
+      projectBscConfiguration(
+        makeSyntheticConfigAll({ forwarderAddress: '0x4902fdf89caa9f5957892367fe6ef2fa65daa608' }),
+        'spyb',
+      ).ok,
+      false,
+    );
+    assert.equal(
+      projectBscConfiguration(
+        makeSyntheticConfigAll({ genericCallForwarderAddress: '0xd6809e7fee86a353986ddda268d081559b722bcd' }),
         'spyb',
       ).ok,
       false,
@@ -334,7 +350,7 @@ describe('Config projection, quote & router verification, timing & generations (
     );
   });
 
-  it('T29: Rejects initial quote with 14s remaining or millisecond expiry', () => {
+  it('T29: Rejects initial quote with 14s remaining, millisecond expiry, or <15s remaining at initial build display (P1-3)', () => {
     const shortRes = verifyQuoteResponse(
       makeSyntheticQuoteResponse({ expirySec: Q1_RECEIVED_SEC + 14 }),
       'spyb',
@@ -343,11 +359,87 @@ describe('Config projection, quote & router verification, timing & generations (
     assert.equal(shortRes.ok, false);
     assert.equal(shortRes.code, 'quote_window_too_short');
 
+    const tooLongRes = verifyQuoteResponse(
+      makeSyntheticQuoteResponse({ expirySec: Q1_RECEIVED_SEC + 121 }),
+      'spyb',
+      Q1_RECEIVED_SEC,
+    );
+    assert.equal(tooLongRes.ok, false);
+    assert.equal(tooLongRes.code, 'quote_window_too_long');
+
     const msRaw = makeSyntheticQuoteResponse({ includeFynd: false });
     msRaw.quotes[0]!.expiry = Q1_EXPIRY_SEC * 1000;
     const msRes = verifyQuoteResponse(msRaw, 'spyb', Q1_RECEIVED_SEC);
     assert.equal(msRes.ok, false);
     assert.equal(msRes.code, 'quote_expiry_invalid');
+
+    // P1-3: Q1 received at 60s remaining, H 1s earlier, build completes +46s later (only 14s left at first display) -> MUST NOT be comparable!
+    const wall0 = Q1_RECEIVED_SEC * 1000;
+    const mono0 = 50_000;
+    let st = startNewGeneration(createInitialState('spyb'), 'spyb');
+    const b = makeSyntheticBinding({ generation: st.generation, minBuyAmount: Q1_BEBOP_AMOUNT, expirySec: Q1_EXPIRY_SEC });
+    st = applyBscAndQuote(
+      st,
+      st.generation,
+      {
+        blockNumber: 139_908_258,
+        blockHash: '0x7b164e01e31253fe660a0cf21dd4f67c9d052f79b641f6efa4470132b7378858',
+        blockTimestampSec: Q1_RECEIVED_SEC - 1,
+        commitmentCount: 11_416n,
+        latestCommitmentTreeRoot: '0x4520a790be0388cf49e9b0e1c6e7050effc3c6cbd87ebbea373683897c7bc27a',
+        paused: false,
+        codeSizes: { protocolAdapter: 100, forwarder: 100, genericCallForwarder: 3829 },
+        observedAtSec: Q1_RECEIVED_SEC,
+        observedWallMs: wall0,
+        observedMonoMs: mono0,
+      },
+      {
+        route: 'spyb',
+        pairLabel: '10 USDT → SPYB',
+        sellSymbol: 'USDT',
+        buySymbol: 'SPYB',
+        sellAmount: PINS.fixedSellAmount,
+        buyAmount: Q1_BEBOP_AMOUNT,
+        minBuyAmount: Q1_BEBOP_AMOUNT,
+        provider: 'bebop',
+        receivedAtSec: Q1_RECEIVED_SEC,
+        expirySec: Q1_EXPIRY_SEC,
+        receivedWallMs: wall0,
+        receivedMonoMs: mono0,
+        transportMode: 'direct',
+        hooksCount: 1,
+        binding: b,
+        fyndReference: null,
+      },
+      wall0,
+      mono0,
+    );
+    assert.equal(st.phase, 'building_browser');
+    const slowBuild: PublicBuildSummary = {
+      outputM: Q1_BEBOP_AMOUNT,
+      consumedCount: 3,
+      createdCount: 2,
+      ownedPersistentBCount: 1,
+      callCount: 3,
+      checksPassed: true,
+      binding: b,
+      feesExcluded: true,
+      sampleOnly: true,
+      noOrderSent: true,
+      steps: [
+        { id: 'CU1', title: 'Unwrap', detail: '' },
+        { id: 'CU2', title: 'Public trade', detail: '' },
+        { id: 'CU3', title: 'Wrap', detail: '' },
+      ],
+    };
+    const stSlow = applyBuildSuccess(st, st.generation, slowBuild, wall0 + 46_000, mono0 + 46_000);
+    assert.equal(stSlow.phase, 'refresh_required');
+    assert.equal(deriveDecisionView(stSlow).comparable, false);
+
+    // At +45s (exactly 15s remaining): allowed to become comparable
+    const stOk = applyBuildSuccess(st, st.generation, slowBuild, wall0 + 45_000, mono0 + 45_000);
+    assert.equal(stOk.phase, 'comparable');
+    assert.equal(deriveDecisionView(stOk).comparable, true);
   });
 
   it('T30: Remaining 6s -> 5s -> 0s transitions comparable -> refresh_required -> quote_expired', () => {
@@ -380,6 +472,7 @@ describe('Config projection, quote & router verification, timing & generations (
       receivedMonoMs: mono0,
       transportMode: 'direct',
       hooksCount: 1,
+      binding: makeSyntheticBinding({ generation: 1, minBuyAmount: Q1_BEBOP_AMOUNT, expirySec: Q1_EXPIRY_SEC }),
       fyndReference: null,
     };
     const build: PublicBuildSummary = {
@@ -389,6 +482,7 @@ describe('Config projection, quote & router verification, timing & generations (
       ownedPersistentBCount: 1,
       callCount: 3,
       checksPassed: true,
+      binding: makeSyntheticBinding({ generation: 1, minBuyAmount: Q1_BEBOP_AMOUNT, expirySec: Q1_EXPIRY_SEC }),
       feesExcluded: true,
       sampleOnly: true,
       noOrderSent: true,
@@ -416,7 +510,7 @@ describe('Config projection, quote & router verification, timing & generations (
     assert.equal(st.phase, 'quote_expired');
   });
 
-  it('T31: Backward wall-clock jump does not resurrect expiry; >15s block drift holds as check_device_time', () => {
+  it('T31: Backward wall-clock jump does not resurrect expiry; >15s block drift holds as check_device_time; >60s H staleness expires', () => {
     const wall0 = Q1_RECEIVED_SEC * 1000;
     const mono0 = 5_000;
     const bscOk: PublicBscSummary = {
@@ -446,6 +540,7 @@ describe('Config projection, quote & router verification, timing & generations (
       receivedMonoMs: mono0,
       transportMode: 'direct',
       hooksCount: 1,
+      binding: makeSyntheticBinding({ generation: 1, minBuyAmount: Q1_BEBOP_AMOUNT, expirySec: Q1_EXPIRY_SEC }),
       fyndReference: null,
     };
     const build: PublicBuildSummary = {
@@ -455,6 +550,7 @@ describe('Config projection, quote & router verification, timing & generations (
       ownedPersistentBCount: 1,
       callCount: 3,
       checksPassed: true,
+      binding: makeSyntheticBinding({ generation: 1, minBuyAmount: Q1_BEBOP_AMOUNT, expirySec: Q1_EXPIRY_SEC }),
       feesExcluded: true,
       sampleOnly: true,
       noOrderSent: true,
@@ -478,9 +574,26 @@ describe('Config projection, quote & router verification, timing & generations (
     let stDrift = startNewGeneration(createInitialState('spyb'), 'spyb');
     stDrift = applyBscAndQuote(stDrift, stDrift.generation, bscDrift, quote, wall0, mono0);
     assert.equal(stDrift.phase, 'check_device_time');
+
+    // Separate check: H > 60s old expires even if quote expiry is 90s away (P1-3)
+    const longQuote: PublicQuoteSummary = {
+      ...quote,
+      expirySec: Q1_RECEIVED_SEC + 90,
+      binding: makeSyntheticBinding({ generation: 1, minBuyAmount: Q1_BEBOP_AMOUNT, expirySec: Q1_RECEIVED_SEC + 90 }),
+    };
+    const longBuild: PublicBuildSummary = {
+      ...build,
+      binding: longQuote.binding,
+    };
+    let stHStale = startNewGeneration(createInitialState('spyb'), 'spyb');
+    stHStale = applyBscAndQuote(stHStale, stHStale.generation, bscOk, longQuote, wall0, mono0);
+    stHStale = applyBuildSuccess(stHStale, stHStale.generation, longBuild, wall0, mono0);
+    assert.equal(stHStale.phase, 'comparable');
+    stHStale = applyTimingTick(stHStale, wall0 + 61_000, mono0 + 61_000);
+    assert.equal(stHStale.phase, 'quote_expired');
   });
 
-  it('T32: Late Q1 completion arriving after Q2 generation started is discarded completely', () => {
+  it('T32: Late cross-generation Q1 discarded; same-generation out-of-order build_ok before read_ready converges; mismatched route/binding rejected (P1-2)', () => {
     const wall1 = Q1_RECEIVED_SEC * 1000;
     const wall2 = Q2_RECEIVED_SEC * 1000;
     let st = startNewGeneration(createInitialState('spyb'), 'spyb'); // gen 1
@@ -500,6 +613,13 @@ describe('Config projection, quote & router verification, timing & generations (
       observedWallMs: wall2,
       observedMonoMs: 2000,
     };
+    const binding2 = makeSyntheticBinding({
+      generation: gen2,
+      route: 'spyb',
+      minBuyAmount: Q2_BEBOP_AMOUNT,
+      expirySec: Q2_EXPIRY_SEC,
+      bindingToken: 'gen2-unique-token-0000111122223333',
+    });
     const quote2: PublicQuoteSummary = {
       route: 'spyb',
       pairLabel: '10 USDT → SPYB',
@@ -515,6 +635,7 @@ describe('Config projection, quote & router verification, timing & generations (
       receivedMonoMs: 2000,
       transportMode: 'direct',
       hooksCount: 1,
+      binding: binding2,
       fyndReference: null,
     };
     const build2: PublicBuildSummary = {
@@ -524,6 +645,7 @@ describe('Config projection, quote & router verification, timing & generations (
       ownedPersistentBCount: 1,
       callCount: 3,
       checksPassed: true,
+      binding: binding2,
       feesExcluded: true,
       sampleOnly: true,
       noOrderSent: true,
@@ -536,11 +658,71 @@ describe('Config projection, quote & router verification, timing & generations (
 
     st = applyBscAndQuote(st, gen2, bsc2, quote2, wall2, 2000);
     st = applyBuildSuccess(st, gen2, build2, wall2, 2000);
+    assert.equal(st.phase, 'comparable');
 
-    // Late gen1 build arrives with Q1_BEBOP_AMOUNT -> MUST be ignored!
-    const build1Late: PublicBuildSummary = { ...build2, outputM: Q1_BEBOP_AMOUNT };
+    // 1. Late gen1 build arrives with Q1_BEBOP_AMOUNT -> MUST be ignored!
+    const build1Late: PublicBuildSummary = {
+      ...build2,
+      outputM: Q1_BEBOP_AMOUNT,
+      binding: makeSyntheticBinding({ generation: gen1, minBuyAmount: Q1_BEBOP_AMOUNT }),
+    };
     const afterLate = applyBuildSuccess(st, gen1, build1Late, wall1, 1000);
     assert.equal(afterLate.snapshot.build?.outputM, Q2_BEBOP_AMOUNT);
     assert.equal(afterLate.generation, gen2);
+
+    // 2. P1-2: Same-generation build_ok arrives BEFORE read_ready -> MUST converge to comparable!
+    let stOutOfOrder = startNewGeneration(createInitialState('spyb'), 'spyb'); // gen 1
+    const bindingOoo = makeSyntheticBinding({
+      generation: stOutOfOrder.generation,
+      route: 'spyb',
+      minBuyAmount: Q2_BEBOP_AMOUNT,
+      expirySec: Q2_EXPIRY_SEC,
+      bindingToken: 'ooo-token-abcdef0123456789abcdef',
+    });
+    stOutOfOrder = applyBuildSuccess(
+      stOutOfOrder,
+      stOutOfOrder.generation,
+      { ...build2, binding: bindingOoo },
+      wall2,
+      2000,
+    );
+    assert.equal(stOutOfOrder.phase, 'reading_chain');
+    stOutOfOrder = applyBscAndQuote(
+      stOutOfOrder,
+      stOutOfOrder.generation,
+      bsc2,
+      { ...quote2, binding: bindingOoo },
+      wall2,
+      2000,
+    );
+    assert.equal(stOutOfOrder.phase, 'comparable');
+    assert.equal(deriveDecisionView(stOutOfOrder).comparable, true);
+
+    // 3. P1-2: Same-generation route mismatch (wbnb quote with spyb build of equal outputM) -> MUST fail as output_mismatch!
+    let stMismatch = startNewGeneration(createInitialState('wbnb'), 'wbnb');
+    const wbnbQuote: PublicQuoteSummary = {
+      ...quote2,
+      route: 'wbnb',
+      pairLabel: '10 USDT → WBNB',
+      buySymbol: 'WBNB',
+      binding: { ...bindingOoo, generation: stMismatch.generation, route: 'wbnb' },
+    };
+    const spybBuildSameAmount: PublicBuildSummary = {
+      ...build2,
+      binding: { ...bindingOoo, generation: stMismatch.generation, route: 'spyb' },
+    };
+    stMismatch = applyBscAndQuote(stMismatch, stMismatch.generation, bsc2, wbnbQuote, wall2, 2000);
+    stMismatch = applyBuildSuccess(stMismatch, stMismatch.generation, spybBuildSameAmount, wall2, 2000);
+    assert.equal(stMismatch.phase, 'output_mismatch');
+    assert.equal(deriveDecisionView(stMismatch).comparable, false);
+
+    // 4. P1-2: Same-generation mismatched bindingToken -> MUST fail as output_mismatch!
+    let stBadToken = startNewGeneration(createInitialState('spyb'), 'spyb');
+    const qTok = { ...quote2, binding: { ...bindingOoo, generation: stBadToken.generation, bindingToken: 'token-a-1111111111111111' } };
+    const bTok = { ...build2, binding: { ...bindingOoo, generation: stBadToken.generation, bindingToken: 'token-b-2222222222222222' } };
+    stBadToken = applyBscAndQuote(stBadToken, stBadToken.generation, bsc2, qTok, wall2, 2000);
+    stBadToken = applyBuildSuccess(stBadToken, stBadToken.generation, bTok, wall2, 2000);
+    assert.equal(stBadToken.phase, 'output_mismatch');
+    assert.equal(deriveDecisionView(stBadToken).comparable, false);
   });
 });

@@ -15,6 +15,7 @@ import {
   PROTOCOL_ADAPTER_READ_ABI,
 } from '../../src/read/abi.ts';
 import { PINS, type RouteId } from '../../src/read/registry.ts';
+import type { QuoteBuildBinding } from '../../src/decision/state.ts';
 
 export const Q1_RECEIVED_SEC = 1_797_526_136; // 2026-12-17 16:48:56 UTC
 export const Q1_EXPIRY_SEC = 1_797_526_196; // 2026-12-17 16:49:56 UTC
@@ -27,6 +28,18 @@ export const Q2_EXPIRY_SEC = 1_797_526_446;
 export const Q2_BEBOP_AMOUNT = 13_921_617_989_587_783n;
 
 export const WBNB_AMOUNT = 22_665_222_093_723_551n;
+
+export function makeSyntheticBinding(overrides?: Partial<QuoteBuildBinding>): QuoteBuildBinding {
+  return {
+    generation: overrides?.generation ?? 1,
+    chainId: 56,
+    route: overrides?.route ?? 'spyb',
+    sellAmount: overrides?.sellAmount ?? PINS.fixedSellAmount,
+    minBuyAmount: overrides?.minBuyAmount ?? Q1_BEBOP_AMOUNT,
+    expirySec: overrides?.expirySec ?? Q1_EXPIRY_SEC,
+    bindingToken: overrides?.bindingToken ?? 'synthetic-binding-token-0123456789abcdef',
+  };
+}
 
 // Derive valid synthetic secp256k1 compressed points & 32-byte commitment from a fixed test seed
 const SYNTHETIC_FEE_RING = createUserKeyring(new Uint8Array(32).fill(42) as Uint8Array<ArrayBuffer>);
@@ -264,7 +277,6 @@ export function makeSyntheticQuoteResponse(options?: {
 export function makeSyntheticBscPinnedBatch(options?: {
   blockNumberHex?: Hex;
   blockHashStart?: Hex;
-  blockHashEnd?: Hex;
   blockTimestampSec?: number;
   commitmentCount?: bigint;
   root?: Hex;
@@ -276,7 +288,6 @@ export function makeSyntheticBscPinnedBatch(options?: {
   const hashStart =
     options?.blockHashStart ??
     ('0x7b164e01e31253fe660a0cf21dd4f67c9d052f79b641f6efa4470132b7378858' as Hex);
-  const hashEnd = options?.blockHashEnd ?? hashStart;
   const tsHex = `0x${(options?.blockTimestampSec ?? Q1_RECEIVED_SEC - 1).toString(16)}`;
   const countHex = encodeFunctionResult({
     abi: PROTOCOL_ADAPTER_READ_ABI,
@@ -304,10 +315,24 @@ export function makeSyntheticBscPinnedBatch(options?: {
     { jsonrpc: '2.0', id: 14, result: countHex },
     { jsonrpc: '2.0', id: 15, result: rootHex },
     { jsonrpc: '2.0', id: 16, result: pausedHex },
-    { jsonrpc: '2.0', id: 17, result: { number: blockNumberHex, hash: hashEnd, timestamp: tsHex } },
   ];
 
   return options?.reverseOrder ? [...items].reverse() : items;
+}
+
+export function makeSyntheticBscPostHeaderBatch(options?: {
+  id?: number;
+  blockNumberHex?: Hex;
+  blockHash?: Hex;
+  blockTimestampSec?: number;
+}) {
+  const id = options?.id ?? 20;
+  const blockNumberHex = options?.blockNumberHex ?? ('0x856d4a2' as Hex);
+  const hash =
+    options?.blockHash ??
+    ('0x7b164e01e31253fe660a0cf21dd4f67c9d052f79b641f6efa4470132b7378858' as Hex);
+  const tsHex = `0x${(options?.blockTimestampSec ?? Q1_RECEIVED_SEC - 1).toString(16)}`;
+  return [{ jsonrpc: '2.0', id, result: { number: blockNumberHex, hash, timestamp: tsHex } }];
 }
 
 export function makeSyntheticHistoricalFixtures(options?: {

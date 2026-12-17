@@ -1,6 +1,10 @@
 import {
+  AuthorityVerifyingKey,
   calculateGenericCallLabelRef,
   calculateGenericCallValueRef,
+  calculateLabelRef,
+  calculateValueRefFromAuth,
+  calculateValueRefFromUserAddress,
   deriveNonceFromNullifiers,
   getConsumedResources,
   getCreatedResources,
@@ -13,13 +17,14 @@ import {
   type Digest,
   type EvmCall,
   type Parameters,
+  type Permit2Data,
   type UserKeyring,
 } from '@anomaorg/anoma-app-sdk';
 import { fromBase64, fromHex, toBase64, toHex } from '@anomaorg/anoma-app-sdk/primitives';
 import { decodeFunctionData, type Address, type Hex } from 'viem';
 import { ERC20_APPROVE_ABI } from '../read/abi.ts';
 import { PINS, addressesMatch, type ProjectedBscConfig, type VerifiedBebopQuote } from '../read/registry.ts';
-import type { PublicBuildSummary } from '../decision/state.ts';
+import type { PublicBuildSummary, QuoteBuildBinding } from '../decision/state.ts';
 import { formatUnitsExact } from '../decision/units.ts';
 
 function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
@@ -48,6 +53,45 @@ export function decodeStrictBase64(raw: string): Uint8Array | null {
   } catch {
     return null;
   }
+}
+
+function bytesMatchBase64(raw: string, expected: Uint8Array): boolean {
+  const decoded = decodeStrictBase64(raw);
+  return decoded !== null && bytesEqual(decoded, expected);
+}
+
+function hasExactWitnessVariant(witnessData: Record<string, unknown>, expectedKey: string): boolean {
+  const presentKeys = Object.keys(witnessData).filter((k) => witnessData[k] !== undefined);
+  return presentKeys.length === 1 && presentKeys[0] === expectedKey;
+}
+
+/**
+ * Verify that CU3's permit2Data matches the exact SDK ERC-1271 forwarder placeholder:
+ * positive integer deadline, strict 32-byte base64 nonce, and 65-byte base64 dummy signature
+ * (64 zero bytes + trailing v=27, never empty and never a live user signature).
+ */
+export function verifySdkPlaceholderPermit2(permit2: Permit2Data | undefined): boolean {
+  if (!permit2) return false;
+  if (typeof permit2.deadline !== 'number' || !Number.isSafeInteger(permit2.deadline) || permit2.deadline <= 0) {
+    return false;
+  }
+  if (typeof permit2.nonce !== 'string' || typeof permit2.signature !== 'string') {
+    return false;
+  }
+  const nonceBytes = decodeStrictBase64(permit2.nonce);
+  if (!nonceBytes || nonceBytes.byteLength !== 32) {
+    return false;
+  }
+  const sigBytes = decodeStrictBase64(permit2.signature);
+  if (!sigBytes || sigBytes.byteLength !== 65 || sigBytes[64] !== 27) {
+    return false;
+  }
+  for (let i = 0; i < 64; i++) {
+    if (sigBytes[i] !== 0) {
+      return false;
+    }
+  }
+  return true;
 }
 
 export type InvariantResult<T = true> =
@@ -220,6 +264,7 @@ export function verifySwapParametersInvariants(params: {
   readonly config: ProjectedBscConfig;
   readonly quote: VerifiedBebopQuote;
   readonly keyring: UserKeyring;
+  readonly binding?: QuoteBuildBinding;
 }): InvariantResult<PublicBuildSummary> {
   const { parameters, calls, config, quote, keyring } = params;
 
@@ -256,71 +301,126 @@ export function verifySwapParametersInvariants(params: {
     return { ok: false, code: 'partition_count_mismatch', detail: 'Expected 3 consumed and 2 created resources.' };
   }
 
+  // Independently derive expected cryptographic references for all 5 resources (§2.5, P1-1)
+  const transferLogicBytes = fromHex(`0x${config.transferLogicVerifyingKey}` as Hex);
+  const genericCallLogicBytes = fromHex(`0x${config.genericCallLogicVerifyingKey}` as Hex);
+  const labelRefABytes = calculateLabelRef(config.forwarderAddress, config.tokenA.address).toBytes();
+  const labelRefBBytes = calculateLabelRef(config.forwarderAddress, config.tokenB.address).toBytes();
+  const valueRefAuthBytes = calculateValueRefFromAuth(
+    new AuthorityVerifyingKey(keyring.authorityKeyPair.publicKey),
+    toHex(keyring.encryptionKeyPair.publicKey),
+  ).toBytes();
+  const valueRefForwarderGBytes = calculateValueRefFromUserAddress(config.genericCallForwarderAddress).toBytes();
+
+  const ownerAuthKeyB64 = new PublicKey(keyring.authorityKeyPair.publicKey).toBase64();
+  const ownerEncKeyB64 = new PublicKey(keyring.encryptionKeyPair.publicKey).toBase64();
+  const ownerDiscKeyB64 = new PublicKey(keyring.discoveryKeyPair.publicKey).toBase64();
+  const ownerNk = new NullifierKey(keyring.nullifierKeyPair.nk);
+  const ownerNkB64 = ownerNk.toBase64();
+  const ownerNkcB64 = ownerNk.commit().toBase64();
+  const zeroNk = NullifierKey.zero();
+  const zeroNkB64 = zeroNk.toBase64();
+  const zeroNkcB64 = zeroNk.commit().toBase64();
+
   // CU1 ①: A persistent consumed (unsigned sample: senderAuthorizationSignature === '')
   const cu1Consumed = r0.consumed;
   const cu1ConsumedWitness = cu1Consumed.witnessData.TokenTransferPersistent;
   if (
+    !hasExactWitnessVariant(cu1Consumed.witnessData as Record<string, unknown>, 'TokenTransferPersistent') ||
     !cu1ConsumedWitness ||
     cu1Consumed.resource.isEphemeral ||
-    cu1Consumed.resource.quantity !== quote.sellAmount
+    cu1Consumed.resource.quantity !== quote.sellAmount ||
+    !bytesMatchBase64(cu1Consumed.resource.logicRef, transferLogicBytes) ||
+    !bytesMatchBase64(cu1Consumed.resource.labelRef, labelRefABytes) ||
+    !bytesMatchBase64(cu1Consumed.resource.valueRef, valueRefAuthBytes) ||
+    cu1Consumed.nullifierKey !== ownerNkB64 ||
+    cu1Consumed.resource.nkCommitment !== ownerNkcB64
   ) {
-    return { ok: false, code: 'cu1_consumed_invalid', detail: 'CU1 persistent A consumed resource mismatch.' };
+    return { ok: false, code: 'cu1_consumed_invalid', detail: 'CU1 persistent A consumed resource or cryptographic ref mismatch.' };
   }
   if (cu1ConsumedWitness.senderAuthorizationSignature !== '') {
     return { ok: false, code: 'unexpected_authorization_signature', detail: 'Sample preview must never carry an authorization signature.' };
+  }
+  if (
+    cu1ConsumedWitness.senderAuthorizationVerifyingKey !== ownerAuthKeyB64 ||
+    cu1ConsumedWitness.senderEncryptionPublicKey !== ownerEncKeyB64
+  ) {
+    return { ok: false, code: 'cu1_sender_keys_invalid', detail: 'CU1 consumed sender public keys do not match sample keyring.' };
   }
 
   // CU1 ②: A ephemeral unwrap created -> receiverWalletAddress = G
   const cu1Created = r1.created;
   const cu1CreatedWitness = cu1Created.witnessData.TokenTransferEphemeralUnwrap;
   if (
+    !hasExactWitnessVariant(cu1Created.witnessData as Record<string, unknown>, 'TokenTransferEphemeralUnwrap') ||
     !cu1CreatedWitness ||
     !cu1Created.resource.isEphemeral ||
     cu1Created.resource.quantity !== quote.sellAmount ||
+    !bytesMatchBase64(cu1Created.resource.logicRef, transferLogicBytes) ||
+    !bytesMatchBase64(cu1Created.resource.labelRef, labelRefABytes) ||
+    !bytesMatchBase64(cu1Created.resource.valueRef, valueRefForwarderGBytes) ||
+    cu1Created.resource.nkCommitment !== ownerNkcB64 ||
     !addressesMatch(cu1CreatedWitness.tokenContractAddress, config.tokenA.address) ||
     !addressesMatch(cu1CreatedWitness.receiverWalletAddress, config.genericCallForwarderAddress)
   ) {
-    return { ok: false, code: 'cu1_created_invalid', detail: 'CU1 ephemeral unwrap A resource mismatch.' };
+    return { ok: false, code: 'cu1_created_invalid', detail: 'CU1 ephemeral unwrap A resource or cryptographic ref mismatch.' };
   }
 
-  // CU2 ③: GenericCallEphemeral consumed (quantity 0, labelRef = hash(G), valueRef = hash(calls))
+  // CU2 ③: GenericCallEphemeral consumed (quantity 0, genericCall logicRef, labelRef = hash(G), valueRef = hash(calls))
   const cu2Consumed = r2.consumed;
+  if (
+    !hasExactWitnessVariant(cu2Consumed.witnessData as Record<string, unknown>, 'GenericCallEphemeral') ||
+    !bytesMatchBase64(cu2Consumed.resource.logicRef, genericCallLogicBytes) ||
+    cu2Consumed.nullifierKey !== zeroNkB64 ||
+    cu2Consumed.resource.nkCommitment !== zeroNkcB64
+  ) {
+    return { ok: false, code: 'generic_call_logic_or_nk_invalid', detail: 'CU2 generic call logicRef or zero nullifier key mismatch.' };
+  }
   const gcCheck = verifyGenericCallResourceBinding(cu2Consumed, calls, config.genericCallForwarderAddress);
   if (!gcCheck.ok) {
     return gcCheck;
   }
 
-  // CU3 ④: B ephemeral wrap consumed (senderWalletAddress = G, placeholder permit2Data)
+  // CU3 ④: B ephemeral wrap consumed (senderWalletAddress = G, verified SDK ERC-1271 placeholder permit2Data)
   const cu3Consumed = r3.consumed;
   const cu3ConsumedWitness = cu3Consumed.witnessData.TokenTransferEphemeralWrap;
   if (
+    !hasExactWitnessVariant(cu3Consumed.witnessData as Record<string, unknown>, 'TokenTransferEphemeralWrap') ||
     !cu3ConsumedWitness ||
     !cu3Consumed.resource.isEphemeral ||
+    !bytesMatchBase64(cu3Consumed.resource.logicRef, transferLogicBytes) ||
+    !bytesMatchBase64(cu3Consumed.resource.labelRef, labelRefBBytes) ||
+    !bytesMatchBase64(cu3Consumed.resource.valueRef, valueRefForwarderGBytes) ||
+    cu3Consumed.nullifierKey !== ownerNkB64 ||
+    cu3Consumed.resource.nkCommitment !== ownerNkcB64 ||
     !addressesMatch(cu3ConsumedWitness.senderWalletAddress, config.genericCallForwarderAddress) ||
     !addressesMatch(cu3ConsumedWitness.tokenContractAddress, config.tokenB.address) ||
-    !cu3ConsumedWitness.permit2Data ||
-    typeof cu3ConsumedWitness.permit2Data.deadline !== 'number' ||
-    typeof cu3ConsumedWitness.permit2Data.nonce !== 'string' ||
-    typeof cu3ConsumedWitness.permit2Data.signature !== 'string'
+    !verifySdkPlaceholderPermit2(cu3ConsumedWitness.permit2Data)
   ) {
-    return { ok: false, code: 'cu3_consumed_invalid', detail: 'CU3 ephemeral wrap B resource invalid.' };
+    return { ok: false, code: 'cu3_consumed_invalid', detail: 'CU3 ephemeral wrap B resource, refs, or placeholder Permit2 invalid.' };
   }
   if (cu3Consumed.resource.quantity !== quote.minBuyAmount) {
     return { ok: false, code: 'output_mismatch', detail: 'CU3 wrap consumed quantity disagrees with quote minBuyAmount.' };
   }
 
-  // CU3 ⑤: B persistent created, owned by temporary keyring encryption key
+  // CU3 ⑤: B persistent created, owned by temporary keyring keys, verified logicRef/labelRef/valueRef/nkCommitment
   const cu3Created = r4.created;
   const cu3CreatedWitness = cu3Created.witnessData.TokenTransferPersistent;
-  const ownerEncKeyB64 = new PublicKey(keyring.encryptionKeyPair.publicKey).toBase64();
   if (
+    !hasExactWitnessVariant(cu3Created.witnessData as Record<string, unknown>, 'TokenTransferPersistent') ||
     !cu3CreatedWitness ||
     cu3Created.resource.isEphemeral ||
+    !bytesMatchBase64(cu3Created.resource.logicRef, transferLogicBytes) ||
+    !bytesMatchBase64(cu3Created.resource.labelRef, labelRefBBytes) ||
+    !bytesMatchBase64(cu3Created.resource.valueRef, valueRefAuthBytes) ||
+    cu3Created.resource.nkCommitment !== ownerNkcB64 ||
     !cu3CreatedWitness.tokenContractAddress ||
     !addressesMatch(cu3CreatedWitness.tokenContractAddress, config.tokenB.address) ||
-    cu3CreatedWitness.receiverEncryptionPublicKey !== ownerEncKeyB64
+    cu3CreatedWitness.receiverEncryptionPublicKey !== ownerEncKeyB64 ||
+    cu3CreatedWitness.receiverDiscoveryPublicKey !== ownerDiscKeyB64 ||
+    cu3CreatedWitness.receiverAuthorizationVerifyingKey !== ownerAuthKeyB64
   ) {
-    return { ok: false, code: 'output_mismatch', detail: 'CU3 persistent B output token or owner key mismatch.' };
+    return { ok: false, code: 'output_mismatch', detail: 'CU3 persistent B output token, cryptographic refs, or owner keys mismatch.' };
   }
 
   // Owned created filter check (§2.5 step 7, T44)
@@ -372,6 +472,16 @@ export function verifySwapParametersInvariants(params: {
   const outFormatted = formatUnitsExact(outputM);
   const buySymbol = config.tokenB.symbol;
 
+  const binding: QuoteBuildBinding = params.binding ?? {
+    generation: 1,
+    chainId: config.chainId,
+    route: quote.route,
+    sellAmount: quote.sellAmount,
+    minBuyAmount: quote.minBuyAmount,
+    expirySec: quote.expirySec,
+    bindingToken: 'local-direct',
+  };
+
   return {
     ok: true,
     value: {
@@ -381,6 +491,7 @@ export function verifySwapParametersInvariants(params: {
       ownedPersistentBCount: ownedCreated.length,
       callCount: calls.length,
       checksPassed: true,
+      binding,
       feesExcluded: true,
       sampleOnly: true,
       noOrderSent: true,

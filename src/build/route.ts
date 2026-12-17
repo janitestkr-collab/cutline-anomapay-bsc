@@ -14,14 +14,99 @@ import {
 } from '@anomaorg/anoma-app-sdk';
 import { fromHex } from '@anomaorg/anoma-app-sdk/primitives';
 import { PINS, type ProjectedBscConfig, type VerifiedBebopQuote } from '../read/registry.ts';
-import type { PublicBuildSummary } from '../decision/state.ts';
+import type { PublicBuildSummary, QuoteBuildBinding } from '../decision/state.ts';
 import { validateSampleAppResources, verifySwapParametersInvariants } from './invariants.ts';
 
 let builderPromise: Promise<TransferBuilder> | null = null;
 let initializedKey: string | null = null;
 
 /**
- * Initialize TransferBuilder once per worker/runtime and reuse the Promise (§2.5 step 1).
+ * Strictly validate that a fetched WASM response is HTTP 200, non-redirected,
+ * same-origin (in browser/worker contexts), and carries exact `application/wasm` MIME.
+ * Prevents arm-bindings' instantiateStreaming fallback from accepting application/octet-stream or HTML 200 (P1-4).
+ */
+export async function assertValidWasmResponse(
+  response: Response,
+  requestUrl: string,
+  expectedOrigin: string | null = null,
+): Promise<Response> {
+  if (expectedOrigin) {
+    let parsed: URL;
+    try {
+      parsed = new URL(requestUrl, expectedOrigin);
+    } catch {
+      await response.body?.cancel().catch(() => {});
+      throw new Error('WASM URL invalid.');
+    }
+    if (parsed.origin !== expectedOrigin || !parsed.pathname.endsWith('.wasm')) {
+      await response.body?.cancel().catch(() => {});
+      throw new Error('WASM URL must be same-origin .wasm asset.');
+    }
+  } else if (!requestUrl.split('?')[0]!.endsWith('.wasm')) {
+    await response.body?.cancel().catch(() => {});
+    throw new Error('WASM URL must end with .wasm.');
+  }
+
+  if (
+    response.type === 'opaqueredirect' ||
+    response.status !== 200
+  ) {
+    await response.body?.cancel().catch(() => {});
+    throw new Error(`WASM HTTP error: status=${response.status} type=${response.type}`);
+  }
+
+  const rawContentType = response.headers.get('content-type') ?? '';
+  const mediaType = rawContentType.split(';')[0]!.trim().toLowerCase();
+  if (mediaType !== 'application/wasm') {
+    await response.body?.cancel().catch(() => {});
+    throw new Error(`WASM MIME mismatch: expected application/wasm, got ${mediaType || 'missing'}`);
+  }
+
+  return response;
+}
+
+function getExpectedBrowserOrigin(): string | null {
+  if (
+    typeof self !== 'undefined' &&
+    'location' in self &&
+    self.location &&
+    typeof self.location.origin === 'string' &&
+    (self.location.origin.startsWith('http://') || self.location.origin.startsWith('https://'))
+  ) {
+    return self.location.origin;
+  }
+  return null;
+}
+
+async function initTransferBuilderWithStrictWasmCheck(
+  transferLogicVerifyingKey: string,
+): Promise<TransferBuilder> {
+  const prevFetch = globalThis.fetch;
+  const expectedOrigin = getExpectedBrowserOrigin();
+  const guardedFetch: typeof fetch = async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
+    const urlStr = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
+    const isBrowserHttp = expectedOrigin !== null;
+    const reqInit: RequestInit | undefined = isBrowserHttp
+      ? { ...init, redirect: 'manual', credentials: 'omit', referrerPolicy: 'no-referrer' }
+      : init;
+    const resp = await prevFetch.call(globalThis, input, reqInit);
+    return await assertValidWasmResponse(resp, urlStr, expectedOrigin);
+  };
+
+  globalThis.fetch = guardedFetch;
+  try {
+    return await TransferBuilder.init(transferLogicVerifyingKey);
+  } finally {
+    if (globalThis.fetch === guardedFetch) {
+      globalThis.fetch = prevFetch;
+    }
+  }
+}
+
+/**
+ * Initialize TransferBuilder once per worker/runtime and reuse the Promise (§2.5 step 1, P1-4).
+ * Failure promises stay cached within the worker so warmup + build_swap never duplicate WASM fetches;
+ * an explicit single user retry terminates and spawns a fresh worker.
  * Never substitutes a JS mock if WASM init fails.
  */
 export function getOrInitTransferBuilder(
@@ -31,11 +116,10 @@ export function getOrInitTransferBuilder(
     return builderPromise;
   }
   initializedKey = transferLogicVerifyingKey;
-  builderPromise = TransferBuilder.init(transferLogicVerifyingKey).catch((err) => {
-    builderPromise = null;
-    initializedKey = null;
-    throw err;
-  });
+  const p = initTransferBuilderWithStrictWasmCheck(transferLogicVerifyingKey);
+  // Prevent unhandledRejection noise if warmup triggers init before build awaits it
+  p.catch(() => {});
+  builderPromise = p;
   return builderPromise;
 }
 
@@ -126,6 +210,7 @@ export type LocalSwapBuildResult =
 export async function buildSampleSwapLocally(params: {
   readonly config: ProjectedBscConfig;
   readonly quote: VerifiedBebopQuote;
+  readonly binding?: QuoteBuildBinding;
   readonly seed?: Uint8Array<ArrayBuffer>;
   readonly sampleResourcesOverride?: readonly AppResource[];
   readonly builderOverride?: TransferBuilder;
@@ -206,6 +291,7 @@ export async function buildSampleSwapLocally(params: {
     config,
     quote,
     keyring,
+    ...(params.binding ? { binding: params.binding } : {}),
   });
   if (!inv.ok) {
     return inv;

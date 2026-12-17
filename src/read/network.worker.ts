@@ -16,9 +16,20 @@ import {
   type RouteId,
 } from './registry.ts';
 import { BYTE_LIMITS, GENERATION_TIMEOUT_MS, ReadWireClient, type TransportMode } from './wire.ts';
-import { fetchBscLiveState } from './bsc.ts';
-import { fetchHistoricalExample, type HistoricalExampleRecord } from './history.ts';
-import type { PublicBscSummary, PublicQuoteSummary } from '../decision/state.ts';
+import { fetchBscLiveState, parseRelayBscStatePayload } from './bsc.ts';
+import { fetchHistoricalExample, parseRelayHistoryPayload, type HistoricalExampleRecord } from './history.ts';
+import {
+  getCommonMonoMs,
+  type PublicBscSummary,
+  type PublicQuoteSummary,
+  type QuoteBuildBinding,
+} from '../decision/state.ts';
+
+function generateBindingToken(): string {
+  const bytes = new Uint8Array(16);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
+}
 
 const StartReadSchema = z
   .object({
@@ -78,10 +89,26 @@ async function runGeneration(
   activeGeneration = generation;
   const controller = new AbortController();
   activeController = controller;
+  let timedOut = false;
 
-  const genTimer = setTimeout(() => controller.abort(), GENERATION_TIMEOUT_MS);
+  const genTimer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, GENERATION_TIMEOUT_MS);
 
   const isCurrent = () => activeGeneration === generation && !controller.signal.aborted;
+
+  const emitTimeoutIfActive = () => {
+    armPort?.close();
+    if (timedOut && activeGeneration === generation) {
+      post({
+        type: 'read_error',
+        generation,
+        code: 'timeout',
+        detail: 'Timed out reading BNB Chain.',
+      });
+    }
+  };
 
   // Launch isolated historical check in parallel (never blocks live decision)
   const historyPromise = (async () => {
@@ -89,7 +116,7 @@ async function runGeneration(
       transportMode === 'relay'
         ? await fetchRelayHistory(controller.signal)
         : await fetchHistoricalExample(wire, { signal: controller.signal });
-    if (isCurrent()) {
+    if (activeGeneration === generation) {
       post({ type: 'history_ready', generation, history });
     }
   })();
@@ -114,7 +141,7 @@ async function runGeneration(
     ]);
 
     if (!isCurrent()) {
-      armPort?.close();
+      emitTimeoutIfActive();
       return;
     }
 
@@ -149,12 +176,12 @@ async function runGeneration(
         generation,
         code: bscRes.code === 'rpc_rate_limited' ? 'rate_limited' : 'network_error',
         detail: bscRes.detail,
+        ...(bscRes.retryAfterSec !== undefined ? { retryAfterSec: bscRes.retryAfterSec } : {}),
       });
       return;
     }
 
-    const bscWallMs = Date.now();
-    const bscMonoMs = performance.now();
+    // Use H timestamps stamped immediately when the H RPC returned (P1-3)
     const bscSummary: PublicBscSummary = {
       blockNumber: bscRes.state.blockNumber,
       blockHash: bscRes.state.blockHash,
@@ -164,8 +191,8 @@ async function runGeneration(
       paused: bscRes.state.paused,
       codeSizes: bscRes.state.codeSizes,
       observedAtSec: bscRes.state.observedAtSec,
-      observedWallMs: bscWallMs,
-      observedMonoMs: bscMonoMs,
+      observedWallMs: bscRes.state.observedWallMs,
+      observedMonoMs: bscRes.state.observedMonoMs,
     };
 
     if (bscSummary.paused) {
@@ -195,7 +222,7 @@ async function runGeneration(
     });
 
     if (!isCurrent()) {
-      armPort?.close();
+      emitTimeoutIfActive();
       return;
     }
 
@@ -213,7 +240,7 @@ async function runGeneration(
     }
 
     const receivedWallMs = Date.now();
-    const receivedMonoMs = performance.now();
+    const receivedMonoMs = getCommonMonoMs();
     const receivedAtSec = Math.floor(receivedWallMs / 1000);
 
     const verified = verifyQuoteResponse(quoteRes.data, route, receivedAtSec);
@@ -237,6 +264,17 @@ async function runGeneration(
 
     const quote = verified.quote;
     const buySymbol = route === 'spyb' ? 'SPYB' : 'WBNB';
+    const bindingToken = generateBindingToken();
+    const binding: QuoteBuildBinding = {
+      generation,
+      chainId: projected.config.chainId,
+      route,
+      sellAmount: quote.sellAmount,
+      minBuyAmount: quote.minBuyAmount,
+      expirySec: quote.expirySec,
+      bindingToken,
+    };
+
     const publicQuote: PublicQuoteSummary = {
       route,
       pairLabel: `10 USDT → ${buySymbol}`,
@@ -252,26 +290,28 @@ async function runGeneration(
       receivedMonoMs,
       transportMode,
       hooksCount: quote.hooksCount,
+      binding,
       fyndReference: quote.fyndReference,
     };
 
-    // Send verified config + quote directly to ARM worker (bypassing UI)
-    if (armPort) {
-      armPort.postMessage({
-        type: 'build_swap',
-        generation,
-        config: projected.config,
-        quote,
-      });
-      armPort.close();
-    }
-
+    // Emit read_ready first, then dispatch verified config + quote + bindingToken directly to ARM worker
     post({
       type: 'read_ready',
       generation,
       bsc: bscSummary,
       quote: publicQuote,
     });
+
+    if (armPort) {
+      armPort.postMessage({
+        type: 'build_swap',
+        generation,
+        bindingToken,
+        config: projected.config,
+        quote,
+      });
+      armPort.close();
+    }
   } finally {
     clearTimeout(genTimer);
     await historyPromise.catch(() => {});
@@ -279,7 +319,7 @@ async function runGeneration(
 }
 
 async function fetchRelayBscState(signal: AbortSignal) {
-  const res = await wire.requestJson<Record<string, unknown>>({
+  const res = await wire.requestJson<unknown>({
     url: '/read/state',
     method: 'GET',
     maxBytes: BYTE_LIMITS.rpcBatch,
@@ -287,65 +327,36 @@ async function fetchRelayBscState(signal: AbortSignal) {
     rateLimitKey: 'relay-state',
   });
   if (!res.ok) {
-    return { ok: false as const, code: `rpc_${res.code}`, detail: 'Could not read BSC state via site relay.' };
+    return {
+      ok: false as const,
+      code: `rpc_${res.code}`,
+      detail: 'Could not read BSC state via site relay.',
+      ...(res.retryAfterSec !== undefined ? { retryAfterSec: res.retryAfterSec } : {}),
+    };
   }
-  const d = res.data;
-  if (
-    typeof d !== 'object' ||
-    d === null ||
-    typeof d['blockNumber'] !== 'number' ||
-    typeof d['blockNumberHex'] !== 'string' ||
-    typeof d['blockHash'] !== 'string' ||
-    typeof d['blockTimestampSec'] !== 'number' ||
-    typeof d['commitmentCount'] !== 'string' ||
-    typeof d['latestCommitmentTreeRoot'] !== 'string' ||
-    typeof d['paused'] !== 'boolean' ||
-    typeof d['observedAtSec'] !== 'number'
-  ) {
-    return { ok: false as const, code: 'rpc_relay_invalid', detail: 'Relay state payload malformed.' };
-  }
-  const sizes = d['codeSizes'] as Record<string, unknown> | undefined;
-  return {
-    ok: true as const,
-    state: {
-      chainId: 56 as const,
-      blockNumber: d['blockNumber'],
-      blockNumberHex: d['blockNumberHex'] as `0x${string}`,
-      blockHash: d['blockHash'] as `0x${string}`,
-      blockTimestampSec: d['blockTimestampSec'],
-      commitmentCount: BigInt(d['commitmentCount']),
-      latestCommitmentTreeRoot: d['latestCommitmentTreeRoot'] as `0x${string}`,
-      paused: d['paused'],
-      codeSizes: {
-        protocolAdapter: Number(sizes?.['protocolAdapter'] ?? 0),
-        forwarder: Number(sizes?.['forwarder'] ?? 0),
-        genericCallForwarder: Number(sizes?.['genericCallForwarder'] ?? 0),
-      },
-      observedAtSec: d['observedAtSec'],
-      rpcEndpoint: 'Via site relay',
-    },
-  };
+  return parseRelayBscStatePayload(res.data, Date.now(), getCommonMonoMs());
 }
 
 async function fetchRelayHistory(signal: AbortSignal): Promise<HistoricalExampleRecord> {
-  const res = await wire.requestJson<HistoricalExampleRecord>({
+  const res = await wire.requestJson<unknown>({
     url: '/read/history',
     method: 'GET',
     maxBytes: BYTE_LIMITS.galileo,
     signal,
     rateLimitKey: 'relay-history',
   });
+  const nowSec = Math.floor(Date.now() / 1000);
   if (!res.ok) {
     return {
       status: 'unavailable',
       receipt: null,
       galileoHealth: null,
       galileoMatched: false,
-      observedAtSec: Math.floor(Date.now() / 1000),
+      observedAtSec: nowSec,
       reason: `relay_${res.code}`,
     };
   }
-  return res.data;
+  return parseRelayHistoryPayload(res.data, nowSec);
 }
 
 ctx.addEventListener('message', (event: MessageEvent) => {

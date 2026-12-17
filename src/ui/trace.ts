@@ -68,18 +68,27 @@ export function renderTracePanel(
   container.appendChild(header);
 
   const { quote, bsc, build } = state.snapshot;
+  const isActiveComparable = state.phase === 'comparable';
+  const isStalePhase =
+    state.phase === 'quote_expired' ||
+    state.phase === 'refresh_required' ||
+    state.phase === 'check_device_time' ||
+    state.phase === 'offline';
 
   // 1. Live quote
   const secQuote = document.createElement('section');
   secQuote.className = 'trace-section';
   const hQuote = document.createElement('h3');
   hQuote.className = 'trace-section-title';
-  hQuote.textContent = 'Live quote';
+  hQuote.textContent = isStalePhase && quote ? 'Previous quote (inactive)' : 'Live quote';
   secQuote.appendChild(hQuote);
 
   const dlQuote = document.createElement('dl');
   dlQuote.className = 'trace-dl';
   if (quote) {
+    if (isStalePhase) {
+      addRow(dlQuote, 'Status', `${state.statusMessage} — refresh required before comparing`);
+    }
     addRow(dlQuote, 'Fixed request', `${quote.pairLabel} · taker ${shortenHex(PINS.genericCallForwarderAddress)}`);
     addRow(dlQuote, 'Selected provider', 'Bebop (pinned BebopRouter)');
     addRow(dlQuote, 'Quote minimum output', `${formatUnitsExact(quote.minBuyAmount)} ${quote.buySymbol}`);
@@ -123,7 +132,7 @@ export function renderTracePanel(
 
   const dlBuild = document.createElement('dl');
   dlBuild.className = 'trace-dl';
-  if (build && quote) {
+  if (isActiveComparable && build && quote) {
     addRow(dlBuild, 'Owned shielded output', `${formatUnitsExact(build.outputM)} ${quote.buySymbol}`);
     addRow(
       dlBuild,
@@ -149,6 +158,21 @@ export function renderTracePanel(
       stepList.appendChild(li);
     }
     secBuild.appendChild(stepList);
+  } else if (isStalePhase && quote) {
+    addRow(
+      dlBuild,
+      'Build status',
+      `Inactive (${state.statusMessage} · prior quote observed ${formatUtcTime(quote.receivedAtSec)})`,
+    );
+    if (build) {
+      addRow(
+        dlBuild,
+        'Previous shielded output',
+        `${formatUnitsExact(build.outputM)} ${quote.buySymbol} (inactive — refresh to rebuild)`,
+      );
+    }
+    addRow(dlBuild, 'Preview terms', 'Sample balance · Before fees · Unsigned · No order sent');
+    secBuild.appendChild(dlBuild);
   } else if (state.phase === 'local_build_unavailable' && quote) {
     addRow(dlBuild, 'Build status', 'Local build unavailable (Quote only — no target verdict shown)');
     secBuild.appendChild(dlBuild);
@@ -181,7 +205,11 @@ export function renderTracePanel(
   const dlBsc = document.createElement('dl');
   dlBsc.className = 'trace-dl';
   if (bsc) {
-    addRow(dlBsc, 'Current BSC block', `${bsc.blockNumber.toLocaleString('en-US')} (${formatUtcTime(bsc.blockTimestampSec)})`);
+    addRow(
+      dlBsc,
+      'Current BSC block',
+      `${bsc.blockNumber.toLocaleString('en-US')} (block ${formatUtcTime(bsc.blockTimestampSec)} · checked ${formatUtcTime(bsc.observedAtSec)})`,
+    );
     addRow(dlBsc, 'Adapter paused', bsc.paused ? 'true (paused)' : 'false');
     addRow(dlBsc, 'Commitment count', bsc.commitmentCount.toLocaleString('en-US'));
     addRow(dlBsc, 'Latest tree root', makeExpandableHex(bsc.latestCommitmentTreeRoot));

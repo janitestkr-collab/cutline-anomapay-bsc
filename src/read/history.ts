@@ -17,7 +17,7 @@ const RawLogSchema = z.object({
   transactionHash: HexBytes32Schema,
   blockHash: HexBytes32Schema,
   logIndex: HexQuantitySchema,
-  removed: z.boolean().optional(),
+  removed: z.boolean(),
 });
 
 const RawReceiptSchema = z.object({
@@ -92,6 +92,7 @@ export interface HistoricalExampleRecord {
   readonly galileoMatched: boolean;
   readonly observedAtSec: number;
   readonly reason?: string;
+  readonly retryAfterSec?: number;
 }
 
 export function normalizeBytes32Hex(raw: string): Hex | null {
@@ -161,14 +162,16 @@ export function verifyFixedHistoricalReceipt(params: {
     if (!addressesMatch(log.address, PINS.protocolAdapterAddress)) {
       continue;
     }
-    if (log.removed === true) {
-      return { ok: false, code: 'history_log_removed', detail: 'ProtocolAdapter log marked removed.' };
+    if (log.removed !== false) {
+      return { ok: false, code: 'history_log_removed', detail: 'ProtocolAdapter log must have removed=false.' };
     }
+    const logBlockNum = parseHexQuantityToNumber(log.blockNumber);
     if (
+      logBlockNum !== receiptBlockNum ||
       log.transactionHash.toLowerCase() !== receipt.transactionHash.toLowerCase() ||
       log.blockHash.toLowerCase() !== receipt.blockHash.toLowerCase()
     ) {
-      return { ok: false, code: 'history_log_context_mismatch', detail: 'Log transactionHash or blockHash mismatch.' };
+      return { ok: false, code: 'history_log_context_mismatch', detail: 'Log blockNumber, transactionHash, or blockHash mismatch.' };
     }
 
     const logIndex = parseHexQuantityToNumber(log.logIndex);
@@ -215,6 +218,19 @@ export function verifyFixedHistoricalReceipt(params: {
     actionExecutedLogIndex === null
   ) {
     return { ok: false, code: 'history_events_missing', detail: 'Required ProtocolAdapter events missing.' };
+  }
+
+  // Enforce pinned event log indices and strict ActionExecuted -> TransactionExecuted ordering (P1-7)
+  if (
+    actionExecutedLogIndex !== PINS.sampleHistoryActionExecutedLogIndex ||
+    txExecutedLogIndex !== PINS.sampleHistoryTxExecutedLogIndex ||
+    actionExecutedLogIndex >= txExecutedLogIndex
+  ) {
+    return {
+      ok: false,
+      code: 'history_log_order_mismatch',
+      detail: 'Historical event logIndex or ordering disagrees with pinned example.',
+    };
   }
 
   // Must not confuse protocolTransactionId with EVM transactionHash (T51)
@@ -354,6 +370,7 @@ export async function fetchHistoricalExample(
       galileoMatched: false,
       observedAtSec: nowSec(),
       reason: `rpc_${rpcRes.code}`,
+      ...(rpcRes.retryAfterSec !== undefined ? { retryAfterSec: rpcRes.retryAfterSec } : {}),
     };
   }
 
@@ -401,6 +418,7 @@ export async function fetchHistoricalExample(
       galileoMatched: false,
       observedAtSec: nowSec(),
       reason: `galileo_health_${healthRes.code}`,
+      ...(healthRes.retryAfterSec !== undefined ? { retryAfterSec: healthRes.retryAfterSec } : {}),
     };
   }
 
@@ -443,6 +461,7 @@ export async function fetchHistoricalExample(
       galileoMatched: false,
       observedAtSec: nowSec(),
       reason: `galileo_query_${nullRes.code}`,
+      ...(nullRes.retryAfterSec !== undefined ? { retryAfterSec: nullRes.retryAfterSec } : {}),
     };
   }
 
@@ -454,5 +473,139 @@ export async function fetchHistoricalExample(
     galileoMatched: matchCheck.matched,
     observedAtSec: nowSec(),
     ...(matchCheck.reason ? { reason: matchCheck.reason } : {}),
+  };
+}
+
+const RelayVerifiedReceiptSchema = z
+  .object({
+    transactionHash: HexBytes32Schema,
+    blockNumber: z.literal(PINS.sampleHistoryBlockNumber),
+    blockHash: HexBytes32Schema,
+    blockTimestampSec: z.literal(PINS.sampleHistoryTimestamp),
+    protocolTransactionId: HexBytes32Schema,
+    actionTreeRoot: HexBytes32Schema,
+    publicNullifier: HexBytes32Schema,
+    txExecutedLogIndex: z.literal(PINS.sampleHistoryTxExecutedLogIndex),
+    actionExecutedLogIndex: z.literal(PINS.sampleHistoryActionExecutedLogIndex),
+  })
+  .strict();
+
+const RelayGalileoHealthSchema = z
+  .object({
+    status: z.enum(['ok', 'index_pending']),
+    apiVersion: z.literal('v2'),
+    blockHeight: z.number().int().nonnegative(),
+    latestProcessedBlock: z.number().int().nonnegative(),
+    blockLag: z.number().int().nonnegative(),
+  })
+  .strict();
+
+const RelayHistorySchema = z
+  .object({
+    status: z.enum(['verified', 'index_pending', 'unconfirmed', 'unavailable']),
+    receipt: RelayVerifiedReceiptSchema.nullable(),
+    galileoHealth: RelayGalileoHealthSchema.nullable(),
+    galileoMatched: z.boolean(),
+    observedAtSec: z.number().int().positive(),
+    reason: z.string().max(64).optional(),
+  })
+  .strict();
+
+/**
+ * Project HistoricalExampleRecord into a strict allowlisted JSON payload for /read/history (P1-8).
+ */
+export function projectRelayHistoryPayload(record: HistoricalExampleRecord): HistoricalExampleRecord {
+  return {
+    status: record.status,
+    receipt: record.receipt
+      ? {
+          transactionHash: record.receipt.transactionHash,
+          blockNumber: record.receipt.blockNumber,
+          blockHash: record.receipt.blockHash,
+          blockTimestampSec: record.receipt.blockTimestampSec,
+          protocolTransactionId: record.receipt.protocolTransactionId,
+          actionTreeRoot: record.receipt.actionTreeRoot,
+          publicNullifier: record.receipt.publicNullifier,
+          txExecutedLogIndex: record.receipt.txExecutedLogIndex,
+          actionExecutedLogIndex: record.receipt.actionExecutedLogIndex,
+        }
+      : null,
+    galileoHealth: record.galileoHealth
+      ? {
+          status: record.galileoHealth.status,
+          apiVersion: record.galileoHealth.apiVersion,
+          blockHeight: record.galileoHealth.blockHeight,
+          latestProcessedBlock: record.galileoHealth.latestProcessedBlock,
+          blockLag: record.galileoHealth.blockLag,
+        }
+      : null,
+    galileoMatched: record.galileoMatched,
+    observedAtSec: record.observedAtSec,
+    ...(record.reason ? { reason: record.reason } : {}),
+  };
+}
+
+/**
+ * Strictly validate /read/history JSON from the optional relay (never trusts unvalidated casts, P1-8).
+ */
+export function parseRelayHistoryPayload(raw: unknown, fallbackObservedAtSec: number): HistoricalExampleRecord {
+  const parsed = RelayHistorySchema.safeParse(raw);
+  if (!parsed.success) {
+    return {
+      status: 'unavailable',
+      receipt: null,
+      galileoHealth: null,
+      galileoMatched: false,
+      observedAtSec: fallbackObservedAtSec,
+      reason: 'relay_history_invalid',
+    };
+  }
+  const d = parsed.data;
+  if (d.receipt) {
+    if (
+      d.receipt.transactionHash.toLowerCase() !== PINS.sampleHistoryTxHash.toLowerCase() ||
+      d.receipt.blockHash.toLowerCase() !== PINS.sampleHistoryBlockHash.toLowerCase() ||
+      d.receipt.protocolTransactionId.toLowerCase() !== PINS.sampleHistoryTransactionId.toLowerCase() ||
+      d.receipt.publicNullifier.toLowerCase() !== PINS.sampleHistoryPublicNullifier.toLowerCase()
+    ) {
+      return {
+        status: 'unavailable',
+        receipt: null,
+        galileoHealth: null,
+        galileoMatched: false,
+        observedAtSec: fallbackObservedAtSec,
+        reason: 'relay_history_pin_mismatch',
+      };
+    }
+  }
+  if (d.status === 'verified' && (!d.receipt || !d.galileoMatched)) {
+    return {
+      status: 'unavailable',
+      receipt: null,
+      galileoHealth: null,
+      galileoMatched: false,
+      observedAtSec: fallbackObservedAtSec,
+      reason: 'relay_history_inconsistent',
+    };
+  }
+  return {
+    status: d.status,
+    receipt: d.receipt
+      ? {
+          transactionHash: d.receipt.transactionHash.toLowerCase() as Hex,
+          blockNumber: d.receipt.blockNumber,
+          blockHash: d.receipt.blockHash.toLowerCase() as Hex,
+          blockTimestampSec: d.receipt.blockTimestampSec,
+          protocolTransactionId: d.receipt.protocolTransactionId.toLowerCase() as Hex,
+          actionTreeRoot: d.receipt.actionTreeRoot.toLowerCase() as Hex,
+          publicNullifier: d.receipt.publicNullifier.toLowerCase() as Hex,
+          txExecutedLogIndex: d.receipt.txExecutedLogIndex,
+          actionExecutedLogIndex: d.receipt.actionExecutedLogIndex,
+        }
+      : null,
+    galileoHealth: d.galileoHealth,
+    galileoMatched: d.galileoMatched,
+    observedAtSec: d.observedAtSec,
+    ...(d.reason ? { reason: d.reason } : {}),
   };
 }

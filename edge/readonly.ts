@@ -15,11 +15,15 @@
  * - Strips unselected provider tx bytes from quote responses and never forwards raw upstream errors, cookies, or headers.
  */
 
-import { z } from 'zod';
-import { ALLOWED_UPSTREAMS, PINS, buildFixedQuoteUrl } from '../src/read/registry.ts';
+import {
+  ALLOWED_UPSTREAMS,
+  buildFixedQuoteUrl,
+  projectRelayConfigResponse,
+  projectRelayQuoteResponse,
+} from '../src/read/registry.ts';
 import { BYTE_LIMITS, ReadWireClient, type FetchLike } from '../src/read/wire.ts';
 import { fetchBscLiveState } from '../src/read/bsc.ts';
-import { fetchHistoricalExample } from '../src/read/history.ts';
+import { fetchHistoricalExample, projectRelayHistoryPayload } from '../src/read/history.ts';
 
 export interface RelayEnv {
   readonly ALLOWED_ORIGIN?: string;
@@ -33,37 +37,18 @@ const EXACT_ROUTES = new Set([
   '/read/history',
 ]);
 
-const RawRelayQuoteSchema = z.object({
-  network: z.string(),
-  quotes: z.array(
-    z.object({
-      provider: z.string(),
-      quoteId: z.string().optional(),
-      expiry: z.number().optional(),
-      sellToken: z.string().optional(),
-      buyToken: z.string().optional(),
-      sellAmount: z.string().optional(),
-      buyAmount: z.string().optional(),
-      minBuyAmount: z.string().optional(),
-      approvalTarget: z.string().optional(),
-      tx: z
-        .object({
-          to: z.string(),
-          value: z.string(),
-          data: z.string(),
-          gas: z.union([z.string(), z.number()]).optional(),
-        })
-        .optional(),
-    }),
-  ),
-});
-
-function jsonResponse(payload: unknown, status: number, originHeader?: string): Response {
+function jsonResponse(
+  payload: unknown,
+  status: number,
+  originHeader?: string,
+  extraHeaders?: Record<string, string>,
+): Response {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
     'X-Content-Type-Options': 'nosniff',
     'Referrer-Policy': 'no-referrer',
+    ...extraHeaders,
   };
   if (originHeader) {
     headers['Access-Control-Allow-Origin'] = originHeader;
@@ -72,8 +57,27 @@ function jsonResponse(payload: unknown, status: number, originHeader?: string): 
   return new Response(JSON.stringify(payload), { status, headers });
 }
 
-function errorCodeResponse(code: string, status: number, originHeader?: string): Response {
-  return jsonResponse({ error: code }, status, originHeader);
+function errorCodeResponse(
+  code: string,
+  status: number,
+  originHeader?: string,
+  extraHeaders?: Record<string, string>,
+): Response {
+  return jsonResponse({ error: code }, status, originHeader, extraHeaders);
+}
+
+function upstreamFailureResponse(
+  code: string,
+  retryAfterSec: number | undefined,
+  originHeader?: string,
+): Response {
+  if (code === 'rate_limited' || code === 'rpc_rate_limited') {
+    const retry = retryAfterSec !== undefined && Number.isSafeInteger(retryAfterSec) && retryAfterSec >= 0 ? retryAfterSec : 30;
+    return errorCodeResponse('rate_limited', 429, originHeader, {
+      'Retry-After': String(retry),
+    });
+  }
+  return errorCodeResponse(code, 502, originHeader);
 }
 
 /**
@@ -99,14 +103,20 @@ export async function handleReadonlyRelayRequest(
   env: RelayEnv = {},
   fetchFn: FetchLike = globalThis.fetch.bind(globalThis),
 ): Promise<Response> {
-  const reqOrigin = request.headers.get('origin');
-  let allowedOrigin: string | undefined;
-  if (env.ALLOWED_ORIGIN) {
-    if (reqOrigin && reqOrigin !== env.ALLOWED_ORIGIN) {
-      return errorCodeResponse('origin_denied', 403);
-    }
-    allowedOrigin = env.ALLOWED_ORIGIN;
+  let requestOrigin: string;
+  try {
+    requestOrigin = new URL(request.url).origin;
+  } catch {
+    return errorCodeResponse('invalid_request', 400);
   }
+
+  // Default to strict same-origin when ALLOWED_ORIGIN is unset (P1-8)
+  const expectedOrigin = env.ALLOWED_ORIGIN || requestOrigin;
+  const reqOrigin = request.headers.get('origin');
+  if (reqOrigin && reqOrigin !== expectedOrigin) {
+    return errorCodeResponse('origin_denied', 403);
+  }
+  const allowedOrigin = reqOrigin === expectedOrigin || env.ALLOWED_ORIGIN ? expectedOrigin : undefined;
 
   if (request.method !== 'GET') {
     return errorCodeResponse('method_not_allowed', 405, allowedOrigin);
@@ -134,9 +144,13 @@ export async function handleReadonlyRelayRequest(
       maxBytes: BYTE_LIMITS.config,
     });
     if (!res.ok) {
-      return errorCodeResponse(res.code, 502, allowedOrigin);
+      return upstreamFailureResponse(res.code, res.retryAfterSec, allowedOrigin);
     }
-    return jsonResponse(res.data, 200, allowedOrigin);
+    const projected = projectRelayConfigResponse(res.data);
+    if (!projected.ok) {
+      return errorCodeResponse('upstream_schema_invalid', 502, allowedOrigin);
+    }
+    return jsonResponse(projected.payload, 200, allowedOrigin);
   }
 
   if (parsedUrl.rawPath === '/read/quote/spyb' || parsedUrl.rawPath === '/read/quote/wbnb') {
@@ -147,33 +161,19 @@ export async function handleReadonlyRelayRequest(
       maxBytes: BYTE_LIMITS.quote,
     });
     if (!res.ok) {
-      return errorCodeResponse(res.code, 502, allowedOrigin);
+      return upstreamFailureResponse(res.code, res.retryAfterSec, allowedOrigin);
     }
-    const parsed = RawRelayQuoteSchema.safeParse(res.data);
-    if (!parsed.success || parsed.data.network !== PINS.chain) {
-      return errorCodeResponse('upstream_schema_invalid', 502, allowedOrigin);
+    const projected = projectRelayQuoteResponse(res.data, route);
+    if (!projected.ok) {
+      return errorCodeResponse(projected.code, 502, allowedOrigin);
     }
-    // Strip tx bytes and approvalTarget from non-Bebop providers (e.g., Fynd)
-    const sanitizedQuotes = parsed.data.quotes.map((entry) => {
-      if (entry.provider === 'bebop') {
-        return entry;
-      }
-      return {
-        provider: entry.provider,
-        sellToken: entry.sellToken,
-        buyToken: entry.buyToken,
-        sellAmount: entry.sellAmount,
-        buyAmount: entry.buyAmount,
-        minBuyAmount: entry.minBuyAmount,
-      };
-    });
-    return jsonResponse({ network: parsed.data.network, quotes: sanitizedQuotes }, 200, allowedOrigin);
+    return jsonResponse(projected.payload, 200, allowedOrigin);
   }
 
   if (parsedUrl.rawPath === '/read/state') {
     const stateRes = await fetchBscLiveState(wire, { rpcUrl: ALLOWED_UPSTREAMS.bscPrimaryRpc });
     if (!stateRes.ok) {
-      return errorCodeResponse(stateRes.code, 502, allowedOrigin);
+      return upstreamFailureResponse(stateRes.code, stateRes.retryAfterSec, allowedOrigin);
     }
     const s = stateRes.state;
     return jsonResponse(
@@ -186,7 +186,11 @@ export async function handleReadonlyRelayRequest(
         commitmentCount: s.commitmentCount.toString(),
         latestCommitmentTreeRoot: s.latestCommitmentTreeRoot,
         paused: s.paused,
-        codeSizes: s.codeSizes,
+        codeSizes: {
+          protocolAdapter: s.codeSizes.protocolAdapter,
+          forwarder: s.codeSizes.forwarder,
+          genericCallForwarder: s.codeSizes.genericCallForwarder,
+        },
         observedAtSec: s.observedAtSec,
       },
       200,
@@ -199,7 +203,10 @@ export async function handleReadonlyRelayRequest(
       rpcUrl: ALLOWED_UPSTREAMS.bscPrimaryRpc,
       galileoBaseUrl: ALLOWED_UPSTREAMS.galileoBase,
     });
-    return jsonResponse(historyRes, 200, allowedOrigin);
+    if (historyRes.status === 'unavailable' && historyRes.retryAfterSec !== undefined) {
+      return upstreamFailureResponse('rate_limited', historyRes.retryAfterSec, allowedOrigin);
+    }
+    return jsonResponse(projectRelayHistoryPayload(historyRes), 200, allowedOrigin);
   }
 
   return errorCodeResponse('route_not_found', 404, allowedOrigin);

@@ -40,14 +40,24 @@ export function parseRetryAfterSeconds(headerValue: string | null, nowMs: number
   const trimmed = headerValue.trim();
   if (/^[0-9]+$/.test(trimmed)) {
     const secs = Number(trimmed);
-    return Number.isSafeInteger(secs) && secs >= 0 ? Math.min(secs, 3600) : null;
+    return Number.isSafeInteger(secs) && secs >= 0 && Number.isSafeInteger(nowMs + secs * 1000) ? secs : null;
   }
   const dateMs = Date.parse(trimmed);
   if (!Number.isNaN(dateMs)) {
     const diff = Math.ceil((dateMs - nowMs) / 1000);
-    return diff > 0 ? Math.min(diff, 3600) : 1;
+    return diff > 0 && Number.isSafeInteger(nowMs + diff * 1000) ? diff : 1;
   }
   return null;
+}
+
+/**
+ * Exact RFC 9110 media-type check for JSON responses:
+ * rejects missing Content-Type, text/html, text/plain, and spoofed types like application/notjson (P1-8).
+ */
+export function isJsonMediaType(contentTypeHeader: string | null): boolean {
+  if (!contentTypeHeader) return false;
+  const mediaType = contentTypeHeader.split(';')[0]!.trim().toLowerCase();
+  return mediaType === 'application/json' || /^application\/[a-z0-9.!#$&^_-]+\+json$/.test(mediaType);
 }
 
 async function cancelResponseBodySafely(response: Response): Promise<void> {
@@ -249,8 +259,8 @@ export class ReadWireClient {
         return { ok: false, code: 'http_error', status: response.status };
       }
 
-      const contentType = response.headers.get('content-type') ?? '';
-      if (contentType && !contentType.toLowerCase().includes('json')) {
+      const contentType = response.headers.get('content-type');
+      if (!isJsonMediaType(contentType)) {
         await cancelResponseBodySafely(response);
         return { ok: false, code: 'not_json', status: 200 };
       }

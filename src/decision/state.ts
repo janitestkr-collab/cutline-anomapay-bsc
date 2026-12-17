@@ -16,6 +16,7 @@ export type AppPhase =
   | 'comparable'
   | 'refresh_required'
   | 'quote_expired'
+  | 'offline'
   | 'no_supported_quote'
   | 'adapter_paused'
   | 'check_device_time'
@@ -24,6 +25,20 @@ export type AppPhase =
   | 'local_build_unavailable'
   | 'rate_limited'
   | 'network_error';
+
+/**
+ * Ephemeral per-generation binding linking network.worker quote verification
+ * and arm.worker local WASM build (§2.2 step 2). Never rendered in UI.
+ */
+export interface QuoteBuildBinding {
+  readonly generation: number;
+  readonly chainId: 56;
+  readonly route: RouteId;
+  readonly sellAmount: bigint;
+  readonly minBuyAmount: bigint;
+  readonly expirySec: number;
+  readonly bindingToken: string;
+}
 
 export interface PublicQuoteSummary {
   readonly route: RouteId;
@@ -40,6 +55,7 @@ export interface PublicQuoteSummary {
   readonly receivedMonoMs: number;
   readonly transportMode: 'direct' | 'relay';
   readonly hooksCount: number;
+  readonly binding: QuoteBuildBinding;
   readonly fyndReference: {
     readonly buyAmount: bigint;
     readonly minBuyAmount: bigint;
@@ -70,6 +86,7 @@ export interface PublicBuildSummary {
   readonly ownedPersistentBCount: number;
   readonly callCount: number;
   readonly checksPassed: boolean;
+  readonly binding: QuoteBuildBinding;
   readonly feesExcluded: true;
   readonly sampleOnly: true;
   readonly noOrderSent: true;
@@ -114,7 +131,18 @@ export interface CutlineState {
 
 export const CLOCK_DRIFT_LIMIT_SEC = 15;
 export const BLOCK_STALENESS_LIMIT_MS = 60_000;
+export const INITIAL_DISPLAY_MIN_REMAINING_MS = 15_000;
+export const MAX_INITIAL_REMAINING_MS = 120_000;
 export const REFRESH_THRESHOLD_MS = 5_000;
+
+/**
+ * Common monotonic clock across Window and DedicatedWorker contexts
+ * (timeOrigin + performance.now()) so worker timestamps are never subtracted
+ * against an unaligned document performance.now() origin.
+ */
+export function getCommonMonoMs(): number {
+  return performance.timeOrigin + performance.now();
+}
 
 export function createInitialState(route: RouteId = 'spyb'): CutlineState {
   return {
@@ -149,6 +177,7 @@ export function createInitialState(route: RouteId = 'spyb'): CutlineState {
 export function startNewGeneration(
   state: CutlineState,
   nextRoute: RouteId = state.route,
+  options?: { readonly resetWasmRetry?: boolean },
 ): CutlineState {
   const nextGen = state.generation + 1;
   const routeChanged = nextRoute !== state.route;
@@ -185,7 +214,9 @@ export function startNewGeneration(
       retryAfterUntilMs: state.snapshot.retryAfterUntilMs,
     },
     target: nextTarget,
-    wasmRetryUsed: false,
+    history: null,
+    traceOpen: false,
+    wasmRetryUsed: options?.resetWasmRetry ? false : state.wasmRetryUsed,
   };
 }
 
@@ -193,6 +224,7 @@ export function evaluateClockAndExpiry(
   snapshot: GenerationSnapshot,
   wallNowMs: number,
   monoNowMs: number,
+  options?: { readonly initialDisplay?: boolean },
 ):
   | { readonly status: 'ok'; readonly remainingMs: number }
   | { readonly status: 'check_device_time' }
@@ -226,106 +258,84 @@ export function evaluateClockAndExpiry(
   if (effectiveRemainingMs <= 0) {
     return { status: 'quote_expired', remainingMs: 0 };
   }
+  if (options?.initialDisplay) {
+    if (initialRemainingMs > MAX_INITIAL_REMAINING_MS) {
+      return { status: 'quote_expired', remainingMs: 0 };
+    }
+    if (effectiveRemainingMs < INITIAL_DISPLAY_MIN_REMAINING_MS) {
+      return { status: 'refresh_required', remainingMs: effectiveRemainingMs };
+    }
+    return { status: 'ok', remainingMs: effectiveRemainingMs };
+  }
   if (effectiveRemainingMs <= REFRESH_THRESHOLD_MS) {
     return { status: 'refresh_required', remainingMs: effectiveRemainingMs };
   }
   return { status: 'ok', remainingMs: effectiveRemainingMs };
 }
 
-export function applyBscAndQuote(
-  state: CutlineState,
-  generation: number,
-  bsc: PublicBscSummary,
+function bindingsMatch(
   quote: PublicQuoteSummary,
+  build: PublicBuildSummary,
+  generation: number,
+  route: RouteId,
+): boolean {
+  const qb = quote.binding;
+  const bb = build.binding;
+  return (
+    qb.generation === generation &&
+    bb.generation === generation &&
+    qb.chainId === 56 &&
+    bb.chainId === 56 &&
+    quote.route === route &&
+    qb.route === route &&
+    bb.route === route &&
+    qb.sellAmount === quote.sellAmount &&
+    bb.sellAmount === quote.sellAmount &&
+    qb.minBuyAmount === quote.minBuyAmount &&
+    bb.minBuyAmount === quote.minBuyAmount &&
+    qb.expirySec === quote.expirySec &&
+    bb.expirySec === quote.expirySec &&
+    qb.bindingToken.length > 0 &&
+    qb.bindingToken === bb.bindingToken
+  );
+}
+
+function tryFinalizeGeneration(
+  state: CutlineState,
+  nextSnapshot: GenerationSnapshot,
   wallNowMs: number,
   monoNowMs: number,
 ): CutlineState {
-  if (generation !== state.generation) {
-    return state;
+  const { bsc, quote, build } = nextSnapshot;
+  if (!bsc || !quote || !build) {
+    return {
+      ...state,
+      snapshot: nextSnapshot,
+    };
   }
-  const nextSnapshot: GenerationSnapshot = {
-    ...state.snapshot,
-    bsc,
-    quote,
-  };
-
   if (bsc.paused) {
     return {
       ...state,
       phase: 'adapter_paused',
       statusMessage: 'Adapter paused',
-      snapshot: nextSnapshot,
+      snapshot: { ...nextSnapshot, build: null },
     };
   }
-
-  const timing = evaluateClockAndExpiry(nextSnapshot, wallNowMs, monoNowMs);
-  if (timing.status === 'check_device_time') {
-    return {
-      ...state,
-      phase: 'check_device_time',
-      statusMessage: 'Check device time',
-      snapshot: nextSnapshot,
-    };
-  }
-  if (timing.status === 'quote_expired') {
-    return {
-      ...state,
-      phase: 'quote_expired',
-      statusMessage: 'Quote expired',
-      snapshot: nextSnapshot,
-    };
-  }
-  if (timing.status === 'refresh_required') {
-    return {
-      ...state,
-      phase: 'refresh_required',
-      statusMessage: 'Refresh quote',
-      snapshot: nextSnapshot,
-    };
-  }
-
-  return {
-    ...state,
-    phase: 'building_browser',
-    statusMessage: 'Building in this browser',
-    snapshot: nextSnapshot,
-  };
-}
-
-export function applyBuildSuccess(
-  state: CutlineState,
-  generation: number,
-  build: PublicBuildSummary,
-  wallNowMs: number,
-  monoNowMs: number,
-): CutlineState {
-  if (generation !== state.generation) {
-    return state;
-  }
-  if (!state.snapshot.quote || !state.snapshot.bsc) {
-    return state;
-  }
-  if (state.snapshot.bsc.paused) {
-    return {
-      ...state,
-      phase: 'adapter_paused',
-      statusMessage: 'Adapter paused',
-    };
-  }
-  if (!build.checksPassed || build.outputM !== state.snapshot.quote.minBuyAmount) {
+  if (
+    !build.checksPassed ||
+    build.outputM !== quote.minBuyAmount ||
+    !bindingsMatch(quote, build, state.generation, state.route)
+  ) {
     return {
       ...state,
       phase: 'output_mismatch',
       statusMessage: 'Output mismatch',
-      snapshot: { ...state.snapshot, build: null },
+      snapshot: { ...nextSnapshot, build: null },
     };
   }
 
-  const nextSnapshot: GenerationSnapshot = {
-    ...state.snapshot,
-    build,
-  };
-  const timing = evaluateClockAndExpiry(nextSnapshot, wallNowMs, monoNowMs);
+  // Enforce 15-second initial display policy (as well as 120s cap & H 60s staleness, §2.9)
+  const timing = evaluateClockAndExpiry(nextSnapshot, wallNowMs, monoNowMs, { initialDisplay: true });
   if (timing.status === 'check_device_time') {
     return {
       ...state,
@@ -375,7 +385,115 @@ export function applyBuildSuccess(
     statusMessage: '',
     snapshot: nextSnapshot,
     target: nextTarget,
+    wasmRetryUsed: false,
   };
+}
+
+export function applyBscAndQuote(
+  state: CutlineState,
+  generation: number,
+  bsc: PublicBscSummary,
+  quote: PublicQuoteSummary,
+  wallNowMs: number,
+  monoNowMs: number,
+): CutlineState {
+  if (generation !== state.generation) {
+    return state;
+  }
+  if (state.phase !== 'reading_chain' && state.phase !== 'building_browser') {
+    return state;
+  }
+  if (quote.route !== state.route || quote.binding.generation !== generation || quote.binding.route !== state.route) {
+    return {
+      ...state,
+      phase: 'output_mismatch',
+      statusMessage: 'Output mismatch',
+      snapshot: { ...state.snapshot, bsc, quote: null, build: null },
+    };
+  }
+
+  const nextSnapshot: GenerationSnapshot = {
+    ...state.snapshot,
+    bsc,
+    quote,
+  };
+
+  if (bsc.paused) {
+    return {
+      ...state,
+      phase: 'adapter_paused',
+      statusMessage: 'Adapter paused',
+      snapshot: { ...nextSnapshot, build: null },
+    };
+  }
+
+  // If build_ok arrived before read_ready within the same generation, finalize now (order-independent)
+  if (nextSnapshot.build) {
+    return tryFinalizeGeneration(state, nextSnapshot, wallNowMs, monoNowMs);
+  }
+
+  const timing = evaluateClockAndExpiry(nextSnapshot, wallNowMs, monoNowMs, { initialDisplay: true });
+  if (timing.status === 'check_device_time') {
+    return {
+      ...state,
+      phase: 'check_device_time',
+      statusMessage: 'Check device time',
+      snapshot: nextSnapshot,
+    };
+  }
+  if (timing.status === 'quote_expired') {
+    return {
+      ...state,
+      phase: 'quote_expired',
+      statusMessage: 'Quote expired',
+      snapshot: nextSnapshot,
+    };
+  }
+  if (timing.status === 'refresh_required') {
+    return {
+      ...state,
+      phase: 'refresh_required',
+      statusMessage: 'Refresh quote',
+      snapshot: nextSnapshot,
+    };
+  }
+
+  return {
+    ...state,
+    phase: 'building_browser',
+    statusMessage: 'Building in this browser',
+    snapshot: nextSnapshot,
+  };
+}
+
+export function applyBuildSuccess(
+  state: CutlineState,
+  generation: number,
+  build: PublicBuildSummary,
+  wallNowMs: number,
+  monoNowMs: number,
+): CutlineState {
+  if (generation !== state.generation) {
+    return state;
+  }
+  if (state.phase !== 'reading_chain' && state.phase !== 'building_browser') {
+    return state;
+  }
+
+  const nextSnapshot: GenerationSnapshot = {
+    ...state.snapshot,
+    build,
+  };
+
+  // Buffer build if read_ready hasn't arrived yet in the same generation
+  if (!nextSnapshot.quote || !nextSnapshot.bsc) {
+    return {
+      ...state,
+      snapshot: nextSnapshot,
+    };
+  }
+
+  return tryFinalizeGeneration(state, nextSnapshot, wallNowMs, monoNowMs);
 }
 
 export function applyGenerationFailure(
@@ -402,25 +520,79 @@ export function applyGenerationFailure(
   };
 }
 
+export function applyOfflineTransition(state: CutlineState): CutlineState {
+  if (state.phase === 'offline' && state.snapshot.build === null) {
+    return state;
+  }
+  return {
+    ...state,
+    phase: 'offline',
+    statusMessage: 'Offline — reconnect to refresh',
+    snapshot: {
+      ...state.snapshot,
+      build: null,
+    },
+  };
+}
+
+export function applyOnlineTransition(state: CutlineState): CutlineState {
+  if (state.phase !== 'offline') {
+    return state;
+  }
+  // Never resurrect a stale verdict on reconnect; require a fresh quote fetch (L8)
+  return {
+    ...state,
+    phase: 'refresh_required',
+    statusMessage: 'Back online — refresh quote',
+    snapshot: {
+      ...state.snapshot,
+      build: null,
+    },
+  };
+}
+
 export function applyTimingTick(
   state: CutlineState,
   wallNowMs: number,
   monoNowMs: number,
 ): CutlineState {
-  if (state.phase !== 'comparable' && state.phase !== 'refresh_required' && state.phase !== 'building_browser') {
-    return state;
+  let nextState = state;
+  if (
+    nextState.snapshot.retryAfterUntilMs !== null &&
+    wallNowMs >= nextState.snapshot.retryAfterUntilMs
+  ) {
+    nextState = {
+      ...nextState,
+      snapshot: {
+        ...nextState.snapshot,
+        retryAfterUntilMs: null,
+      },
+    };
   }
-  const timing = evaluateClockAndExpiry(state.snapshot, wallNowMs, monoNowMs);
+
+  if (
+    nextState.phase !== 'comparable' &&
+    nextState.phase !== 'refresh_required' &&
+    nextState.phase !== 'building_browser'
+  ) {
+    return nextState;
+  }
+  if (!nextState.snapshot.quote && !nextState.snapshot.bsc) {
+    return nextState;
+  }
+  const timing = evaluateClockAndExpiry(nextState.snapshot, wallNowMs, monoNowMs, {
+    initialDisplay: nextState.phase === 'building_browser',
+  });
   if (timing.status === 'check_device_time') {
-    return { ...state, phase: 'check_device_time', statusMessage: 'Check device time' };
+    return { ...nextState, phase: 'check_device_time', statusMessage: 'Check device time' };
   }
   if (timing.status === 'quote_expired') {
-    return { ...state, phase: 'quote_expired', statusMessage: 'Quote expired' };
+    return { ...nextState, phase: 'quote_expired', statusMessage: 'Quote expired' };
   }
   if (timing.status === 'refresh_required') {
-    return { ...state, phase: 'refresh_required', statusMessage: 'Refresh quote' };
+    return { ...nextState, phase: 'refresh_required', statusMessage: 'Refresh quote' };
   }
-  return state;
+  return nextState;
 }
 
 /**
@@ -547,11 +719,33 @@ export function endTargetDrag(state: CutlineState): CutlineState {
  * Undo / Escape: restore previous valid target locally (0 network, 0 worker calls).
  */
 export function undoTarget(state: CutlineState): CutlineState {
+  const outputM = state.snapshot.build?.outputM;
+
+  // If currently in an uncommitted editing or invalid text state, Escape cancels back to the active valid target first
+  if (
+    (state.target.inputStatus === 'editing' || state.target.inputStatus === 'invalid') &&
+    state.target.targetAtomic !== null
+  ) {
+    const active = state.target.targetAtomic;
+    const scale = outputM ? computeRulerScale(outputM, active) : null;
+    const formatted = scale ? formatUnitsPadded(active, 18, scale.tickFracDigits) : formatUnitsExact(active, 18);
+    return {
+      ...state,
+      target: {
+        ...state.target,
+        targetAtomic: active,
+        inputText: formatted,
+        inputStatus: state.target.isSampleTarget ? 'sample' : 'valid',
+        inputError: null,
+        dragAnchorTarget: null,
+      },
+    };
+  }
+
   const fallback = state.target.previousValidTarget;
   if (fallback === null) {
     return resetTargetToSample(state);
   }
-  const outputM = state.snapshot.build?.outputM;
   const scale = outputM ? computeRulerScale(outputM, fallback) : null;
   const formatted = scale ? formatUnitsPadded(fallback, 18, scale.tickFracDigits) : formatUnitsExact(fallback, 18);
   const current = state.target.targetAtomic;

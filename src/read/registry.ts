@@ -28,6 +28,8 @@ export const PINS = {
   sampleHistoryPublicNullifier: '0xaa3f03e13e85b24aec0ed71bc0e4c4f36a18fc41f1ec8bd000681dbbbad73f77',
   sampleHistoryTransactionId: '0xc349f5457ce80f183d634a8ff0d1bc6eb46569f41309e420c98cecc2aea83115',
   sampleHistoryTimestamp: 1_797_518_356,
+  sampleHistoryActionExecutedLogIndex: 0x5b3,
+  sampleHistoryTxExecutedLogIndex: 0x5b5,
 } as const;
 
 export const ALLOWED_UPSTREAMS = {
@@ -610,6 +612,153 @@ export function verifyQuoteResponse(
       txData: routerCheck.canonicalHex,
       hooksCount: routerCheck.hooksCount,
       fyndReference,
+    },
+  };
+}
+
+/**
+ * Strictly project Pay /configuration/all for the optional relay:
+ * validates BSC pins for both SPYB and WBNB, strips all other chains and all unknown fields (P1-8).
+ */
+export function projectRelayConfigResponse(
+  raw: unknown,
+): { readonly ok: true; readonly payload: Record<string, unknown> } | { readonly ok: false; readonly code: string } {
+  const spyb = projectBscConfiguration(raw, 'spyb');
+  if (!spyb.ok) {
+    return { ok: false, code: spyb.code };
+  }
+  const wbnb = projectBscConfiguration(raw, 'wbnb');
+  const parsed = RawConfigAllSchema.safeParse(raw);
+  if (!parsed.success) {
+    return { ok: false, code: 'config_schema_invalid' };
+  }
+  const bscRow = parsed.data.configurations.find(
+    (r) => r.chain === PINS.chain && r.chainId === PINS.chainId && r.caip2ChainId === PINS.caip2ChainId,
+  );
+  if (!bscRow) {
+    return { ok: false, code: 'bsc_config_missing' };
+  }
+
+  const allowedAddresses = new Set<string>([
+    PINS.usdtAddress.toLowerCase(),
+    PINS.spybAddress.toLowerCase(),
+    ...(wbnb.ok ? [PINS.wbnbAddress.toLowerCase()] : []),
+  ]);
+
+  const projectedTokens = bscRow.tokens
+    .filter((t) => isValidEvmAddress(t.address) && allowedAddresses.has(t.address.toLowerCase()))
+    .map((t) => ({
+      symbol: t.symbol,
+      name: t.name,
+      decimals: t.decimals,
+      address: t.address,
+      feeEnabled: t.feeEnabled ?? false,
+      swapProviders: [...(t.swapProviders ?? [])],
+      ...(t.kind !== undefined ? { kind: t.kind } : {}),
+    }));
+
+  return {
+    ok: true,
+    payload: {
+      configurations: [
+        {
+          chain: spyb.config.network,
+          chainId: spyb.config.chainId,
+          caip2ChainId: spyb.config.caip2ChainId,
+          enabled: spyb.config.enabled,
+          testnet: spyb.config.testnet,
+          protocolAdapterAddress: spyb.config.protocolAdapterAddress,
+          forwarderAddress: spyb.config.forwarderAddress,
+          genericCallForwarderAddress: spyb.config.genericCallForwarderAddress,
+          transferLogicVerifyingKey: spyb.config.transferLogicVerifyingKey,
+          genericCallLogicVerifyingKey: spyb.config.genericCallLogicVerifyingKey,
+          feeAuthorityPk: spyb.config.feePublicKeysHex.authorityPublicKey.slice(2),
+          feeDiscoveryPk: spyb.config.feePublicKeysHex.discoveryPublicKey.slice(2),
+          feeEncryptionPk: spyb.config.feePublicKeysHex.encryptionPublicKey.slice(2),
+          feeNullifierKeyCommitment: spyb.config.feePublicKeysHex.nullifierKeyCommitment.slice(2),
+          settings: {
+            maxResources: spyb.config.maxResources,
+            percentageFee: spyb.config.percentageFee,
+          },
+          tokens: projectedTokens,
+        },
+      ],
+    },
+  };
+}
+
+/**
+ * Strictly project Pay /swap/bsc/quote for the optional relay:
+ * strips all unknown fields, strips unselected provider tx/approvalTarget/quoteId, and validates Bebop schema (P1-8).
+ */
+export function projectRelayQuoteResponse(
+  raw: unknown,
+  route: RouteId,
+): { readonly ok: true; readonly payload: Record<string, unknown> } | { readonly ok: false; readonly code: string } {
+  const parsed = RawQuoteResponseSchema.safeParse(raw);
+  if (!parsed.success || parsed.data.network !== PINS.chain) {
+    return { ok: false, code: 'upstream_schema_invalid' };
+  }
+  const expectedBuyToken = route === 'spyb' ? PINS.spybAddress : PINS.wbnbAddress;
+  const projectedQuotes: Array<Record<string, unknown>> = [];
+
+  for (const entry of parsed.data.quotes) {
+    if (entry.provider === 'bebop') {
+      if (
+        !entry.quoteId ||
+        typeof entry.expiry !== 'number' ||
+        !entry.sellToken ||
+        !entry.buyToken ||
+        !entry.sellAmount ||
+        !entry.buyAmount ||
+        !entry.minBuyAmount ||
+        !entry.approvalTarget ||
+        !entry.tx
+      ) {
+        return { ok: false, code: 'upstream_schema_invalid' };
+      }
+      projectedQuotes.push({
+        provider: 'bebop',
+        quoteId: entry.quoteId,
+        expiry: entry.expiry,
+        sellToken: entry.sellToken,
+        buyToken: entry.buyToken,
+        sellAmount: entry.sellAmount,
+        buyAmount: entry.buyAmount,
+        minBuyAmount: entry.minBuyAmount,
+        approvalTarget: entry.approvalTarget,
+        tx: {
+          to: entry.tx.to,
+          value: entry.tx.value,
+          data: entry.tx.data,
+        },
+      });
+    } else if (
+      entry.provider === 'fynd' &&
+      entry.sellToken &&
+      entry.buyToken &&
+      entry.sellAmount === PINS.fixedSellAmountString &&
+      addressesMatch(entry.sellToken, PINS.usdtAddress) &&
+      addressesMatch(entry.buyToken, expectedBuyToken) &&
+      entry.buyAmount &&
+      entry.minBuyAmount
+    ) {
+      projectedQuotes.push({
+        provider: 'fynd',
+        sellToken: entry.sellToken,
+        buyToken: entry.buyToken,
+        sellAmount: entry.sellAmount,
+        buyAmount: entry.buyAmount,
+        minBuyAmount: entry.minBuyAmount,
+      });
+    }
+  }
+
+  return {
+    ok: true,
+    payload: {
+      network: PINS.chain,
+      quotes: projectedQuotes,
     },
   };
 }

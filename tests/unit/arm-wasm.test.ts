@@ -15,21 +15,26 @@ import {
   getCreatedResources,
 } from '@anomaorg/anoma-app-sdk';
 import { fromBase64, fromHex, toBase64, toHex } from '@anomaorg/anoma-app-sdk/primitives';
-import { decodeFunctionData, type Hex } from 'viem';
+import { decodeFunctionData, encodeFunctionData, type Hex } from 'viem';
 import { ERC20_APPROVE_ABI } from '../../src/read/abi.ts';
 import { PINS, projectBscConfiguration, verifyQuoteResponse } from '../../src/read/registry.ts';
 import {
+  assertValidWasmResponse,
   buildSampleSwapLocally,
   createSamplePersistentResource,
   getOrInitTransferBuilder,
+  resetTransferBuilderForTests,
   toSupportedChainConfig,
 } from '../../src/build/route.ts';
 import {
+  decodeStrictBase64,
   validateSampleAppResources,
   verifyGenericCallResourceBinding,
+  verifySdkPlaceholderPermit2,
   verifySwapEvmCalls,
   verifySwapParametersInvariants,
 } from '../../src/build/invariants.ts';
+import { createInitialState, startNewGeneration } from '../../src/decision/state.ts';
 import {
   Q1_BEBOP_AMOUNT,
   Q1_RECEIVED_SEC,
@@ -52,28 +57,77 @@ function getVerifiedConfigAndQ1() {
 }
 
 describe('Real ARM WASM build & invariants (T33–T45)', () => {
-  it('T33: HTML 200 / MIME error / init failure returns local_build_unavailable and never fabricates M', async () => {
+  it('T33: HTML 200, application/octet-stream MIME, init failure cache (1 fetch), and single-retry flag preservation (P1-4)', async () => {
     const { config, quote } = getVerifiedConfigAndQ1();
-    const failingBuilderPromise = async () => {
-      // Simulate SPA HTML 200 response being rejected during WebAssembly instantiation
-      const fakeResp = new Response('<!doctype html><html></html>', {
-        status: 200,
-        headers: { 'Content-Type': 'text/html' },
-      });
-      const ct = fakeResp.headers.get('content-type') ?? '';
-      if (!ct.includes('application/wasm')) {
-        throw new Error('WASM MIME mismatch: received text/html');
-      }
-      return fakeResp;
-    };
+    const savedFetch = globalThis.fetch;
 
-    await assert.rejects(failingBuilderPromise, /WASM MIME mismatch/);
+    try {
+      // 1. HTML 200 SPA fallback: rejected by real getOrInitTransferBuilder AND failure promise is cached (1 fetch total across warmup + build)
+      resetTransferBuilderForTests();
+      let htmlFetches = 0;
+      globalThis.fetch = (async () => {
+        htmlFetches++;
+        return new Response('<!doctype html><html></html>', {
+          status: 200,
+          headers: { 'Content-Type': 'text/html; charset=utf-8' },
+        });
+      }) as typeof fetch;
 
-    // Also verify buildSampleSwapLocally returns local_build_unavailable when init fails
+      await assert.rejects(() => getOrInitTransferBuilder(config.transferLogicVerifyingKey), /WASM MIME mismatch/);
+      const resHtml = await buildSampleSwapLocally({ config, quote, seed: TEST_SEED });
+      assert.equal(resHtml.ok, false);
+      assert.equal(resHtml.code, 'local_build_unavailable');
+      assert.equal(htmlFetches, 1, 'Failed WASM init promise must be cached so warmup + build never double-fetch');
+
+      // 2. Real WASM bytes served with wrong MIME application/octet-stream: MUST be rejected before instantiate fallback!
+      resetTransferBuilderForTests();
+      let octetFetches = 0;
+      globalThis.fetch = (async (input: RequestInfo | URL) => {
+        octetFetches++;
+        const realResp = await savedFetch(input);
+        const bytes = await realResp.arrayBuffer();
+        return new Response(bytes, {
+          status: 200,
+          headers: { 'Content-Type': 'application/octet-stream' },
+        });
+      }) as typeof fetch;
+
+      const resOctet = await buildSampleSwapLocally({ config, quote, seed: TEST_SEED });
+      assert.equal(resOctet.ok, false);
+      assert.equal(resOctet.code, 'local_build_unavailable');
+      assert.equal(octetFetches, 1);
+
+      // 3. Cross-origin WASM URL check in assertValidWasmResponse
+      await assert.rejects(
+        () =>
+          assertValidWasmResponse(
+            new Response(new Uint8Array([0, 97, 115, 109]), {
+              status: 200,
+              headers: { 'Content-Type': 'application/wasm' },
+            }),
+            'https://cdn.evil.example/assets/index_bg.wasm',
+            'https://cutline.example',
+          ),
+        /same-origin/,
+      );
+
+      // 4. Single-retry flag preserved across startNewGeneration (P1-4)
+      let st = startNewGeneration(createInitialState('spyb'), 'spyb');
+      assert.equal(st.wasmRetryUsed, false);
+      st = { ...st, wasmRetryUsed: true };
+      const retryGen = startNewGeneration(st, 'spyb');
+      assert.equal(retryGen.wasmRetryUsed, true);
+    } finally {
+      globalThis.fetch = savedFetch;
+      resetTransferBuilderForTests();
+    }
+
+    // 5. Invalid verifying key also returns local_build_unavailable cleanly
     const badConfig = { ...config, transferLogicVerifyingKey: 'zz-not-valid-key' };
     const result = await buildSampleSwapLocally({ config: badConfig, quote, seed: TEST_SEED });
     assert.equal(result.ok, false);
     assert.equal(result.code, 'local_build_unavailable');
+    resetTransferBuilderForTests();
   });
 
   it('T34: Single sample persistent A resource covers fixed sellAmount without including companion mint pair', async () => {
@@ -348,10 +402,31 @@ describe('Real ARM WASM build & invariants (T33–T45)', () => {
     assert.equal(check.code, 'created_nonce_mismatch');
   });
 
-  it('T44: Mutating call[2] approve, ④ wrap, or ⑤ output by ±1 or swapping recipient key yields output_mismatch', async () => {
+  it('T44: Mutating call[2] approve, ④ wrap, ⑤ output, keys, refs, or Permit2 placeholder yields rejection (P1-1)', async () => {
     const { config, quote } = getVerifiedConfigAndQ1();
     const built = await buildSampleSwapLocally({ config, quote, seed: TEST_SEED });
     assert.equal(built.ok, true);
+
+    // 0. Mutate call[2] Permit2 approve amount by +1 -> output_mismatch
+    const mutatedApproveBData = encodeFunctionData({
+      abi: ERC20_APPROVE_ABI,
+      functionName: 'approve',
+      args: [PINS.permit2Address, quote.minBuyAmount + 1n],
+    });
+    const badCalls = [
+      built.artifacts.calls[0]!,
+      built.artifacts.calls[1]!,
+      { ...built.artifacts.calls[2]!, data: mutatedApproveBData },
+    ];
+    const resCall2 = verifySwapParametersInvariants({
+      parameters: built.artifacts.parameters,
+      calls: badCalls,
+      config,
+      quote,
+      keyring: built.artifacts.keyring,
+    });
+    assert.equal(resCall2.ok, false);
+    assert.equal(resCall2.code, 'output_mismatch');
 
     // 1. Mutate ④ wrap quantity by -1
     const mut4 = structuredClone(built.artifacts.parameters);
@@ -400,16 +475,136 @@ describe('Real ARM WASM build & invariants (T33–T45)', () => {
     });
     assert.equal(resKey.ok, false);
     assert.equal(resKey.code, 'output_mismatch');
+
+    // 4. P1-1 single-field mutations: ① remove senderAuthorizationVerifyingKey
+    const mutNoSenderAuth = structuredClone(built.artifacts.parameters);
+    const r0a = mutNoSenderAuth.resources[0]!;
+    assert.ok('consumed' in r0a);
+    delete (r0a.consumed.witnessData.TokenTransferPersistent as Record<string, unknown>)['senderAuthorizationVerifyingKey'];
+    assert.equal(
+      verifySwapParametersInvariants({
+        parameters: mutNoSenderAuth,
+        calls: built.artifacts.calls,
+        config,
+        quote,
+        keyring: built.artifacts.keyring,
+      }).ok,
+      false,
+    );
+
+    // 5. P1-1 single-field mutations: ① remove senderEncryptionPublicKey
+    const mutNoSenderEnc = structuredClone(built.artifacts.parameters);
+    const r0e = mutNoSenderEnc.resources[0]!;
+    assert.ok('consumed' in r0e);
+    delete (r0e.consumed.witnessData.TokenTransferPersistent as Record<string, unknown>)['senderEncryptionPublicKey'];
+    assert.equal(
+      verifySwapParametersInvariants({
+        parameters: mutNoSenderEnc,
+        calls: built.artifacts.calls,
+        config,
+        quote,
+        keyring: built.artifacts.keyring,
+      }).ok,
+      false,
+    );
+
+    // 6. P1-1 single-field mutations: ⑤ replace logicRef with ③'s genericCall logicRef
+    const mutLogic = structuredClone(built.artifacts.parameters);
+    const r2orig = mutLogic.resources[2]!;
+    const r4l = mutLogic.resources[4]!;
+    assert.ok('consumed' in r2orig && 'created' in r4l);
+    r4l.created.resource.logicRef = r2orig.consumed.resource.logicRef;
+    assert.equal(
+      verifySwapParametersInvariants({
+        parameters: mutLogic,
+        calls: built.artifacts.calls,
+        config,
+        quote,
+        keyring: built.artifacts.keyring,
+      }).ok,
+      false,
+    );
+
+    // 7. P1-1 single-field mutations: ⑤ replace labelRef with ②'s labelRef
+    const mutLabel = structuredClone(built.artifacts.parameters);
+    const r1orig = mutLabel.resources[1]!;
+    const r4lb = mutLabel.resources[4]!;
+    assert.ok('created' in r1orig && 'created' in r4lb);
+    r4lb.created.resource.labelRef = r1orig.created.resource.labelRef;
+    assert.equal(
+      verifySwapParametersInvariants({
+        parameters: mutLabel,
+        calls: built.artifacts.calls,
+        config,
+        quote,
+        keyring: built.artifacts.keyring,
+      }).ok,
+      false,
+    );
+
+    // 8. P1-1 single-field mutations: ⑤ replace valueRef with ②'s valueRef
+    const mutVal = structuredClone(built.artifacts.parameters);
+    const r1v = mutVal.resources[1]!;
+    const r4v = mutVal.resources[4]!;
+    assert.ok('created' in r1v && 'created' in r4v);
+    r4v.created.resource.valueRef = r1v.created.resource.valueRef;
+    assert.equal(
+      verifySwapParametersInvariants({
+        parameters: mutVal,
+        calls: built.artifacts.calls,
+        config,
+        quote,
+        keyring: built.artifacts.keyring,
+      }).ok,
+      false,
+    );
+
+    // 9. P1-1 single-field mutations: ④ set permit2Data.signature to ''
+    const mutPermitEmpty = structuredClone(built.artifacts.parameters);
+    const r3p = mutPermitEmpty.resources[3]!;
+    assert.ok('consumed' in r3p);
+    r3p.consumed.witnessData.TokenTransferEphemeralWrap!.permit2Data.signature = '';
+    assert.equal(
+      verifySwapParametersInvariants({
+        parameters: mutPermitEmpty,
+        calls: built.artifacts.calls,
+        config,
+        quote,
+        keyring: built.artifacts.keyring,
+      }).ok,
+      false,
+    );
   });
 
-  it('T45: Unsigned sample payload has empty senderAuthorizationSignature and marks Permit2 as SDK placeholder only', async () => {
+  it('T45: Unsigned sample payload has empty senderAuthorizationSignature and verified 65-byte SDK Permit2 ERC-1271 placeholder', async () => {
     const { config, quote } = getVerifiedConfigAndQ1();
     const built = await buildSampleSwapLocally({ config, quote, seed: TEST_SEED });
     assert.equal(built.ok, true);
 
     const r0 = built.artifacts.parameters.resources[0]!;
-    assert.ok('consumed' in r0);
+    const r3 = built.artifacts.parameters.resources[3]!;
+    assert.ok('consumed' in r0 && 'consumed' in r3);
     assert.equal(r0.consumed.witnessData.TokenTransferPersistent?.senderAuthorizationSignature, '');
+
+    const permit2 = r3.consumed.witnessData.TokenTransferEphemeralWrap?.permit2Data;
+    assert.ok(permit2);
+    assert.equal(verifySdkPlaceholderPermit2(permit2), true);
+    const nonceBytes = decodeStrictBase64(permit2.nonce);
+    const sigBytes = decodeStrictBase64(permit2.signature);
+    assert.equal(nonceBytes?.byteLength, 32);
+    assert.equal(sigBytes?.byteLength, 65);
+    assert.equal(sigBytes![64], 27);
+    assert.equal(sigBytes!.slice(0, 64).every((b) => b === 0), true);
+
+    // Non-placeholder signature (non-zero byte in first 64 bytes) must be rejected
+    const nonPlaceholderSig = new Uint8Array(65);
+    nonPlaceholderSig[0] = 0xab;
+    nonPlaceholderSig[64] = 27;
+    assert.equal(
+      verifySdkPlaceholderPermit2({ ...permit2, signature: toBase64(nonPlaceholderSig) }),
+      false,
+    );
+
     assert.equal(built.artifacts.summary.noOrderSent, true);
     assert.equal(built.artifacts.summary.sampleOnly, true);
     assert.ok(built.artifacts.summary.steps[2].detail.includes('placeholder'));

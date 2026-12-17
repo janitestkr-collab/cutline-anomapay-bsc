@@ -2,6 +2,8 @@ import {
   applyBscAndQuote,
   applyBuildSuccess,
   applyGenerationFailure,
+  applyOfflineTransition,
+  applyOnlineTransition,
   applyTimingTick,
   beginTargetDrag,
   commitTargetText,
@@ -10,6 +12,7 @@ import {
   editTargetText,
   endTargetDrag,
   formatUtcTime,
+  getCommonMonoMs,
   resetTargetToSample,
   setTargetAtomic,
   startNewGeneration,
@@ -17,6 +20,7 @@ import {
   type CutlineState,
 } from './decision/state.ts';
 import type { RouteId } from './read/registry.ts';
+import { GENERATION_TIMEOUT_MS } from './read/wire.ts';
 import type { NetworkWorkerOutMessage } from './read/network.worker.ts';
 import type { ArmWorkerOutMessage } from './build/arm.worker.ts';
 import { RulerController } from './ui/ruler.ts';
@@ -39,74 +43,223 @@ const announcerEl = document.getElementById('live-announcer') as HTMLDivElement;
 let state: CutlineState = createInitialState('spyb');
 let networkWorker: Worker | null = null;
 let armWorker: Worker | null = null;
+let liveReadDoneForGen = 0;
+let historyDoneForGen = 0;
+
 let lastRenderedVerdictKey = '';
+let lastRenderedTraceKey = '';
 let lastAnnouncement = '';
+let isDraggingTarget = false;
+let suppressAnnouncement = false;
+
 let tickIntervalId: number | null = null;
+let generationTimeoutId: number | null = null;
+let retryUnlockTimeoutId: number | null = null;
 
-function ensureWorkers(): void {
-  if (!networkWorker) {
-    networkWorker = new Worker(new URL('./read/network.worker.ts', import.meta.url), {
-      type: 'module',
-      name: 'cutline-network',
-    });
-    networkWorker.addEventListener('message', handleNetworkMessage);
-    networkWorker.addEventListener('error', () => {
-      state = applyGenerationFailure(state, state.generation, 'network_error', 'Could not read BNB Chain');
-      render();
-    });
-  }
+function isNavigatorOffline(): boolean {
+  return typeof navigator !== 'undefined' && navigator.onLine === false;
+}
 
-  if (!armWorker) {
-    armWorker = new Worker(new URL('./build/arm.worker.ts', import.meta.url), {
-      type: 'module',
-      name: 'cutline-arm',
-    });
-    armWorker.addEventListener('message', handleArmMessage);
-    armWorker.addEventListener('error', () => {
-      state = applyGenerationFailure(
-        state,
-        state.generation,
-        'local_build_unavailable',
-        'Local build unavailable',
-      );
-      render();
-    });
-    armWorker.postMessage({ type: 'warmup' });
+function isRefreshPhase(phase: CutlineState['phase']): boolean {
+  return (
+    phase === 'refresh_required' ||
+    phase === 'quote_expired' ||
+    phase === 'offline' ||
+    phase === 'check_device_time' ||
+    phase === 'route_changed' ||
+    phase === 'output_mismatch' ||
+    phase === 'adapter_paused' ||
+    phase === 'no_supported_quote' ||
+    phase === 'network_error' ||
+    phase === 'rate_limited'
+  );
+}
+
+function clearGenerationTimeout(): void {
+  if (generationTimeoutId !== null) {
+    window.clearTimeout(generationTimeoutId);
+    generationTimeoutId = null;
   }
 }
 
-function terminateWorkers(): void {
-  if (networkWorker) {
-    networkWorker.terminate();
-    networkWorker = null;
+function clearRetryUnlockTimeout(): void {
+  if (retryUnlockTimeoutId !== null) {
+    window.clearTimeout(retryUnlockTimeoutId);
+    retryUnlockTimeoutId = null;
   }
+}
+
+function scheduleRetryUnlock(retryAfterUntilMs: number | null): void {
+  clearRetryUnlockTimeout();
+  if (retryAfterUntilMs === null) return;
+  const delayMs = Math.max(0, retryAfterUntilMs - Date.now()) + 25;
+  retryUnlockTimeoutId = window.setTimeout(() => {
+    retryUnlockTimeoutId = null;
+    const prevRetry = state.snapshot.retryAfterUntilMs;
+    state = applyTimingTick(state, Date.now(), getCommonMonoMs());
+    if (prevRetry !== state.snapshot.retryAfterUntilMs) {
+      updatePrimaryCtaState();
+    }
+  }, delayMs);
+}
+
+function ensureWatchdog(): void {
+  if (tickIntervalId !== null) return;
+  // Expiry & cooldown watchdog (never announces countdown every second; only updates on threshold)
+  tickIntervalId = window.setInterval(() => {
+    if (isNavigatorOffline()) {
+      const next = applyOfflineTransition(state);
+      if (next !== state) {
+        clearGenerationTimeout();
+        terminateWorkers();
+        state = next;
+        render();
+      }
+      return;
+    }
+    const prevPhase = state.phase;
+    const prevRetry = state.snapshot.retryAfterUntilMs;
+    state = applyTimingTick(state, Date.now(), getCommonMonoMs());
+    if (state.phase !== prevPhase) {
+      render();
+    } else if (prevRetry !== state.snapshot.retryAfterUntilMs) {
+      updatePrimaryCtaState();
+    }
+  }, 1000);
+}
+
+function stopWatchdog(): void {
+  if (tickIntervalId !== null) {
+    window.clearInterval(tickIntervalId);
+    tickIntervalId = null;
+  }
+}
+
+function terminateArmWorker(): void {
   if (armWorker) {
     armWorker.terminate();
     armWorker = null;
   }
 }
 
-function beginGeneration(route: RouteId = state.route): void {
-  if (state.snapshot.retryAfterUntilMs && Date.now() < state.snapshot.retryAfterUntilMs) {
+function terminateNetworkWorker(): void {
+  if (networkWorker) {
+    networkWorker.terminate();
+    networkWorker = null;
+  }
+}
+
+function terminateWorkers(): void {
+  terminateNetworkWorker();
+  terminateArmWorker();
+}
+
+function maybeTerminateCompletedNetworkWorker(generation: number): void {
+  if (liveReadDoneForGen === generation && historyDoneForGen === generation) {
+    terminateNetworkWorker();
+  }
+}
+
+function spawnGenerationWorkers(): void {
+  terminateWorkers();
+
+  networkWorker = new Worker(new URL('./read/network.worker.ts', import.meta.url), {
+    type: 'module',
+    name: 'cutline-network',
+  });
+  networkWorker.addEventListener('message', handleNetworkMessage);
+  networkWorker.addEventListener('error', () => {
+    clearGenerationTimeout();
+    terminateWorkers();
+    state = applyGenerationFailure(state, state.generation, 'network_error', 'Could not read BNB Chain');
+    render();
+  });
+
+  armWorker = new Worker(new URL('./build/arm.worker.ts', import.meta.url), {
+    type: 'module',
+    name: 'cutline-arm',
+  });
+  armWorker.addEventListener('message', handleArmMessage);
+  armWorker.addEventListener('error', () => {
+    clearGenerationTimeout();
+    terminateArmWorker();
+    state = applyGenerationFailure(
+      state,
+      state.generation,
+      'local_build_unavailable',
+      'Local build unavailable',
+    );
+    render();
+  });
+  armWorker.postMessage({ type: 'warmup' });
+}
+
+function beginGeneration(
+  route: RouteId = state.route,
+  options?: { readonly resetWasmRetry?: boolean },
+): void {
+  ensureWatchdog();
+
+  if (isNavigatorOffline()) {
+    clearGenerationTimeout();
+    terminateWorkers();
+    state = applyOfflineTransition(state);
     render();
     return;
   }
-  ensureWorkers();
-  state = startNewGeneration(state, route);
+
+  state = applyTimingTick(state, Date.now(), getCommonMonoMs());
+  if (state.snapshot.retryAfterUntilMs && Date.now() < state.snapshot.retryAfterUntilMs) {
+    scheduleRetryUnlock(state.snapshot.retryAfterUntilMs);
+    render();
+    return;
+  }
+
+  // If focus was inside an open trace region, return focus cleanly before collapsing trace (P2-2)
+  const focusWasInTrace =
+    document.activeElement instanceof Node && traceRegionEl.contains(document.activeElement);
+
+  clearGenerationTimeout();
+  state = startNewGeneration(state, route, options);
+  lastRenderedTraceKey = '';
+  liveReadDoneForGen = 0;
+  historyDoneForGen = 0;
+
+  spawnGenerationWorkers();
   render();
+
+  if (focusWasInTrace) {
+    primaryCtaEl.focus();
+  }
+
+  const activeGen = state.generation;
+  generationTimeoutId = window.setTimeout(() => {
+    generationTimeoutId = null;
+    if (state.generation !== activeGen) return;
+    if (state.phase !== 'reading_chain' && state.phase !== 'building_browser') return;
+    terminateWorkers();
+    const timedOutInBuild = state.phase === 'building_browser';
+    state = applyGenerationFailure(
+      state,
+      activeGen,
+      timedOutInBuild ? 'local_build_unavailable' : 'network_error',
+      timedOutInBuild ? 'Local build timed out' : 'Could not read BNB Chain',
+    );
+    render();
+  }, GENERATION_TIMEOUT_MS);
 
   const channel = new MessageChannel();
   armWorker!.postMessage(
     {
       type: 'attach_channel',
-      generation: state.generation,
+      generation: activeGen,
     },
     [channel.port2],
   );
   networkWorker!.postMessage(
     {
       type: 'start',
-      generation: state.generation,
+      generation: activeGen,
       route: state.route,
       transportMode: TRANSPORT_MODE,
     },
@@ -118,10 +271,12 @@ function handleNetworkMessage(event: MessageEvent<NetworkWorkerOutMessage>): voi
   const msg = event.data;
   if (msg.type === 'history_ready') {
     if (msg.generation === state.generation) {
+      historyDoneForGen = msg.generation;
       state = { ...state, history: msg.history };
       if (state.traceOpen) {
-        renderTrace();
+        renderTraceIfChanged();
       }
+      maybeTerminateCompletedNetworkWorker(msg.generation);
     }
     return;
   }
@@ -131,12 +286,21 @@ function handleNetworkMessage(event: MessageEvent<NetworkWorkerOutMessage>): voi
   }
 
   if (msg.type === 'read_ready') {
-    state = applyBscAndQuote(state, msg.generation, msg.bsc, msg.quote, Date.now(), performance.now());
+    liveReadDoneForGen = msg.generation;
+    state = applyBscAndQuote(state, msg.generation, msg.bsc, msg.quote, Date.now(), getCommonMonoMs());
+    if (state.phase !== 'reading_chain' && state.phase !== 'building_browser') {
+      clearGenerationTimeout();
+      terminateArmWorker();
+    }
+    maybeTerminateCompletedNetworkWorker(msg.generation);
     render();
     return;
   }
 
   if (msg.type === 'read_error') {
+    liveReadDoneForGen = msg.generation;
+    clearGenerationTimeout();
+    terminateArmWorker();
     const retryAfterUntilMs =
       msg.retryAfterSec !== undefined ? Date.now() + msg.retryAfterSec * 1000 : null;
     const phaseMap: Record<string, Exclude<CutlineState['phase'], 'reading_chain' | 'building_browser' | 'comparable'>> = {
@@ -145,6 +309,7 @@ function handleNetworkMessage(event: MessageEvent<NetworkWorkerOutMessage>): voi
       route_changed: 'route_changed',
       quote_expired: 'quote_expired',
       rate_limited: 'rate_limited',
+      timeout: 'network_error',
     };
     const nextPhase = phaseMap[msg.code] ?? 'network_error';
     const headlineMap: Record<typeof nextPhase, string> = {
@@ -152,6 +317,7 @@ function handleNetworkMessage(event: MessageEvent<NetworkWorkerOutMessage>): voi
       adapter_paused: 'Adapter paused',
       route_changed: 'Route changed',
       quote_expired: 'Quote expired',
+      offline: 'Offline — reconnect to refresh',
       rate_limited: 'Rate limited — try again shortly',
       network_error: 'Could not read BNB Chain',
       refresh_required: 'Refresh quote',
@@ -163,6 +329,10 @@ function handleNetworkMessage(event: MessageEvent<NetworkWorkerOutMessage>): voi
       ...(msg.bsc ? { bsc: msg.bsc } : {}),
       retryAfterUntilMs,
     });
+    if (retryAfterUntilMs !== null) {
+      scheduleRetryUnlock(retryAfterUntilMs);
+    }
+    maybeTerminateCompletedNetworkWorker(msg.generation);
     render();
   }
 }
@@ -177,12 +347,19 @@ function handleArmMessage(event: MessageEvent<ArmWorkerOutMessage>): void {
   }
 
   if (msg.type === 'build_ok') {
-    state = applyBuildSuccess(state, msg.generation, msg.summary, Date.now(), performance.now());
+    // Terminate ARM worker immediately after receiving verified summary so ephemeral keys/witness are dropped (§2.5 step 7)
+    terminateArmWorker();
+    state = applyBuildSuccess(state, msg.generation, msg.summary, Date.now(), getCommonMonoMs());
+    if (state.phase !== 'reading_chain' && state.phase !== 'building_browser') {
+      clearGenerationTimeout();
+    }
     render();
     return;
   }
 
   if (msg.type === 'build_error') {
+    clearGenerationTimeout();
+    terminateArmWorker();
     const isOutputMismatch = msg.code === 'output_mismatch';
     state = applyGenerationFailure(
       state,
@@ -195,6 +372,7 @@ function handleArmMessage(event: MessageEvent<ArmWorkerOutMessage>): void {
 }
 
 function announcePolitely(text: string): void {
+  if (suppressAnnouncement || isDraggingTarget) return;
   if (!text || text === lastAnnouncement) return;
   lastAnnouncement = text;
   announcerEl.textContent = text;
@@ -203,12 +381,17 @@ function announcePolitely(text: string): void {
 const ruler = new RulerController(rulerMountEl, {
   onInputEdit(raw: string) {
     // Pure local RAM edit — 0 network, 0 worker calls
-    state = applyTimingTick(state, Date.now(), performance.now());
+    state = applyTimingTick(state, Date.now(), getCommonMonoMs());
     state = editTargetText(state, raw);
-    render();
+    suppressAnnouncement = true;
+    try {
+      render();
+    } finally {
+      suppressAnnouncement = false;
+    }
   },
   onInputCommit() {
-    state = applyTimingTick(state, Date.now(), performance.now());
+    state = applyTimingTick(state, Date.now(), getCommonMonoMs());
     state = commitTargetText(state);
     render();
     if (state.target.inputStatus === 'invalid') {
@@ -216,11 +399,12 @@ const ruler = new RulerController(rulerMountEl, {
     }
   },
   onDragStart() {
-    state = applyTimingTick(state, Date.now(), performance.now());
+    isDraggingTarget = true;
+    state = applyTimingTick(state, Date.now(), getCommonMonoMs());
     state = beginTargetDrag(state);
   },
   onDragMove(nextAtomic: bigint) {
-    state = applyTimingTick(state, Date.now(), performance.now());
+    state = applyTimingTick(state, Date.now(), getCommonMonoMs());
     const view = deriveDecisionView(state);
     state = setTargetAtomic(state, nextAtomic, {
       duringDrag: true,
@@ -229,11 +413,12 @@ const ruler = new RulerController(rulerMountEl, {
     render();
   },
   onDragEnd() {
+    isDraggingTarget = false;
     state = endTargetDrag(state);
     render();
   },
   onStep(nextAtomic: bigint) {
-    state = applyTimingTick(state, Date.now(), performance.now());
+    state = applyTimingTick(state, Date.now(), getCommonMonoMs());
     const view = deriveDecisionView(state);
     state = setTargetAtomic(state, nextAtomic, {
       duringDrag: false,
@@ -242,21 +427,61 @@ const ruler = new RulerController(rulerMountEl, {
     render();
   },
   onUndo() {
+    state = applyTimingTick(state, Date.now(), getCommonMonoMs());
     state = undoTarget(state);
     render();
   },
   onReset() {
+    state = applyTimingTick(state, Date.now(), getCommonMonoMs());
     state = resetTargetToSample(state);
     render();
   },
 });
 
-function renderTrace(): void {
+function computeTraceRenderKey(st: CutlineState): string {
+  const q = st.snapshot.quote;
+  const b = st.snapshot.build;
+  const bsc = st.snapshot.bsc;
+  const h = st.history;
+  return [
+    st.generation,
+    st.phase,
+    st.statusMessage,
+    q ? `${q.route}:${q.receivedAtSec}:${q.expirySec}:${q.minBuyAmount.toString()}` : 'no-q',
+    b ? `${b.outputM.toString()}:${b.checksPassed}` : 'no-b',
+    bsc ? `${bsc.blockNumber}:${bsc.observedAtSec}:${bsc.paused}` : 'no-bsc',
+    h ? `${h.status}:${h.observedAtSec}:${h.galileoMatched}` : 'no-h',
+  ].join('|');
+}
+
+function renderTraceIfChanged(): void {
+  const nextKey = computeTraceRenderKey(state);
+  if (nextKey === lastRenderedTraceKey) {
+    return;
+  }
+  lastRenderedTraceKey = nextKey;
   renderTracePanel(traceRegionEl, state, () => {
     state = { ...state, traceOpen: false };
     render();
     primaryCtaEl.focus();
   });
+}
+
+function updatePrimaryCtaState(): void {
+  const needsRefresh = isRefreshPhase(state.phase);
+  const rateLimitedActive =
+    state.snapshot.retryAfterUntilMs !== null && Date.now() < state.snapshot.retryAfterUntilMs;
+  const offlineLocked = state.phase === 'offline' && isNavigatorOffline();
+
+  if (needsRefresh) {
+    primaryCtaEl.textContent = 'Refresh quote';
+    primaryCtaEl.disabled = rateLimitedActive || offlineLocked;
+    primaryCtaEl.setAttribute('aria-expanded', 'false');
+  } else {
+    primaryCtaEl.textContent = state.traceOpen ? 'Hide trace' : 'Trace this preview';
+    primaryCtaEl.disabled = state.phase === 'reading_chain';
+    primaryCtaEl.setAttribute('aria-expanded', state.traceOpen ? 'true' : 'false');
+  }
 }
 
 function renderSecondaryActions(): void {
@@ -288,8 +513,7 @@ function renderSecondaryActions(): void {
     retryBtn.textContent = 'Retry local build once';
     retryBtn.addEventListener('click', () => {
       state = { ...state, wasmRetryUsed: true };
-      terminateWorkers();
-      beginGeneration(state.route);
+      beginGeneration(state.route, { resetWasmRetry: false });
     });
     buttons.push(retryBtn);
   }
@@ -317,8 +541,10 @@ function render(): void {
   const buySymbol = state.route === 'spyb' ? 'SPYB' : 'WBNB';
 
   // Meta line
-  if (quote) {
+  if (quote && state.phase === 'comparable') {
     metaLineEl.textContent = `${quote.pairLabel} · Bebop · ${formatUtcTime(quote.receivedAtSec)} · Expires ${formatUtcTime(quote.expirySec)}`;
+  } else if (quote && (state.phase === 'quote_expired' || state.phase === 'refresh_required')) {
+    metaLineEl.textContent = `${quote.pairLabel} · Bebop · Expired ${formatUtcTime(quote.expirySec)}`;
   } else {
     metaLineEl.textContent = `10 USDT → ${buySymbol} · ${state.statusMessage}`;
   }
@@ -376,7 +602,7 @@ function render(): void {
   }
 
   // Validation error line
-  if (state.target.inputStatus === 'invalid' && state.target.inputError) {
+  if (state.phase === 'comparable' && state.target.inputStatus === 'invalid' && state.target.inputError) {
     targetErrorEl.textContent = state.target.inputError;
     targetErrorEl.hidden = false;
   } else {
@@ -384,53 +610,30 @@ function render(): void {
     targetErrorEl.hidden = true;
   }
 
-  // Ruler
+  // Ruler: hide active output M whenever phase is no longer comparable (no stale "Would wrap" after expiry/offline, P2-2)
+  const activeOutputM = state.phase === 'comparable' ? (build?.outputM ?? null) : null;
   ruler.render({
     buySymbol,
-    outputM: build?.outputM ?? null,
+    outputM: activeOutputM,
     targetAtomic: state.target.targetAtomic,
     inputText: state.target.inputText,
     isSampleTarget: state.target.isSampleTarget,
-    inputInvalid: state.target.inputStatus === 'invalid',
+    inputInvalid: state.phase === 'comparable' && state.target.inputStatus === 'invalid',
     comparable: view.comparable,
     verdict: view.comparison?.verdict ?? null,
-    scale: view.scale,
+    scale: state.phase === 'comparable' ? view.scale : null,
     interactive: state.phase === 'comparable',
   });
 
-  // Single primary CTA (never competes with a second colored button)
-  const needsRefresh =
-    state.phase === 'refresh_required' ||
-    state.phase === 'quote_expired' ||
-    state.phase === 'check_device_time' ||
-    state.phase === 'route_changed' ||
-    state.phase === 'output_mismatch' ||
-    state.phase === 'adapter_paused' ||
-    state.phase === 'no_supported_quote' ||
-    state.phase === 'network_error' ||
-    state.phase === 'rate_limited';
-
-  const rateLimitedActive =
-    state.snapshot.retryAfterUntilMs !== null && Date.now() < state.snapshot.retryAfterUntilMs;
-
-  if (needsRefresh) {
-    primaryCtaEl.textContent = 'Refresh quote';
-    primaryCtaEl.disabled = rateLimitedActive;
-    primaryCtaEl.setAttribute('aria-expanded', 'false');
-  } else {
-    primaryCtaEl.textContent = state.traceOpen ? 'Hide trace' : 'Trace this preview';
-    primaryCtaEl.disabled = state.phase === 'reading_chain';
-    primaryCtaEl.setAttribute('aria-expanded', state.traceOpen ? 'true' : 'false');
-  }
-
+  updatePrimaryCtaState();
   renderSecondaryActions();
 
-  // Trace disclosure
+  // Trace disclosure (do NOT rebuild open trace DOM during target edits/drags, P2-2)
   stageEl.classList.toggle('trace-open', state.traceOpen);
   const wasHidden = traceRegionEl.hidden;
   traceRegionEl.hidden = !state.traceOpen;
   if (state.traceOpen) {
-    renderTrace();
+    renderTraceIfChanged();
     if (wasHidden) {
       traceRegionEl.classList.remove('trace-reveal');
       void traceRegionEl.offsetWidth;
@@ -440,63 +643,84 @@ function render(): void {
 }
 
 primaryCtaEl.addEventListener('click', () => {
-  const needsRefresh =
-    state.phase === 'refresh_required' ||
-    state.phase === 'quote_expired' ||
-    state.phase === 'check_device_time' ||
-    state.phase === 'route_changed' ||
-    state.phase === 'output_mismatch' ||
-    state.phase === 'adapter_paused' ||
-    state.phase === 'no_supported_quote' ||
-    state.phase === 'network_error' ||
-    state.phase === 'rate_limited';
-
-  if (needsRefresh) {
+  if (isRefreshPhase(state.phase)) {
     beginGeneration(state.route);
     return;
   }
 
-  state = applyTimingTick(state, Date.now(), performance.now());
+  state = applyTimingTick(state, Date.now(), getCommonMonoMs());
   state = { ...state, traceOpen: !state.traceOpen };
   render();
 });
 
-// Expiry watchdog (never announces countdown every second; only transitions phase on threshold)
-tickIntervalId = window.setInterval(() => {
-  const prevPhase = state.phase;
-  state = applyTimingTick(state, Date.now(), performance.now());
-  if (state.phase !== prevPhase) {
-    render();
-  }
-}, 1000);
-
-// Visibility return: keep target T, immediately re-verify expiry (§2.9, T31)
+// Visibility return: keep target T, immediately re-verify expiry & connectivity (§2.9, T31)
 document.addEventListener('visibilitychange', () => {
   if (document.visibilityState === 'visible') {
+    ensureWatchdog();
+    if (isNavigatorOffline()) {
+      clearGenerationTimeout();
+      terminateWorkers();
+      state = applyOfflineTransition(state);
+      render();
+      return;
+    }
     const prevPhase = state.phase;
-    state = applyTimingTick(state, Date.now(), performance.now());
+    const prevRetry = state.snapshot.retryAfterUntilMs;
+    state = applyTimingTick(state, Date.now(), getCommonMonoMs());
     if (state.phase !== prevPhase) {
       render();
+    } else if (prevRetry !== state.snapshot.retryAfterUntilMs) {
+      updatePrimaryCtaState();
     }
   }
 });
 
-// Pagehide: wipe target memory & terminate workers (§2.9)
-window.addEventListener('pagehide', () => {
-  if (tickIntervalId !== null) {
-    clearInterval(tickIntervalId);
-    tickIntervalId = null;
-  }
-  state = createInitialState(state.route);
+// Offline / Online lifecycle: immediately drop active verdict offline, require fresh fetch after reconnect (P0-2, L8)
+window.addEventListener('offline', () => {
+  clearGenerationTimeout();
   terminateWorkers();
+  state = applyOfflineTransition(state);
+  render();
 });
 
-// Bfcache restore: start a brand-new generation (§2.9)
-window.addEventListener('pageshow', (event: PageTransitionEvent) => {
-  if (event.persisted) {
-    beginGeneration('spyb');
+window.addEventListener('online', () => {
+  ensureWatchdog();
+  state = applyOnlineTransition(state);
+  render();
+});
+
+// Pagehide: wipe target memory, DOM, announcer, trace, timers & terminate workers (§2.9, P0-2)
+window.addEventListener('pagehide', () => {
+  stopWatchdog();
+  clearGenerationTimeout();
+  clearRetryUnlockTimeout();
+  terminateWorkers();
+  isDraggingTarget = false;
+  lastRenderedVerdictKey = '';
+  lastRenderedTraceKey = '';
+  lastAnnouncement = '';
+  announcerEl.textContent = '';
+  traceRegionEl.textContent = '';
+  traceRegionEl.hidden = true;
+  state = createInitialState('spyb');
+  ruler.resetDom();
+  suppressAnnouncement = true;
+  try {
+    render();
+  } finally {
+    suppressAnnouncement = false;
   }
 });
 
-// Start initial live read & browser ARM build
-beginGeneration('spyb');
+// Bfcache restore: restart single watchdog and start a brand-new generation (§2.9, P0-2)
+window.addEventListener('pageshow', (event: PageTransitionEvent) => {
+  ensureWatchdog();
+  if (event.persisted) {
+    state = createInitialState('spyb');
+    beginGeneration('spyb', { resetWasmRetry: true });
+  }
+});
+
+// Start watchdog and initial live read + browser ARM build
+ensureWatchdog();
+beginGeneration('spyb', { resetWasmRetry: true });

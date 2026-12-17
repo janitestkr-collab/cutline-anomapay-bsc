@@ -76,7 +76,7 @@ export class RulerController {
   private cutEdgeLineEl: SVGLineElement | null = null;
   private cutStemLineEl: SVGLineElement | null = null;
   private targetGroupEl: SVGGElement | null = null;
-  private handleHitEl: SVGRectElement | null = null;
+  private handleHitEl: HTMLButtonElement | null = null;
 
   private tickMinEl: HTMLSpanElement | null = null;
   private tickCenterEl: HTMLSpanElement | null = null;
@@ -90,6 +90,7 @@ export class RulerController {
   private currentBuySymbol = 'SPYB';
   private isDragging = false;
   private isInteractive = false;
+  private handlingUserInput = false;
 
   constructor(mount: HTMLElement, callbacks: RulerCallbacks) {
     this.mount = mount;
@@ -99,6 +100,60 @@ export class RulerController {
 
   focusInput(): void {
     this.inputEl?.focus();
+  }
+
+  /**
+   * Synchronously wipe ruler DOM and controller state on pagehide / teardown (P0-2).
+   */
+  resetDom(): void {
+    this.isDragging = false;
+    this.dragFrozenScale = null;
+    this.currentScale = null;
+    this.currentTarget = null;
+    this.isInteractive = false;
+    this.handlingUserInput = false;
+
+    if (this.inputEl) {
+      if (document.activeElement === this.inputEl) {
+        this.inputEl.blur();
+      }
+      this.inputEl.value = '';
+      this.inputEl.disabled = true;
+      this.inputEl.setAttribute('aria-invalid', 'false');
+    }
+    if (this.controlLabelEl) {
+      this.controlLabelEl.textContent = 'Sample target';
+    }
+    if (this.controlAnchorEl) {
+      this.controlAnchorEl.style.transform = '';
+    }
+    if (this.resetBtnEl) {
+      this.resetBtnEl.hidden = true;
+    }
+    if (this.handleHitEl) {
+      this.handleHitEl.setAttribute('aria-valuenow', '0');
+      this.handleHitEl.setAttribute('aria-valuetext', '');
+      this.handleHitEl.disabled = true;
+      this.handleHitEl.hidden = true;
+    }
+    if (this.shortGapEl) {
+      this.shortGapEl.setAttribute('opacity', '0');
+    }
+    if (this.spareBarEl) {
+      this.spareBarEl.setAttribute('opacity', '0');
+    }
+    if (this.outputValueEl) {
+      this.outputValueEl.textContent = '—';
+    }
+    if (this.svgWrapEl) {
+      this.svgWrapEl.hidden = true;
+    }
+    if (this.tickMinEl?.parentElement) {
+      this.tickMinEl.parentElement.hidden = true;
+    }
+    if (this.fallbackBoxEl) {
+      this.fallbackBoxEl.hidden = true;
+    }
   }
 
   private buildDom(): void {
@@ -132,6 +187,7 @@ export class RulerController {
     input.setAttribute('autocapitalize', 'off');
     input.spellcheck = false;
     input.setAttribute('aria-label', 'Target amount');
+    input.title = 'Click or tap to type an exact target amount';
 
     const resetBtn = document.createElement('button');
     resetBtn.type = 'button';
@@ -282,7 +338,7 @@ export class RulerController {
     });
     svg.append(cutEdgeLine, cutStemLine);
 
-    // Movable black target line + precision handle (GPU translateX via CSSOM, never inline style attr)
+    // Movable black target vertical line (GPU translateX via CSSOM)
     const targetGroup = svgEl('g', {
       class: 'ruler-target-group',
     });
@@ -299,61 +355,29 @@ export class RulerController {
       }),
     );
 
-    // Invisible >=44x44px hit target for pointer & keyboard focus
-    const handleHit = svgEl('rect', {
-      class: 'ruler-handle-hit',
-      x: -24,
-      y: STRIP_Y - 24,
-      width: 48,
-      height: 48,
-      fill: 'transparent',
-      tabindex: 0,
-      role: 'slider',
-      'aria-label': 'Target line on zoomed scale',
-      'aria-valuemin': 0,
-      'aria-valuemax': 40,
-      'aria-valuenow': 25,
-      'aria-valuetext': '0',
-    });
-
-    const handleVisual = svgEl('g', {
-      class: 'ruler-handle-visual',
-      'pointer-events': 'none',
-    });
-
-    handleVisual.appendChild(
-      svgEl('circle', {
-        class: 'handle-focus-ring',
-        cx: 0,
-        cy: STRIP_Y,
-        r: 15,
-      }),
-    );
-
-    handleVisual.appendChild(
-      svgEl('circle', {
-        class: 'ruler-handle-dot',
-        cx: 0,
-        cy: STRIP_Y,
-        r: 11,
-        fill: '#FFFFFF',
-        stroke: '#0E0F0C',
-        'stroke-width': 1.5,
-      }),
-    );
-
-    handleVisual.appendChild(
-      svgEl('circle', {
-        cx: 0,
-        cy: STRIP_Y,
-        r: 5,
-        fill: '#0E0F0C',
-      }),
-    );
-
-    targetGroup.append(handleHit, handleVisual);
     svg.appendChild(targetGroup);
-    svgWrap.appendChild(svg);
+
+    // Fixed >=44x44 CSS px HTML handle button (never shrunk by SVG viewBox on mobile, P2-1)
+    const handleHit = document.createElement('button');
+    handleHit.type = 'button';
+    handleHit.className = 'ruler-handle-hit';
+    handleHit.setAttribute('role', 'slider');
+    handleHit.setAttribute('aria-label', 'Target line on zoomed scale');
+    handleHit.setAttribute('aria-valuemin', '0');
+    handleHit.setAttribute('aria-valuemax', '40');
+    handleHit.setAttribute('aria-valuenow', '0');
+    handleHit.setAttribute('aria-valuetext', '');
+    handleHit.hidden = true;
+
+    const handleKnob = document.createElement('span');
+    handleKnob.className = 'ruler-handle-knob';
+    handleKnob.setAttribute('aria-hidden', 'true');
+    const handleDot = document.createElement('span');
+    handleDot.className = 'ruler-handle-dot';
+    handleKnob.appendChild(handleDot);
+    handleHit.appendChild(handleKnob);
+
+    svgWrap.append(svg, handleHit);
 
     // Bottom tick labels (left, center C, right)
     const ticksRow = document.createElement('div');
@@ -414,11 +438,17 @@ export class RulerController {
   private wireEvents(): void {
     const input = this.inputEl!;
     const resetBtn = this.resetBtnEl!;
+    const svgWrap = this.svgWrapEl!;
     const svg = this.svgEl!;
     const handleHit = this.handleHitEl!;
 
     input.addEventListener('input', () => {
-      this.callbacks.onInputEdit(input.value);
+      this.handlingUserInput = true;
+      try {
+        this.callbacks.onInputEdit(input.value);
+      } finally {
+        this.handlingUserInput = false;
+      }
     });
 
     input.addEventListener('blur', () => {
@@ -455,7 +485,7 @@ export class RulerController {
       this.isDragging = true;
       this.dragFrozenScale = this.currentScale;
       try {
-        svg.setPointerCapture(event.pointerId);
+        svgWrap.setPointerCapture(event.pointerId);
       } catch {
         // Ignore capture failure in synthetic test environments
       }
@@ -466,9 +496,9 @@ export class RulerController {
       }
     };
 
-    svg.addEventListener('pointerdown', startPointerDrag);
+    svgWrap.addEventListener('pointerdown', startPointerDrag);
 
-    svg.addEventListener('pointermove', (event: PointerEvent) => {
+    svgWrap.addEventListener('pointermove', (event: PointerEvent) => {
       if (!this.isDragging) return;
       const val = pointerToValue(event.clientX);
       if (val !== null) {
@@ -481,8 +511,8 @@ export class RulerController {
       this.isDragging = false;
       this.dragFrozenScale = null;
       try {
-        if (svg.hasPointerCapture(event.pointerId)) {
-          svg.releasePointerCapture(event.pointerId);
+        if (svgWrap.hasPointerCapture(event.pointerId)) {
+          svgWrap.releasePointerCapture(event.pointerId);
         }
       } catch {
         // Ignore
@@ -490,8 +520,8 @@ export class RulerController {
       this.callbacks.onDragEnd();
     };
 
-    svg.addEventListener('pointerup', finishDrag);
-    svg.addEventListener('pointercancel', finishDrag);
+    svgWrap.addEventListener('pointerup', finishDrag);
+    svgWrap.addEventListener('pointercancel', finishDrag);
 
     handleHit.addEventListener('keydown', (event: KeyboardEvent) => {
       if (!this.isInteractive || !this.currentScale || this.currentTarget === null) return;
@@ -527,6 +557,11 @@ export class RulerController {
   }
 
   render(props: RulerRenderProps): void {
+    if (!props.interactive && this.isDragging) {
+      this.isDragging = false;
+      this.dragFrozenScale = null;
+    }
+
     const scale = this.isDragging && this.dragFrozenScale ? this.dragFrozenScale : props.scale;
     this.currentScale = scale;
     this.currentTarget = props.targetAtomic;
@@ -536,13 +571,20 @@ export class RulerController {
     this.scaleTitleEl!.textContent = `${props.buySymbol} · zoomed scale`;
     this.controlLabelEl!.textContent = props.isSampleTarget ? 'Sample target' : 'Your target';
 
+    // Always keep DOM input.value synchronized with authoritative state (including Escape/Reset/drag while focused, P0-1).
+    // During live typing, editTargetText stores rawText so input.value === props.inputText and cursor position is preserved.
     const input = this.inputEl!;
-    if (document.activeElement !== input || input.value !== props.inputText) {
-      if (document.activeElement !== input) {
-        input.value = props.inputText;
+    if (input.value !== props.inputText && !this.handlingUserInput) {
+      input.value = props.inputText;
+      if (document.activeElement === input) {
+        try {
+          input.setSelectionRange(props.inputText.length, props.inputText.length);
+        } catch {
+          // Ignore selection range error on disabled/unsupported inputs
+        }
       }
     }
-    const desiredCh = Math.max(8, Math.min(24, (props.inputText.length || 8) + 2));
+    const desiredCh = Math.max(8, Math.min(22, (props.inputText.length || 8) + 1));
     input.style.width = `${desiredCh}ch`;
     input.disabled = !props.interactive;
     input.setAttribute('aria-invalid', props.inputInvalid ? 'true' : 'false');
@@ -564,6 +606,12 @@ export class RulerController {
 
     if (!showRuler || !scale || props.outputM === null) {
       this.controlAnchorEl!.style.transform = '';
+      this.shortGapEl!.setAttribute('opacity', '0');
+      this.spareBarEl!.setAttribute('opacity', '0');
+      this.handleHitEl!.hidden = true;
+      this.handleHitEl!.disabled = true;
+      this.handleHitEl!.setAttribute('aria-valuenow', '0');
+      this.handleHitEl!.setAttribute('aria-valuetext', '');
       return;
     }
 
@@ -582,7 +630,7 @@ export class RulerController {
     this.tickCenterEl!.textContent = formatUnitsPadded(scale.centerC, 18, scale.tickFracDigits);
     this.tickMaxEl!.textContent = formatUnitsPadded(scale.max, 18, scale.tickFracDigits);
 
-    // Ensure >=18px clearance between center tick label and true M stem (#1 in gate log)
+    // Ensure >=18px clearance between center tick label and true M stem
     const distFromCenterPx = Math.abs(mX - STRIP_W / 2);
     if (distFromCenterPx < 36) {
       this.tickCenterEl!.style.transform = mX >= STRIP_W / 2 ? 'translateX(-115%)' : 'translateX(15%)';
@@ -594,6 +642,10 @@ export class RulerController {
       this.targetGroupEl!.style.opacity = '0.35';
       this.shortGapEl!.setAttribute('opacity', '0');
       this.spareBarEl!.setAttribute('opacity', '0');
+      this.handleHitEl!.hidden = true;
+      this.handleHitEl!.disabled = true;
+      this.handleHitEl!.setAttribute('aria-valuenow', '0');
+      this.handleHitEl!.setAttribute('aria-valuetext', '');
       return;
     }
 
@@ -603,10 +655,17 @@ export class RulerController {
     this.targetGroupEl!.style.opacity = props.interactive ? '1' : '0.45';
     this.targetGroupEl!.style.transform = `translateX(${tX.toFixed(2)}px)`;
 
+    // Position fixed 48x48 CSS px HTML handle button exactly at the top of the target line
+    const handle = this.handleHitEl!;
+    handle.hidden = false;
+    handle.disabled = !props.interactive;
+    handle.style.left = `${(tRatio * 100).toFixed(4)}%`;
+    handle.style.top = `${((STRIP_Y / SVG_H) * 100).toFixed(3)}%`;
+
     // Update slider accessibility attributes using tick index + human unit description
     const tickIndex = Math.round(tRatio * 40);
-    this.handleHitEl!.setAttribute('aria-valuenow', String(tickIndex));
-    this.handleHitEl!.setAttribute(
+    handle.setAttribute('aria-valuenow', String(tickIndex));
+    handle.setAttribute(
       'aria-valuetext',
       `${formatUnitsExact(props.targetAtomic)} ${this.currentBuySymbol}`,
     );
@@ -616,7 +675,6 @@ export class RulerController {
     const scaleTitleWidth = (this.scaleTitleEl?.offsetWidth ?? 135) + 18;
     const anchorWidth = this.controlAnchorEl?.offsetWidth ?? 210;
     const targetScreenX = tRatio * topBarWidth;
-    // In flex space-between, anchor starts at right edge (topBarWidth - anchorWidth); shift it via translateX
     const desiredLeft = Math.max(
       scaleTitleWidth,
       Math.min(topBarWidth - anchorWidth, targetScreenX - anchorWidth / 2),

@@ -11,6 +11,8 @@ import {
 import {
   applyBscAndQuote,
   applyBuildSuccess,
+  applyOfflineTransition,
+  applyOnlineTransition,
   createInitialState,
   deriveDecisionView,
   editTargetText,
@@ -29,12 +31,17 @@ import {
   Q2_EXPIRY_SEC,
   Q2_RECEIVED_SEC,
   installOfflineWasmOnlyFetch,
+  makeSyntheticBinding,
 } from '../fixtures/synthetic.ts';
 import { PINS } from '../../src/read/registry.ts';
 
 installOfflineWasmOnlyFetch();
 
-function makeBuildSummary(outputM: bigint): PublicBuildSummary {
+function makeBuildSummary(
+  outputM: bigint,
+  generation: number = 1,
+  expirySec: number = Q1_EXPIRY_SEC,
+): PublicBuildSummary {
   return {
     outputM,
     consumedCount: 3,
@@ -42,6 +49,7 @@ function makeBuildSummary(outputM: bigint): PublicBuildSummary {
     ownedPersistentBCount: 1,
     callCount: 3,
     checksPassed: true,
+    binding: makeSyntheticBinding({ generation, minBuyAmount: outputM, expirySec }),
     feesExcluded: true,
     sampleOnly: true,
     noOrderSent: true,
@@ -74,6 +82,7 @@ function makeQuoteSummary(
   expirySec: number,
   wallMs: number,
   monoMs: number,
+  generation: number = 1,
 ): PublicQuoteSummary {
   return {
     route: 'spyb',
@@ -90,6 +99,7 @@ function makeQuoteSummary(
     receivedMonoMs: monoMs,
     transportMode: 'direct',
     hooksCount: 1,
+    binding: makeSyntheticBinding({ generation, minBuyAmount: amount, expirySec }),
     fyndReference: null,
   };
 }
@@ -165,11 +175,11 @@ describe('Decision units, scale & state (T01–T11)', () => {
       st,
       st.generation,
       makeBscSummary(Q2_RECEIVED_SEC - 1, t2Wall, 2000),
-      makeQuoteSummary(Q2_BEBOP_AMOUNT, Q2_RECEIVED_SEC, Q2_EXPIRY_SEC, t2Wall, 2000),
+      makeQuoteSummary(Q2_BEBOP_AMOUNT, Q2_RECEIVED_SEC, Q2_EXPIRY_SEC, t2Wall, 2000, st.generation),
       t2Wall,
       2000,
     );
-    st = applyBuildSuccess(st, st.generation, makeBuildSummary(Q2_BEBOP_AMOUNT), t2Wall, 2000);
+    st = applyBuildSuccess(st, st.generation, makeBuildSummary(Q2_BEBOP_AMOUNT, st.generation, Q2_EXPIRY_SEC), t2Wall, 2000);
 
     assert.equal(st.target.targetAtomic, 13_922_000_000_000_000n);
     assert.equal(st.target.isSampleTarget, false);
@@ -260,5 +270,48 @@ describe('Decision units, scale & state (T01–T11)', () => {
     st = resetTargetToSample(st);
     assert.equal(st.target.targetAtomic, 13_930_000_000_000_000n);
     assert.equal(st.target.isSampleTarget, true);
+
+    // P0-1 regression: pasting 0.01389 then 0.01399 then Escape keeps inputText, targetAtomic, and verdict sign strictly aligned
+    st = editTargetText(st, '0.01389');
+    st = editTargetText(st, '0.01399');
+    assert.equal(st.target.inputText, '0.01399');
+    assert.equal(deriveDecisionView(st).comparison?.verdict, 'below');
+    st = undoTarget(st);
+    assert.equal(st.target.inputText, '0.01389');
+    assert.equal(st.target.targetAtomic, 13_890_000_000_000_000n);
+    assert.equal(deriveDecisionView(st).comparison?.verdict, 'above');
+
+    // Escape during invalid edit cancels back to active valid target without mismatch
+    st = editTargetText(st, 'abc');
+    assert.equal(st.target.inputStatus, 'invalid');
+    st = undoTarget(st);
+    assert.equal(st.target.inputText, '0.01389');
+    assert.equal(st.target.inputStatus, 'valid');
+    assert.equal(deriveDecisionView(st).comparison?.verdict, 'above');
+  });
+
+  it('P0-2 lifecycle: offline immediately clears verdict and online requires manual refresh without resurrecting stale verdict', () => {
+    const wall = Q1_RECEIVED_SEC * 1000;
+    let st = startNewGeneration(createInitialState('spyb'), 'spyb');
+    st = applyBscAndQuote(
+      st,
+      st.generation,
+      makeBscSummary(Q1_RECEIVED_SEC - 1, wall, 1000),
+      makeQuoteSummary(Q1_BEBOP_AMOUNT, Q1_RECEIVED_SEC, Q1_EXPIRY_SEC, wall, 1000, st.generation),
+      wall,
+      1000,
+    );
+    st = applyBuildSuccess(st, st.generation, makeBuildSummary(Q1_BEBOP_AMOUNT, st.generation), wall, 1000);
+    assert.equal(deriveDecisionView(st).comparable, true);
+
+    st = applyOfflineTransition(st);
+    assert.equal(st.phase, 'offline');
+    assert.equal(st.snapshot.build, null);
+    assert.equal(deriveDecisionView(st).comparable, false);
+
+    st = applyOnlineTransition(st);
+    assert.equal(st.phase, 'refresh_required');
+    assert.equal(st.snapshot.build, null);
+    assert.equal(deriveDecisionView(st).comparable, false);
   });
 });
