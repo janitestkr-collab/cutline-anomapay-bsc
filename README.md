@@ -2,13 +2,17 @@
 
 Check a shielded swap without sharing your target.
 
-> **Publish status:** Live hosted app URL, 80-second demo video URL, and production live captures (`01-below.png`, `02-above.png`, `03-trace.png`) are **pending post-G3 publish** and will be linked here only from verified deployed outputs.
+**Live App (BNB Chain mainnet, read-only, zero wallet):** [https://cutline.quiet-ledger-27a12e8884b5.workers.dev](https://cutline.quiet-ledger-27a12e8884b5.workers.dev)
+
+**Demo Video (1:20, 1080p60):** [https://youtu.be/NybOa6Kin34](https://youtu.be/NybOa6Kin34)
+
+![Cutline live initial Below target view on BNB Chain (10 USDT to SPYB, 2026-12-17 19:49:55 UTC).](docs/evidence/01-below.png)
 
 Cutline is a single-page, wallet-free browser tool for **AnomaPay on BNB Smart Chain (chainId 56)**. It fetches a fixed public quote for `10 USDT → SPYB`, builds the unsigned shielded swap payload locally inside your browser using Anoma's real WebAssembly ARM bindings, and lets you move a single local target line to see whether the final shielded output meets your minimum—without sending your target to any server, quote venue, or prover.
 
 ## 1. Try it in 30 seconds
 
-1. Build and serve Cutline locally (`npm run build && npm run preview`, or `npm run dev` for development)—no wallet, login, or extension is required.
+1. Open the live app ([cutline.quiet-ledger-27a12e8884b5.workers.dev](https://cutline.quiet-ledger-27a12e8884b5.workers.dev)) or serve locally (`npm run build && npm run preview`)—no wallet, login, or extension is required.
 2. Wait for the live BNB Chain read and in-browser ARM WebAssembly build to settle on the initial sample target (**Below target**).
 3. Drag the black handle left across the fixed output cut edge (or click the target number to type an exact 18-decimal amount, or press `ArrowLeft` / `ArrowRight`).
 4. Watch the verdict flip to **Above target** while the fixed **Would wrap** output stays anchored and **0 additional network requests** leave the tab.
@@ -33,6 +37,8 @@ All values converted from 18-decimal atomic integers from the same live quote re
   `quote.minBuyAmount === Permit2 approve amount === CU3 wrap input === CU3 owned shielded output (M)`.
 - Every quantity comparison (`M − T`) runs in exact `BigInt` integer math with 18 decimals—no floating-point `Number` round-trips, so even a `0.000000000000000001 SPYB` shortfall still reports **Below target**.
 - If **Fynd** is returned alongside Bebop in the quote response, its numbers appear only as a collapsed reference inside **Trace this preview** and are never used to build resources.
+
+![Cutline flipped to Above target on the same live 2026-12-17 19:49:55 UTC quote (0.013894065423327111 SPYB) with zero extra requests.](docs/evidence/02-above.png)
 
 ## 3. Where your target stays
 
@@ -62,6 +68,10 @@ All values converted from 18-decimal atomic integers from the same live quote re
   - `Permit2`: `0x000000000022D473030F116dDEE9F6B43aC78BA3`
 - **Separate BSC example:** Inside **Trace this preview**, Cutline independently verifies the current single-block BSC `ProtocolAdapter` state (`commitmentCount`, `latestCommitmentTreeRoot`, `paused`, plus a separate sequential post-read of block `H` checking hash, height, and timestamp) and cross-checks one fixed historical public transaction (`0xf22d14aebbfe1e925700e7971ba5dd1e2ae0922b147be7364d5b70fea3ef1b70`, block `139,890,683`) between BSC RPC logs (`removed=false`, pinned log indices `0x5b3` and `0x5b5`) and Anoma's Galileo v2 index. This historical record is strictly isolated from your local preview.
 
+*Note on live evidence capture timestamps:* `01-below.png` and `02-above.png` above were captured from the **same live quote** (`2026-12-17 19:49:55 UTC`, expires `19:50:55 UTC`, `0.013894065423327111 SPYB`, `0` requests while moving target `0.01390 → 0.01386`). `03-trace.png` below was captured after a fresh quote refresh (`2026-12-17 19:52:49 UTC`, expires `19:53:49 UTC`, `0.013885892980039548 SPYB`, BSC block `139,932,476`) so the full expanded trace spans from `Quote minimum output` through `Galileo v2 cross-check: Matched` inside one unedited `1440×900` frame.
+
+![Cutline Preview trace captured live at 2026-12-17 19:52:49 UTC showing quote minimum, in-browser WASM build (CU1-CU3), and separate BSC/Galileo cross-check.](docs/evidence/03-trace.png)
+
 ## 5. Reproduce
 
 Requirements: **Node.js 22+** (verified on Node 24) and npm.
@@ -77,8 +87,8 @@ npm run test:live      # Explicitly gated read-only live mainnet checks (L1–L8
 
 - **Local development:** `npm run dev` (excludes `@anomaorg/arm-bindings` from Vite `optimizeDeps` so `index_bg.wasm` resolves as real WASM; does not apply `_headers` CSP).
 - **WASM MIME & cache conditions:** Static hosts must serve `assets/*.wasm` with exact `Content-Type: application/wasm` (configured in `public/_headers`). Cutline explicitly rejects `application/octet-stream`, `text/html` 200 SPA fallbacks, or cross-origin WASM responses with **Local build unavailable** (allowing at most one manual retry) instead of substituting quote numbers.
-- **Browser verification conditions:** `npm run test:browser` requires a local Chromium/Chrome/Edge binary and serves `dist/` from `127.0.0.1` with `_headers` rules appended (matching Cloudflare Pages / Workers Assets header merging). It verifies live reads, real browser WASM loading, zero-network dragging and focus/typing/`Escape` sync, `Trace` assertions, `pagehide`/`pageshow`/expiry/`offline` lifecycle handling, and viewports (`1440×900`, `1366×768`, `390×844`, `360×800`). Cross-engine (Firefox/WebKit) and hosted origin checks remain pending post-G3 deployment.
-- **Optional read-only relay conditions:** Default builds connect directly from the browser (`direct` mode). `edge/readonly.ts` is an opt-in Cloudflare Worker for origins where direct CORS is unavailable; it defaults to strict same-origin enforcement (or explicit `ALLOWED_ORIGIN`), projects allowlisted response schemas on both ends, enforces exact JSON media types, and forwards upstream `429` + `Retry-After`. The relay is verified offline with synthetic upstreams; live relay deployment is unverified unless explicitly deployed.
+- **Browser verification conditions:** `npm run test:browser` requires a local Chromium/Chrome/Edge binary and serves `dist/` from `127.0.0.1` with `_headers` rules appended (matching Cloudflare Pages / Workers Assets header merging). It verifies live reads, real browser WASM loading, zero-network dragging and focus/typing/`Escape` sync, `Trace` assertions, `pagehide`/`pageshow`/expiry/`offline` lifecycle handling, and viewports (`1440×900`, `1366×768`, `390×844`, `360×800`). The live Cloudflare Workers deployment (`https://cutline.quiet-ledger-27a12e8884b5.workers.dev`, `wrangler.toml`) was additionally verified in both headless Chrome and Microsoft Edge (both Chromium-based) with non-overlapping single `Content-Security-Policy` headers on `/`, `/assets/network.worker.js`, and `/assets/arm.worker.js`, `application/wasm` MIME (`536,010 B`), `404` on unknown routes, `0` requests on target edit, and `0` console/page errors. Non-Chromium engines (Firefox/WebKit) were not installed on the verification host and remain unverified.
+- **Optional read-only relay conditions:** Default builds connect directly from the browser (`direct` mode, verified working via direct CORS on the live deployment). `edge/readonly.ts` is an opt-in Cloudflare Worker for origins where direct CORS is unavailable; it defaults to strict same-origin enforcement (or explicit `ALLOWED_ORIGIN`), projects allowlisted response schemas on both ends, enforces exact JSON media types, and forwards upstream `429` + `Retry-After`. The relay is verified offline with synthetic upstreams; live relay deployment is not active.
 - **Offline test fixtures:** `tests/fixtures/synthetic.ts` contains strictly synthetic non-executable calldata and test seeds—never live quote IDs, live signatures, or private keys.
 
 ## 6. Credits, license & scope
