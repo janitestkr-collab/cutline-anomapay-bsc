@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="referrer" content="no-referrer" />
+    <meta
+      name="description"
+      content="Check whether a live AnomaPay swap on BNB Chain meets your local target without sharing it."
+    />
+    <title>Cutline: AnomaPay on BNB Chain</title>
+    <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
+    <link rel="stylesheet" href="./src/styles.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <span class="wordmark">Cutline</span>
+      <span class="chain-label">AnomaPay on BNB Chain</span>
+    </header>
+
+    <main id="app" class="stage">
+      <h1 class="question">Does the swap meet your target?</h1>
+      <p id="meta-line" class="meta-line" aria-live="off">
+        10 USDT → SPYB · Reading BNB Chain
+      </p>
+
+      <section class="verdict-block" aria-labelledby="verdict-heading">
+        <h2 id="verdict-heading" class="verdict-headline" data-state="loading">
+          Reading BNB Chain
+        </h2>
+        <p id="delta-line" class="delta-line" data-verdict="none">&nbsp;</p>
+      </section>
+
+      <section id="ruler-section" class="ruler-section" aria-label="Target comparison scale">
+        <div id="ruler-mount"></div>
+        <p id="target-error" class="target-error" role="alert" hidden></p>
+      </section>
+
+      <section class="foot-block">
+        <p class="privacy-note">
+          Your target stays in this tab. A venue would see the trade size.
+        </p>
+        <p class="boundary-note" aria-label="Sample balance, Before fees, No order sent">
+          <span>Sample balance</span>
+          <span>Before fees</span>
+          <span>No order sent</span>
+        </p>
+        <div class="action-row">
+          <button
+            id="primary-cta"
+            type="button"
+            class="primary-cta"
+            aria-expanded="false"
+            aria-controls="trace-region"
+          >
+            Trace this preview
+          </button>
+        </div>
+        <div id="secondary-actions" class="secondary-actions" hidden></div>
+      </section>
+
+      <section
+        id="trace-region"
+        class="trace-region"
+        aria-label="Preview trace and independent mainnet verification"
+        hidden
+      ></section>
+
+      <div id="live-announcer" class="sr-only" aria-live="polite" aria-atomic="true"></div>
+    </main>
+
+    <footer class="scope-footer">
+      <p>Cutline compares a local target with a sample AnomaPay swap built from a live quote, before fees.</p>
+      <p>It uses no funded balance and submits no order, proof or transaction.</p>
+    </footer>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

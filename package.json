@@ -1,0 +1,31 @@
+{
+  "name": "cutline",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "license": "MIT",
+  "description": "Check a shielded AnomaPay swap on BNB Chain against a local target that stays in the browser tab.",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "preview": "vite preview --host 127.0.0.1 --port 4173 --strictPort",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test tests/unit/*.test.ts",
+    "test:live": "node tests/live/run-live.mjs",
+    "test:browser": "node tests/browser/verify.mjs"
+  },
+  "dependencies": {
+    "@anomaorg/anoma-app-sdk": "2.0.1",
+    "@anomaorg/arm-bindings": "2.0.0",
+    "viem": "2.53.1",
+    "zod": "4.1.13"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "typescript": "^5.8.3",
+    "vite": "^6.3.5"
+  }
+}

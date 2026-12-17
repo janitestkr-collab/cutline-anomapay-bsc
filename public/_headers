@@ -1,0 +1,21 @@
+/*
+  Content-Security-Policy: default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; font-src 'self'; worker-src 'self'; connect-src 'none'; form-action 'none'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: no-referrer
+  Permissions-Policy: camera=(), microphone=(), geolocation=(), payment=(), usb=()
+  Cross-Origin-Opener-Policy: same-origin
+
+/assets/network.worker.js
+  Content-Security-Policy: default-src 'none'; script-src 'self'; connect-src 'self' https://pay.v2.prod.heliax.app https://galileo.v2.prod.heliax.app https://bsc-dataseed.binance.org https://bsc-dataseed.bnbchain.org; base-uri 'none'; form-action 'none'; object-src 'none'
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: no-referrer
+
+/assets/arm.worker.js
+  Content-Security-Policy: default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; connect-src 'self'; base-uri 'none'; form-action 'none'; object-src 'none'
+  X-Content-Type-Options: nosniff
+  Referrer-Policy: no-referrer
+
+/assets/*.wasm
+  Content-Type: application/wasm
+  X-Content-Type-Options: nosniff
+  Cache-Control: public, max-age=31536000, immutable

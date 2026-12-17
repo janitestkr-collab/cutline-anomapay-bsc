@@ -1,0 +1,264 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import {
+  MAX_U128,
+  compareTarget,
+  computeRulerScale,
+  formatUnitsExact,
+  parseTargetInput,
+  valueToSvgX,
+} from '../../src/decision/units.ts';
+import {
+  applyBscAndQuote,
+  applyBuildSuccess,
+  createInitialState,
+  deriveDecisionView,
+  editTargetText,
+  resetTargetToSample,
+  startNewGeneration,
+  undoTarget,
+  type PublicBscSummary,
+  type PublicBuildSummary,
+  type PublicQuoteSummary,
+} from '../../src/decision/state.ts';
+import {
+  Q1_BEBOP_AMOUNT,
+  Q1_EXPIRY_SEC,
+  Q1_RECEIVED_SEC,
+  Q2_BEBOP_AMOUNT,
+  Q2_EXPIRY_SEC,
+  Q2_RECEIVED_SEC,
+  installOfflineWasmOnlyFetch,
+} from '../fixtures/synthetic.ts';
+import { PINS } from '../../src/read/registry.ts';
+
+installOfflineWasmOnlyFetch();
+
+function makeBuildSummary(outputM: bigint): PublicBuildSummary {
+  return {
+    outputM,
+    consumedCount: 3,
+    createdCount: 2,
+    ownedPersistentBCount: 1,
+    callCount: 3,
+    checksPassed: true,
+    feesExcluded: true,
+    sampleOnly: true,
+    noOrderSent: true,
+    steps: [
+      { id: 'CU1', title: 'Unwrap', detail: '10 USDT unwrap' },
+      { id: 'CU2', title: 'Public trade', detail: '3 bound calls' },
+      { id: 'CU3', title: 'Wrap', detail: '1 owned output' },
+    ],
+  };
+}
+
+function makeBscSummary(tsSec: number, wallMs: number, monoMs: number): PublicBscSummary {
+  return {
+    blockNumber: 139_908_258,
+    blockHash: '0x7b164e01e31253fe660a0cf21dd4f67c9d052f79b641f6efa4470132b7378858',
+    blockTimestampSec: tsSec,
+    commitmentCount: 11_416n,
+    latestCommitmentTreeRoot: '0x4520a790be0388cf49e9b0e1c6e7050effc3c6cbd87ebbea373683897c7bc27a',
+    paused: false,
+    codeSizes: { protocolAdapter: 100, forwarder: 100, genericCallForwarder: 3829 },
+    observedAtSec: tsSec + 1,
+    observedWallMs: wallMs,
+    observedMonoMs: monoMs,
+  };
+}
+
+function makeQuoteSummary(
+  amount: bigint,
+  receivedSec: number,
+  expirySec: number,
+  wallMs: number,
+  monoMs: number,
+): PublicQuoteSummary {
+  return {
+    route: 'spyb',
+    pairLabel: '10 USDT → SPYB',
+    sellSymbol: 'USDT',
+    buySymbol: 'SPYB',
+    sellAmount: PINS.fixedSellAmount,
+    buyAmount: amount,
+    minBuyAmount: amount,
+    provider: 'bebop',
+    receivedAtSec: receivedSec,
+    expirySec,
+    receivedWallMs: wallMs,
+    receivedMonoMs: monoMs,
+    transportMode: 'direct',
+    hooksCount: 1,
+    fyndReference: null,
+  };
+}
+
+describe('Decision units, scale & state (T01–T11)', () => {
+  it('T01: Q1 with T=0.01393 reports Below target, short 6475927769082 atomic units', () => {
+    const parsed = parseTargetInput('0.01393');
+    assert.equal(parsed.kind, 'valid');
+    const cmp = compareTarget(Q1_BEBOP_AMOUNT, parsed.value);
+    assert.equal(cmp.verdict, 'below');
+    assert.equal(cmp.headline, 'Below target');
+    assert.equal(cmp.absDelta, 6_475_927_769_082n);
+    assert.equal(cmp.exactDeltaText, '0.000006475927769082');
+  });
+
+  it('T02: Q1 with T=0.01390 reports Above target, spare 23524072230918 atomic units', () => {
+    const parsed = parseTargetInput('0.01390');
+    assert.equal(parsed.kind, 'valid');
+    const cmp = compareTarget(Q1_BEBOP_AMOUNT, parsed.value);
+    assert.equal(cmp.verdict, 'above');
+    assert.equal(cmp.headline, 'Above target');
+    assert.equal(cmp.absDelta, 23_524_072_230_918n);
+    assert.equal(cmp.exactDeltaText, '0.000023524072230918');
+  });
+
+  it('T03: T=M reports Exact match with zero delta and no negative zero', () => {
+    const cmp = compareTarget(Q1_BEBOP_AMOUNT, Q1_BEBOP_AMOUNT);
+    assert.equal(cmp.verdict, 'exact');
+    assert.equal(cmp.headline, 'Exact match');
+    assert.equal(cmp.absDelta, 0n);
+    assert.equal(cmp.signedDelta, 0n);
+    assert.equal(cmp.exactDeltaText, '0');
+    assert.equal(formatUnitsExact(0n), '0');
+  });
+
+  it('T04: T=M+1 atomic unit fails comparison without rounding away', () => {
+    const cmp = compareTarget(Q1_BEBOP_AMOUNT, Q1_BEBOP_AMOUNT + 1n);
+    assert.equal(cmp.verdict, 'below');
+    assert.equal(cmp.absDelta, 1n);
+    assert.equal(cmp.exactDeltaText, '0.000000000000000001');
+  });
+
+  it('T05: T=M-1 atomic unit shows 1 atomic unit spare', () => {
+    const cmp = compareTarget(Q1_BEBOP_AMOUNT, Q1_BEBOP_AMOUNT - 1n);
+    assert.equal(cmp.verdict, 'above');
+    assert.equal(cmp.absDelta, 1n);
+    assert.equal(cmp.exactDeltaText, '0.000000000000000001');
+  });
+
+  it('T06: Keeping T=0.013922 across refresh Q1 -> Q2 flips from +1524072230918 to -382010412217 without moving T', () => {
+    const t1Wall = Q1_RECEIVED_SEC * 1000;
+    let st = startNewGeneration(createInitialState('spyb'), 'spyb');
+    st = applyBscAndQuote(
+      st,
+      st.generation,
+      makeBscSummary(Q1_RECEIVED_SEC - 1, t1Wall, 1000),
+      makeQuoteSummary(Q1_BEBOP_AMOUNT, Q1_RECEIVED_SEC, Q1_EXPIRY_SEC, t1Wall, 1000),
+      t1Wall,
+      1000,
+    );
+    st = applyBuildSuccess(st, st.generation, makeBuildSummary(Q1_BEBOP_AMOUNT), t1Wall, 1000);
+    st = editTargetText(st, '0.013922');
+
+    const v1 = deriveDecisionView(st);
+    assert.equal(v1.comparable, true);
+    assert.equal(v1.comparison?.verdict, 'above');
+    assert.equal(v1.comparison?.signedDelta, 1_524_072_230_918n);
+
+    // Refresh to Q2 on same pair
+    const t2Wall = Q2_RECEIVED_SEC * 1000;
+    st = startNewGeneration(st, 'spyb');
+    st = applyBscAndQuote(
+      st,
+      st.generation,
+      makeBscSummary(Q2_RECEIVED_SEC - 1, t2Wall, 2000),
+      makeQuoteSummary(Q2_BEBOP_AMOUNT, Q2_RECEIVED_SEC, Q2_EXPIRY_SEC, t2Wall, 2000),
+      t2Wall,
+      2000,
+    );
+    st = applyBuildSuccess(st, st.generation, makeBuildSummary(Q2_BEBOP_AMOUNT), t2Wall, 2000);
+
+    assert.equal(st.target.targetAtomic, 13_922_000_000_000_000n);
+    assert.equal(st.target.isSampleTarget, false);
+    const v2 = deriveDecisionView(st);
+    assert.equal(v2.comparable, true);
+    assert.equal(v2.comparison?.verdict, 'below');
+    assert.equal(v2.comparison?.signedDelta, -382_010_412_217n);
+  });
+
+  it('T07: Exact formatting preserves 10 USDT and 18-decimal SPYB with zero Number round-trip', () => {
+    assert.equal(formatUnitsExact(10_000_000_000_000_000_000n), '10');
+    assert.equal(formatUnitsExact(13_923_524_072_230_918n), '0.013923524072230918');
+    // Beyond Number.MAX_SAFE_INTEGER precision check
+    const huge = 123_456_789_012_345_678_901_234_567_891n;
+    assert.equal(formatUnitsExact(huge), '123456789012.345678901234567891');
+  });
+
+  it('T08: Distinguishes editing states (empty, trailing dot) from invalid inputs (0, negative, exponent, comma, space)', () => {
+    assert.equal(parseTargetInput('').kind, 'editing');
+    assert.equal(parseTargetInput('0.').kind, 'editing');
+    assert.equal(parseTargetInput('1.').kind, 'editing');
+
+    for (const bad of ['0', '0.0000', '-0.01', '1e-2', '1,000', ' 0.0139', '0.0139 ', '.5', '+0.01']) {
+      const res = parseTargetInput(bad);
+      assert.equal(res.kind, 'invalid', `Expected invalid for "${bad}"`);
+    }
+  });
+
+  it('T09: Rejects 19-decimal inputs and u128 max + 1 without truncation', () => {
+    const nineteen = parseTargetInput('0.0000000000000000001');
+    assert.equal(nineteen.kind, 'invalid');
+    assert.equal(nineteen.reason, 'precision');
+
+    const overMaxStr = formatUnitsExact(MAX_U128 + 1n);
+    const overMax = parseTargetInput(overMaxStr);
+    assert.equal(overMax.kind, 'invalid');
+    assert.equal(overMax.reason, 'overflow');
+  });
+
+  it('T10: Q1 default ruler scale has Q=10^13, C=0.01392, default T=0.01393, x(M)≈762.3', () => {
+    const scale = computeRulerScale(Q1_BEBOP_AMOUNT);
+    assert.equal(scale.rulerEnabled, true);
+    assert.equal(scale.baseStepQ, 10n ** 13n);
+    assert.equal(scale.centerC, 13_920_000_000_000_000n);
+    assert.equal(scale.defaultSampleTarget, 13_930_000_000_000_000n);
+    assert.equal(scale.min, 13_880_000_000_000_000n);
+    assert.equal(scale.max, 13_960_000_000_000_000n);
+
+    const xM = valueToSvgX(Q1_BEBOP_AMOUNT, scale.min, scale.max, 240, 1200);
+    const xC = valueToSvgX(scale.centerC, scale.min, scale.max, 240, 1200);
+    const xTA = valueToSvgX(13_930_000_000_000_000n, scale.min, scale.max, 240, 1200);
+    const xTB = valueToSvgX(13_900_000_000_000_000n, scale.min, scale.max, 240, 1200);
+    assert.ok(Math.abs(xM - 762.2889) < 0.05, `Expected x(M)≈762.3, got ${xM}`);
+    assert.equal(xC, 720);
+    assert.equal(xTA, 840);
+    assert.equal(xTB, 480);
+  });
+
+  it('T11: Out-of-range T expands symmetrically without value loss; Undo restores prior; Reset restores sample; 0 network calls', () => {
+    const wall = Q1_RECEIVED_SEC * 1000;
+    let st = startNewGeneration(createInitialState('spyb'), 'spyb');
+    st = applyBscAndQuote(
+      st,
+      st.generation,
+      makeBscSummary(Q1_RECEIVED_SEC - 1, wall, 1000),
+      makeQuoteSummary(Q1_BEBOP_AMOUNT, Q1_RECEIVED_SEC, Q1_EXPIRY_SEC, wall, 1000),
+      wall,
+      1000,
+    );
+    st = applyBuildSuccess(st, st.generation, makeBuildSummary(Q1_BEBOP_AMOUNT), wall, 1000);
+
+    // Out-of-range valid target 0.01450 (distance 58*Q > 4*Q -> expands symmetrically)
+    st = editTargetText(st, '0.01450');
+    const view = deriveDecisionView(st);
+    assert.equal(view.comparable, true);
+    assert.equal(st.target.targetAtomic, 14_500_000_000_000_000n);
+    assert.ok(view.scale!.expansionMultiplier > 1n);
+    assert.ok(st.target.targetAtomic! <= view.scale!.max);
+    assert.equal(view.scale!.centerC - view.scale!.min, view.scale!.max - view.scale!.centerC);
+
+    // Undo restores previous valid target (sample 0.01393)
+    st = undoTarget(st);
+    assert.equal(st.target.targetAtomic, 13_930_000_000_000_000n);
+
+    // Edit again and Reset restores sample target and marks isSampleTarget=true
+    st = editTargetText(st, '0.01390');
+    assert.equal(st.target.isSampleTarget, false);
+    st = resetTargetToSample(st);
+    assert.equal(st.target.targetAtomic, 13_930_000_000_000_000n);
+    assert.equal(st.target.isSampleTarget, true);
+  });
+});
