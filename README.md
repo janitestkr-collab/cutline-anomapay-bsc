@@ -3,7 +3,7 @@
 **What stays public when you make a shielded AnomaPay swap on BNB Smart Chain?**
 
 - **Live app:** [cutline.quiet-ledger-27a12e8884b5.workers.dev](https://cutline.quiet-ledger-27a12e8884b5.workers.dev)
-- **Demo video (1:18, 1080p60):** [youtu.be/hgUJC3_Po8A](https://youtu.be/hgUJC3_Po8A)
+- **Demo video (1:18, 1080p60):** [youtu.be/io44TSRCzsI](https://youtu.be/io44TSRCzsI)
 - **AnomaPay:** [anomapay.app](https://anomapay.app/) · [AnomaPay Introduction](https://docs.anoma.net/anoma-pay-introduction)
 
 Cutline is a single-page, wallet-free browser tool for **AnomaPay on BNB Smart Chain (chainId 56)**. Choose a preset or enter 1 to 100,000 USDT and select a receive token from the live BSC catalog. Cutline reads live quotes and current BSC `ProtocolAdapter` state, builds the unsigned shielded swap bundle locally in your browser with Anoma's real WebAssembly ARM bindings, and shows the exact line between what stays public on BSC and what enters your shielded note.
