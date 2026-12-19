@@ -8,7 +8,7 @@
 
 Cutline is a single-page, wallet-free browser tool for **AnomaPay on BNB Smart Chain (chainId 56)**. Choose a preset or enter 1 to 100,000 USDT and select a receive token from the live BSC catalog. Cutline reads live quotes and current BSC `ProtocolAdapter` state, builds the unsigned shielded swap bundle locally in your browser with Anoma's real WebAssembly ARM bindings, and shows the exact line between what stays public on BSC and what enters your shielded note.
 
-## 1. Try live quotes in 30 seconds · v2.6
+## 1. Try live quotes in 30 seconds · v2.7
 
 1. Open [Cutline](https://cutline.quiet-ledger-27a12e8884b5.workers.dev) in Chromium. Keep **SPYB**, enter **42.125** USDT and press **Set**. Custom amounts accept up to 18 decimal places.
 2. Open **Compare across sizes**. The highlighted row sits between 10 and 50 USDT, followed by 250. Compare the Fynd and Bebop wrap floors. Hover over a floor for the exact token amount and atomic units.
@@ -23,13 +23,19 @@ Every size goes to the quote service when you open or refresh the table. Cutline
 
 ### Live deployment captures (`cutline.quiet-ledger-27a12e8884b5.workers.dev`)
 
+**42.125 USDT → SPYB** · Pick a floor to rebuild the preview. The green badges show how far the higher floor leads at each size.
+
+[![Fynd and Bebop wrap floors across four trade sizes](docs/evidence/06-compare-sizes-1440.png)](docs/evidence/06-compare-sizes-1440.png)
+
 | Initial live preview (`250 USDT → SPYB`, Fynd) | After 1-click switch to Bebop (`0` extra requests) |
 |---|---|
-| ![Cutline v2 live Fynd preview](docs/evidence/01-fynd-1440.png) | ![Cutline v2 live Bebop switch](docs/evidence/02-bebop-1440.png) |
+| ![Cutline v2.7 live Fynd preview](docs/evidence/01-fynd-1440.png) | ![Cutline v2.7 live Bebop switch](docs/evidence/02-bebop-1440.png) |
 
 | Proof Inspector · Tab 1 (`Unsigned ARM bundle`) | Proof Inspector · Tab 2 (`BSC receipt · Galileo 1/1`) |
 |---|---|
-| ![Cutline v2 live Proof Inspector Tab 1](docs/evidence/03-inspector-1440.png) | ![Cutline v2 live Proof Inspector Tab 2](docs/evidence/04-receipt-1440.png) |
+| ![Cutline v2.7 live Proof Inspector Tab 1](docs/evidence/03-inspector-1440.png) | ![Cutline v2.7 live Proof Inspector Tab 2](docs/evidence/04-receipt-1440.png) |
+
+[View the 390 px mobile preview](docs/evidence/05-mobile-390.png)
 
 ### Run locally and inspect a preview
 
