@@ -92,7 +92,7 @@ Requires **Node.js 22+** and npm.
 
 ```bash
 npm run typecheck      # Strict TypeScript check (tsc --noEmit)
-npm test               # Offline unit + real ARM WASM test suite (68 tests, 0 outbound network)
+npm test               # Offline unit + real ARM WASM test suite (77 tests, 0 outbound network)
 npm run build          # Production build (network.worker.js, arm.worker.js, index_bg.wasm, 0 .map)
 npm run test:browser   # Headless Chrome CDP verification against dist/ with _headers CSP
 npm run test:live      # Read-only live mainnet integration smoke checks

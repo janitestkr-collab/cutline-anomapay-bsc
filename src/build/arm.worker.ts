@@ -7,7 +7,7 @@
  *   and terminates itself immediately after posting.
  */
 
-import { z } from 'zod';
+import { z } from '../read/zod-jitless.ts';
 import type { Hex } from 'viem';
 import { buildSampleSwapLocally, getOrInitTransferBuilder } from './route.ts';
 import {

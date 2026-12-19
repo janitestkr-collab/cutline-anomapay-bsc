@@ -7,7 +7,7 @@ import {
   isAddressEqual,
   type Hex,
 } from 'viem';
-import { z } from 'zod';
+import { z } from './zod-jitless.ts';
 import {
   BEBOP_ROUTER_SWAP_ABI,
   BEBOP_SWAP_SELECTOR,

@@ -12,15 +12,18 @@ import {
   applyBuildBatchResult,
   applyCompareError,
   applyCompareReadReady,
+  applyInspectorResult,
   applyOfflineTransition,
   applyOnlineTransition,
   applyTimingTick,
+  buildPublicSummaryCopyText,
   changeIntent,
   createInitialState,
   deriveCompareView,
   evaluateCompareTiming,
   formatUtcDateTime,
   getSingleProviderUndoLabel,
+  getVerifiedJoinedProviders,
   hasUndoAction,
   resetStateForPageLifecycle,
   startInspectorCheck,
@@ -31,6 +34,13 @@ import {
   type CutlineState,
 } from '../../src/decision/state.ts';
 import {
+  getPublicSummaryText,
+  isCurrentWorkerEvent,
+  runChangeIntent,
+  runRefresh,
+  runUndo,
+} from '../../src/main.ts';
+import {
   formatHeroReasonText,
   formatOffchainExpiryText,
   formatOffchainQuoteLine,
@@ -40,6 +50,7 @@ import {
   formatBundleExpiryStatus,
   formatContractBytecodeSummary,
   formatReceiptHeading,
+  getObservedRouteRowModel,
   selectInspectedBundleProvider,
 } from '../../src/ui/trace.ts';
 import { readFileSync } from 'node:fs';
@@ -880,5 +891,389 @@ describe('Delta Math, Display Formatting, USD Prices, Switching, Undo & Timing (
     const css = readFileSync(resolve(repoRoot, 'src/styles.css'), 'utf8');
     assert.match(css, /#inspector-toggle:focus-visible\s*\{[\s\S]*?outline:\s*2px solid var\(--ink\);/);
     assert.match(css, /#undo-btn\[data-variant="secondary"\]\s*\{[\s\S]*?background-color:\s*var\(--canvas-soft\);/);
+  });
+
+  it('T73: Unverified routes failing outputM, bindingToken, digest, or generation are excluded from Tab 1 table, calls toggle, copy summary, and post-expiry Last observed', () => {
+    const wallMs = REF_RECEIVED_SEC * 1000;
+    const monoMs = 100_000;
+    const tamperedOutputM = REF_BEBOP_AMOUNT + 1n;
+
+    const buildMutations = [
+      {
+        name: 'outputM',
+        mutate: (bebopQ: ReturnType<typeof makeSyntheticPublicQuote>) =>
+          makeSyntheticPublicBuild(bebopQ, {
+            outputM: tamperedOutputM,
+            permit2DeadlineSec: REF_RECEIVED_SEC + 60,
+            builtWallMs: wallMs,
+            builtMonoMs: monoMs,
+          }),
+      },
+      {
+        name: 'bindingToken',
+        mutate: (bebopQ: ReturnType<typeof makeSyntheticPublicQuote>) =>
+          makeSyntheticPublicBuild(bebopQ, {
+            permit2DeadlineSec: REF_RECEIVED_SEC + 60,
+            builtWallMs: wallMs,
+            builtMonoMs: monoMs,
+            binding: { ...bebopQ.binding, bindingToken: 'tampered-token-0123456789abcdef' },
+          }),
+      },
+      {
+        name: 'callDigest',
+        mutate: (bebopQ: ReturnType<typeof makeSyntheticPublicQuote>) =>
+          makeSyntheticPublicBuild(bebopQ, {
+            permit2DeadlineSec: REF_RECEIVED_SEC + 60,
+            builtWallMs: wallMs,
+            builtMonoMs: monoMs,
+            binding: { ...bebopQ.binding, callDigest: `0x${'ee'.repeat(32)}` },
+          }),
+      },
+      {
+        name: 'generation',
+        mutate: (bebopQ: ReturnType<typeof makeSyntheticPublicQuote>, gen: number) =>
+          makeSyntheticPublicBuild(bebopQ, {
+            permit2DeadlineSec: REF_RECEIVED_SEC + 60,
+            builtWallMs: wallMs,
+            builtMonoMs: monoMs,
+            binding: { ...bebopQ.binding, generation: gen + 9 },
+          }),
+      },
+    ] as const;
+
+    for (const tc of buildMutations) {
+      let st = createInitialState({ asset: 'SPYB', preset: 250, preferredProvider: 'fynd' });
+      st = startRefreshGeneration(st, wallMs);
+      const bsc = makeSyntheticPublicBsc({
+        observedAtSec: REF_RECEIVED_SEC,
+        observedWallMs: wallMs,
+        observedMonoMs: monoMs,
+        blockTimestampSec: REF_RECEIVED_SEC - 1,
+      });
+      const fyndQ = makeSyntheticPublicQuote('fynd', {
+        receivedAtSec: REF_RECEIVED_SEC,
+        receivedWallMs: wallMs,
+        receivedMonoMs: monoMs,
+        expirySec: REF_FYND_EXPIRY_SEC,
+      });
+      const bebopQ = makeSyntheticPublicQuote('bebop', {
+        receivedAtSec: REF_RECEIVED_SEC,
+        receivedWallMs: wallMs,
+        receivedMonoMs: monoMs,
+        expirySec: REF_BEBOP_EXPIRY_SEC,
+      });
+      const fyndB = makeSyntheticPublicBuild(fyndQ, {
+        permit2DeadlineSec: REF_RECEIVED_SEC + 60,
+        builtWallMs: wallMs,
+        builtMonoMs: monoMs,
+      });
+      const bebopB = tc.mutate(bebopQ, st.generation);
+
+      st = applyCompareReadReady(
+        st,
+        {
+          generation: st.generation,
+          asset: 'SPYB',
+          preset: 250,
+          bsc,
+          price: null,
+          supportedProviders: ['fynd', 'bebop'],
+          providerStatuses: { fynd: { status: 'verified' }, bebop: { status: 'verified' } },
+          unknownProviders: [],
+          quotes: { fynd: fyndQ, bebop: bebopQ },
+        },
+        wallMs,
+        monoMs,
+      );
+      st = applyBuildBatchResult(
+        st,
+        {
+          generation: st.generation,
+          results: {
+            fynd: { ok: true, summary: fyndB },
+            bebop: { ok: true, summary: bebopB },
+          },
+        },
+        wallMs,
+        monoMs,
+      );
+
+      assert.deepEqual(getVerifiedJoinedProviders(st.snapshot), ['fynd'], `${tc.name}: only Fynd verified`);
+      assert.equal(st.phase, 'single_provider', `${tc.name}: degrades to single_provider`);
+      const view = deriveCompareView(st, wallMs + 1_000, monoMs + 1_000);
+      assert.equal(view.mode, 'single');
+      assert.equal(view.activeProvider, 'fynd');
+      assert.equal(view.singleProviderTitle, 'Bebop excluded');
+      assert.equal(view.unavailableReason, 'Local build verification mismatch');
+
+      // Tab 1 route table: Bebop shows only exclusion reason, never tampered amounts
+      const fyndRow = getObservedRouteRowModel(st, view, 'fynd');
+      const bebopRow = getObservedRouteRowModel(st, view, 'bebop');
+      assert.equal(fyndRow.verified, true);
+      assert.equal(bebopRow.verified, false, `${tc.name}: Bebop row must not be verified`);
+      if (!bebopRow.verified) {
+        assert.equal(bebopRow.statusLabel, 'Excluded');
+        assert.equal(bebopRow.reasonText, 'Local build verification mismatch');
+      }
+
+      // Tab 1 calls switcher & detail: cannot override to Bebop
+      const inspected = selectInspectedBundleProvider(st, view, 'bebop');
+      assert.equal(inspected.provider, 'fynd', `${tc.name}: Bebop calls must not be selectable`);
+      assert.equal(inspected.isLastObserved, false);
+
+      // Copy public summary: excludes tampered amounts and states exclusion reason only
+      const copy = buildPublicSummaryCopyText(st, wallMs + 1_000, monoMs + 1_000);
+      assert.ok(copy.includes(REF_FYND_MIN.toString()), `${tc.name}: Fynd verified amount remains`);
+      assert.ok(!copy.includes(tamperedOutputM.toString()), `${tc.name}: tampered outputM must not appear`);
+      assert.ok(!copy.includes(REF_BEBOP_AMOUNT.toString()), `${tc.name}: unverified Bebop amount must not appear`);
+      assert.ok(
+        copy.includes('Bebop: excluded (Local build verification mismatch)'),
+        `${tc.name}: exclusion reason must appear in summary`,
+      );
+
+      // Post-expiry Last observed: still excludes Bebop even when userOverride='bebop'
+      const expired = applyTimingTick(st, wallMs + 70_000, monoMs + 70_000);
+      const expiredView = deriveCompareView(expired, wallMs + 70_000, monoMs + 70_000);
+      const inspectedExp = selectInspectedBundleProvider(expired, expiredView, 'bebop');
+      assert.equal(inspectedExp.provider, 'fynd', `${tc.name}: post-expiry must still exclude Bebop`);
+      assert.equal(inspectedExp.isLastObserved, true);
+    }
+  });
+
+  it('T75: Undo during in-flight load terminates discarded workers & timers and gates stale ErrorEvent/MessageEvent on spawn generation + instance identity', () => {
+    const markerA = {};
+    const markerB = {};
+    assert.equal(isCurrentWorkerEvent(3, 3, markerA, markerA), true);
+    assert.equal(isCurrentWorkerEvent(2, 3, markerA, markerA), false);
+    assert.equal(isCurrentWorkerEvent(3, 3, markerA, markerB), false);
+    assert.equal(isCurrentWorkerEvent(3, 3, markerA, null), false);
+
+    type Listener = (ev: unknown) => void;
+    class FakeWorker {
+      readonly url: string;
+      readonly name: string;
+      readonly listeners = new Map<string, Listener[]>();
+      terminated = false;
+      posted: unknown[] = [];
+
+      constructor(url: URL | string, opts?: { name?: string }) {
+        this.url = String(url);
+        this.name = opts?.name ?? '';
+        spawnedWorkers.push(this);
+      }
+
+      addEventListener(type: string, fn: Listener): void {
+        const list = this.listeners.get(type) ?? [];
+        list.push(fn);
+        this.listeners.set(type, list);
+      }
+
+      postMessage(msg: unknown): void {
+        this.posted.push(msg);
+      }
+
+      emit(type: string, ev: unknown): void {
+        for (const fn of this.listeners.get(type) ?? []) {
+          fn(ev);
+        }
+      }
+
+      terminate(): void {
+        this.terminated = true;
+      }
+    }
+
+    const spawnedWorkers: FakeWorker[] = [];
+    const activeTimers = new Set<number>();
+    let nextTimerId = 1;
+
+    const origWorker = globalThis.Worker;
+    const origWindow = (globalThis as Record<string, unknown>)['window'];
+    const origDateNow = Date.now;
+
+    const fakeNowMs = REF_RECEIVED_SEC * 1000;
+    try {
+      Date.now = () => fakeNowMs;
+      (globalThis as Record<string, unknown>)['Worker'] = FakeWorker;
+      (globalThis as Record<string, unknown>)['window'] = {
+        setTimeout: () => {
+          const id = nextTimerId++;
+          activeTimers.add(id);
+          return id;
+        },
+        clearTimeout: (id: number) => {
+          activeTimers.delete(id);
+        },
+      };
+
+      // 1. Initial SPYB load succeeds
+      runRefresh({ resetWasmRetry: true });
+      const spybNet = spawnedWorkers.find((w) => w.name === 'cutline-network-compare')!;
+      const spybArm = spawnedWorkers.find((w) => w.name === 'cutline-arm')!;
+      const startMsg1 = spybNet.posted.find(
+        (m) => typeof m === 'object' && m !== null && (m as { type?: string }).type === 'start_compare',
+      ) as { generation: number };
+      const gen1 = startMsg1.generation;
+
+      const monoNow = performance.timeOrigin + performance.now();
+      const bsc = makeSyntheticPublicBsc({
+        observedAtSec: REF_RECEIVED_SEC,
+        observedWallMs: fakeNowMs,
+        observedMonoMs: monoNow,
+        blockTimestampSec: REF_RECEIVED_SEC - 1,
+      });
+      const fyndQBase = makeSyntheticPublicQuote('fynd', {
+        receivedAtSec: REF_RECEIVED_SEC,
+        receivedWallMs: fakeNowMs,
+        receivedMonoMs: monoNow,
+        expirySec: REF_FYND_EXPIRY_SEC,
+      });
+      const fyndQ = { ...fyndQBase, binding: { ...fyndQBase.binding, generation: gen1 } };
+      const fyndB = makeSyntheticPublicBuild(fyndQ, {
+        permit2DeadlineSec: REF_RECEIVED_SEC + 60,
+        builtWallMs: fakeNowMs,
+        builtMonoMs: monoNow,
+      });
+
+      spybNet.emit('message', {
+        data: {
+          type: 'compare_read_ready',
+          generation: gen1,
+          asset: 'SPYB',
+          preset: 250,
+          bsc,
+          price: null,
+          supportedProviders: ['fynd'],
+          providerStatuses: {
+            fynd: { status: 'verified' },
+            bebop: { status: 'unavailable', code: 'quote_missing', detail: 'One quote unavailable' },
+          },
+          unknownProviders: [],
+          quotes: { fynd: fyndQ },
+          cooldowns: {},
+        },
+      });
+      spybArm.emit('message', {
+        data: {
+          type: 'build_batch_result',
+          generation: gen1,
+          results: { fynd: { ok: true, summary: fyndB } },
+        },
+      });
+      const summaryBefore = getPublicSummaryText();
+      assert.ok(summaryBefore.includes('250 USDT -> SPYB'));
+      assert.ok(summaryBefore.includes('Status: Active'));
+
+      // 2. Switch to AAPLB (in-flight loading generation gen2)
+      const countBeforeAaplb = spawnedWorkers.length;
+      runChangeIntent({ asset: 'AAPLB', preset: 250, preferredProvider: 'fynd' });
+      const aaplbNet = spawnedWorkers.slice(countBeforeAaplb).find((w) => w.name === 'cutline-network-compare')!;
+      const aaplbArm = spawnedWorkers.slice(countBeforeAaplb).find((w) => w.name === 'cutline-arm')!;
+      const startMsg2 = aaplbNet.posted.find(
+        (m) => typeof m === 'object' && m !== null && (m as { type?: string }).type === 'start_compare',
+      ) as { generation: number };
+      const gen2 = startMsg2.generation;
+      assert.equal(aaplbNet.terminated, false);
+      assert.equal(aaplbArm.terminated, false);
+      assert.equal(activeTimers.size, 1, 'In-flight generation timeout must be armed');
+
+      // 3. Immediately Undo while AAPLB is loading -> restores cached SPYB & terminates AAPLB workers + timer
+      runUndo();
+      assert.equal(aaplbNet.terminated, true, 'Discarded AAPLB network worker must be terminated on Undo');
+      assert.equal(aaplbArm.terminated, true, 'Discarded AAPLB arm worker must be terminated on Undo');
+      assert.equal(activeTimers.size, 0, 'Discarded generation timer must be cleared on Undo');
+
+      // 4. Fire late synthetic ErrorEvent and MessageEvent on BOTH discarded workers
+      aaplbNet.emit('error', new Event('error'));
+      aaplbArm.emit('error', new Event('error'));
+      aaplbNet.emit('message', {
+        data: {
+          type: 'compare_read_error',
+          generation: gen2,
+          code: 'unavailable',
+          detail: 'Late AAPLB read failure',
+          cooldowns: {},
+        },
+      });
+      aaplbArm.emit('message', {
+        data: {
+          type: 'build_error',
+          generation: gen2,
+          code: 'local_build_unavailable',
+          detail: 'Late AAPLB build failure',
+        },
+      });
+      // Even a forged message with current generation (gen2 + 1) on the discarded instance must be dropped
+      aaplbNet.emit('message', {
+        data: {
+          type: 'compare_read_error',
+          generation: gen2 + 1,
+          code: 'unavailable',
+          detail: 'Forged generation on stale worker',
+          cooldowns: {},
+        },
+      });
+
+      const summaryAfter = getPublicSummaryText();
+      assert.ok(summaryAfter.includes('250 USDT -> SPYB'), `Restored SPYB must remain intact: ${summaryAfter}`);
+      assert.ok(summaryAfter.includes('Status: Active'), `Restored Active status must not be cleared: ${summaryAfter}`);
+      assert.ok(summaryAfter.includes(REF_FYND_MIN.toString()), 'Restored Fynd wrap amount must remain intact');
+    } finally {
+      Date.now = origDateNow;
+      (globalThis as Record<string, unknown>)['Worker'] = origWorker;
+      if (origWindow === undefined) {
+        delete (globalThis as Record<string, unknown>)['window'];
+      } else {
+        (globalThis as Record<string, unknown>)['window'] = origWindow;
+      }
+    }
+  });
+
+  it('T77: Editing #receipt-hash-input clears stale receipt verdict immediately and bumps requestId to drop in-flight replies', () => {
+    let st = createInitialState();
+    st = setInspectorInputText(st, PINS.exampleReceiptTxHash);
+    const started = startInspectorCheck(st);
+    assert.equal(started.shouldFetch, true);
+
+    const matchedRecord = {
+      status: 'matched' as const,
+      label: 'Galileo matched 1/1',
+      receipt: null,
+      galileoHealth: null,
+      matchedNullifiers: 1,
+      totalNullifiers: 1,
+      observedAtSec: REF_RECEIVED_SEC,
+      rpcEndpoint: 'https://bsc-dataseed.binance.org/',
+    };
+
+    // Case 1: Completed matched 1/1 verdict -> edit to another syntactically valid 66-char hash
+    const done = applyInspectorResult(started.state, started.requestId, matchedRecord);
+    assert.equal(done.inspector.phase, 'done');
+    assert.equal(done.inspector.record?.label, 'Galileo matched 1/1');
+
+    const editedAfterDone = setInspectorInputText(done, `0x${'1'.repeat(64)}`);
+    assert.equal(editedAfterDone.inspector.phase, 'idle');
+    assert.equal(editedAfterDone.inspector.record, null);
+    assert.equal(editedAfterDone.inspector.requestId, done.inspector.requestId + 1);
+
+    // Case 2: In-flight checking -> edit input bumps requestId and drops late reply
+    const editedWhileChecking = setInspectorInputText(started.state, `0x${'2'.repeat(64)}`);
+    assert.equal(editedWhileChecking.inspector.phase, 'idle');
+    assert.equal(editedWhileChecking.inspector.record, null);
+    assert.equal(editedWhileChecking.inspector.requestId, started.requestId + 1);
+
+    const afterLateReply = applyInspectorResult(editedWhileChecking, started.requestId, matchedRecord);
+    assert.equal(afterLateReply.inspector.phase, 'idle');
+    assert.equal(afterLateReply.inspector.record, null);
+  });
+
+  it('T78: Hero provider, CTA row, primary CTA, and ledger amount/unit slots reserve stable desktop widths with responsive resets', () => {
+    const repoRoot = resolve(fileURLToPath(new URL('../../', import.meta.url)));
+    const css = readFileSync(resolve(repoRoot, 'src/styles.css'), 'utf8');
+    assert.match(css, /\.route-provider\s*\{[\s\S]*?min-width:\s*6ch;/);
+    assert.match(css, /\.cta-row\s*\{[\s\S]*?min-width:\s*256px;/);
+    assert.match(css, /\.primary-cta\s*\{[\s\S]*?min-width:\s*176px;/);
+    assert.match(css, /\.ledger-amount-num\s*\{[\s\S]*?min-width:\s*9\.5ch;/);
+    assert.match(css, /\.ledger-amount-unit\s*\{[\s\S]*?min-width:\s*5\.5ch;/);
   });
 });

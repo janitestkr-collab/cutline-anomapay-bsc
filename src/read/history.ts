@@ -1,9 +1,12 @@
-import { decodeEventLog, type Hex } from 'viem';
-import { z } from 'zod';
+import { decodeEventLog, encodeAbiParameters, type Hex } from 'viem';
+import { z } from './zod-jitless.ts';
 import {
+  ACTION_EXECUTED_DATA_PARAMS,
+  ACTION_EXECUTED_TOPIC_COUNT,
   PROTOCOL_ADAPTER_EVENT_ABI,
   TOPIC_ACTION_EXECUTED,
   TOPIC_TRANSACTION_EXECUTED,
+  TRANSACTION_EXECUTED_TOPIC_COUNT,
 } from './abi.ts';
 import { indexRpcBatchResponse, parseHexQuantityToNumber } from './bsc.ts';
 import { ALLOWED_UPSTREAMS, PINS, addressesMatch, isHexNoPrefix } from './registry.ts';
@@ -309,6 +312,27 @@ export function verifyProtocolAdapterReceipt(params: {
       continue;
     }
 
+    // Strict event wire-framing check before decoding (§2.3 #3):
+    // TransactionExecuted has exactly 1 indexed bytes32 (2 topics) and empty 0x data.
+    // ActionExecuted has 0 indexed args (1 topic) and canonical ABI data with zero trailing bytes.
+    if (topic0 === TOPIC_TRANSACTION_EXECUTED) {
+      if (log.topics.length !== TRANSACTION_EXECUTED_TOPIC_COUNT || log.data.toLowerCase() !== '0x') {
+        return {
+          ok: false,
+          status: 'unsupported_structure',
+          code: 'receipt_corrupt_tx_executed_framing',
+          detail: 'Unsupported receipt structure',
+        };
+      }
+    } else if (log.topics.length !== ACTION_EXECUTED_TOPIC_COUNT || log.data.toLowerCase() === '0x') {
+      return {
+        ok: false,
+        status: 'unsupported_structure',
+        code: 'receipt_corrupt_action_executed_framing',
+        detail: 'Unsupported receipt structure',
+      };
+    }
+
     let decoded: ReturnType<typeof decodeEventLog<typeof PROTOCOL_ADAPTER_EVENT_ABI>>;
     try {
       decoded = decodeEventLog({
@@ -335,9 +359,32 @@ export function verifyProtocolAdapterReceipt(params: {
           detail: 'Unsupported receipt structure',
         };
       }
+      if (decoded.args.transactionId.toLowerCase() !== log.topics[1]!.toLowerCase()) {
+        return {
+          ok: false,
+          status: 'unsupported_structure',
+          code: 'receipt_corrupt_tx_executed_framing',
+          detail: 'Unsupported receipt structure',
+        };
+      }
       protocolTransactionId = decoded.args.transactionId.toLowerCase() as Hex;
       txExecutedLogIndex = logIndex;
     } else if (decoded.eventName === 'ActionExecuted') {
+      const canonicalData = encodeAbiParameters(ACTION_EXECUTED_DATA_PARAMS, [
+        decoded.args.actionTreeRoot,
+        decoded.args.nullifiers,
+        decoded.args.consumedLogicRefs,
+        decoded.args.commitments,
+        decoded.args.createdLogicRefs,
+      ]);
+      if (canonicalData.toLowerCase() !== log.data.toLowerCase()) {
+        return {
+          ok: false,
+          status: 'unsupported_structure',
+          code: 'receipt_noncanonical_action_data',
+          detail: 'Unsupported receipt structure',
+        };
+      }
       actionIndices.push(logIndex);
       actionTreeRoots.push(decoded.args.actionTreeRoot.toLowerCase() as Hex);
       for (const nf of decoded.args.nullifiers) {

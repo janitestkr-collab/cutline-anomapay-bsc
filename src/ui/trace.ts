@@ -7,6 +7,8 @@ import {
   evaluateCompareTiming,
   formatUtcDateTime,
   formatUtcTime,
+  getEffectiveProviderStatus,
+  getVerifiedJoinedProviders,
   type CutlineState,
   type DerivedCompareView,
   type ProviderAvailabilitySummary,
@@ -61,9 +63,7 @@ export function selectInspectedBundleProvider(
   view: DerivedCompareView,
   userOverride: ProviderId | null,
 ): { readonly provider: ProviderId | null; readonly isLastObserved: boolean } {
-  const available = (['fynd', 'bebop'] as const).filter(
-    (p) => Boolean(state.snapshot.builds[p] && state.snapshot.quotes[p]),
-  );
+  const available = getVerifiedJoinedProviders(state.snapshot);
   if (available.length === 0) {
     return { provider: null, isLastObserved: false };
   }
@@ -89,6 +89,62 @@ export function selectInspectedBundleProvider(
     return { provider: state.intent.preferredProvider, isLastObserved: true };
   }
   return { provider: available[0]!, isLastObserved: true };
+}
+
+export type ObservedRouteRowModel =
+  | {
+      readonly verified: true;
+      readonly provider: ProviderId;
+      readonly routeLabel: string;
+      readonly quote: PublicProviderQuoteSummary;
+      readonly build: PublicBuildSummary;
+      readonly scopeText: string;
+    }
+  | {
+      readonly verified: false;
+      readonly provider: ProviderId;
+      readonly routeLabel: string;
+      readonly statusLabel: 'Excluded' | 'Unavailable';
+      readonly reasonText: string;
+    };
+
+export function getObservedRouteRowModel(
+  state: CutlineState,
+  view: DerivedCompareView,
+  provider: ProviderId,
+): ObservedRouteRowModel {
+  const name = provider === 'bebop' ? 'Bebop' : 'Fynd';
+  const verifiedProviders = getVerifiedJoinedProviders(state.snapshot);
+  const isVerified = verifiedProviders.includes(provider);
+  const isSelected = isVerified && view.activeProvider === provider;
+  const routeLabel = isSelected ? `${name} (previewed)` : name;
+
+  const q = state.snapshot.quotes[provider];
+  const b = state.snapshot.builds[provider];
+  if (isVerified && q && b) {
+    const scopeText =
+      q.provider === 'bebop' && q.hooksCount !== undefined
+        ? `${q.verificationScope} (${q.hooksCount} hook${q.hooksCount === 1 ? '' : 's'}, unverified)`
+        : q.verificationScope;
+    return {
+      verified: true,
+      provider,
+      routeLabel,
+      quote: q,
+      build: b,
+      scopeText,
+    };
+  }
+
+  const eff = getEffectiveProviderStatus(state.snapshot, provider);
+  const isExcluded = eff.status === 'rejected' || eff.status === 'build_failed';
+  return {
+    verified: false,
+    provider,
+    routeLabel,
+    statusLabel: isExcluded ? 'Excluded' : 'Unavailable',
+    reasonText: formatProviderStatusSummary(eff),
+  };
 }
 
 function el<K extends keyof HTMLElementTagNameMap>(
@@ -385,6 +441,7 @@ export class ProofInspectorController {
     this.els.panelReceipt.hidden = isBundle;
 
     // 2. Tab 1: Unsigned ARM bundle (only rebuild when underlying snapshot/phase/provider changes)
+    const verifiedJoined = getVerifiedJoinedProviders(state.snapshot);
     const inspected = selectInspectedBundleProvider(state, view, this.inspectedBundleProvider);
     const bundleKey = [
       state.generation,
@@ -393,6 +450,7 @@ export class ProofInspectorController {
       state.intent.preset,
       state.intent.preferredProvider,
       view.activeProvider ?? 'none',
+      verifiedJoined.join(','),
       inspected.provider ?? 'none',
       inspected.isLastObserved ? 'lo1' : 'lo0',
       state.snapshot.readReceived ? 'r1' : 'r0',
@@ -400,6 +458,8 @@ export class ProofInspectorController {
       state.snapshot.bsc?.blockNumber ?? '0',
       state.snapshot.quotes.fynd?.minBuyAmount.toString() ?? '',
       state.snapshot.quotes.bebop?.minBuyAmount.toString() ?? '',
+      state.snapshot.builds.fynd?.outputM.toString() ?? '',
+      state.snapshot.builds.bebop?.outputM.toString() ?? '',
     ].join('|');
 
     if (bundleKey !== this.lastBundleKey) {
@@ -519,17 +579,13 @@ export class ProofInspectorController {
     const tbody = el('tbody');
     for (const p of ['fynd', 'bebop'] as const) {
       const tr = el('tr');
-      const name = p === 'bebop' ? 'Bebop' : 'Fynd';
-      const isSelected = view.activeProvider === p;
-      const routeTd = el('td', undefined, isSelected ? `${name} (previewed)` : name);
+      const row = getObservedRouteRowModel(state, view, p);
+      const routeTd = el('td', undefined, row.routeLabel);
       routeTd.dataset['label'] = 'Route';
       tr.appendChild(routeTd);
 
-      const q: PublicProviderQuoteSummary | undefined = state.snapshot.quotes[p];
-      const b: PublicBuildSummary | undefined = state.snapshot.builds[p];
-      const status = state.snapshot.providerStatuses[p];
-
-      if (q && b) {
+      if (row.verified) {
+        const { quote: q, build: b } = row;
         const buyCell = el('td');
         buyCell.dataset['label'] = 'Off-chain quote';
         buyCell.appendChild(el('div', undefined, `${formatUnitsExact(q.buyAmount)} ${q.buySymbol}`));
@@ -546,21 +602,17 @@ export class ProofInspectorController {
         expCell.dataset['label'] = 'Expires (UTC)';
         tr.appendChild(expCell);
 
-        const scopeText =
-          q.provider === 'bebop' && q.hooksCount !== undefined
-            ? `${q.verificationScope} (${q.hooksCount} hook${q.hooksCount === 1 ? '' : 's'}, unverified)`
-            : q.verificationScope;
-        const scopeCell = el('td', undefined, scopeText);
+        const scopeCell = el('td', undefined, row.scopeText);
         scopeCell.dataset['label'] = 'Verification scope';
         tr.appendChild(scopeCell);
       } else {
-        const c1 = el('td', undefined, 'Unavailable');
+        const c1 = el('td', undefined, row.statusLabel);
         c1.dataset['label'] = 'Off-chain quote';
-        const c2 = el('td', undefined, 'Unavailable');
+        const c2 = el('td', undefined, row.statusLabel);
         c2.dataset['label'] = 'Wrap / Permit2';
         const c3 = el('td', undefined, 'Not active');
         c3.dataset['label'] = 'Expires (UTC)';
-        const c4 = el('td', undefined, formatProviderStatusSummary(status));
+        const c4 = el('td', undefined, row.reasonText);
         c4.dataset['label'] = 'Verification scope';
         tr.appendChild(c1);
         tr.appendChild(c2);
@@ -576,10 +628,17 @@ export class ProofInspectorController {
     this.els.panelBundle.appendChild(quotesGroup);
 
     // Group 3: Unified 3-stage CU1/CU2/CU3 + forwarded calls (preserved on refresh_required/expired/stale, U-P0-1)
+    const verifiedJoined = getVerifiedJoinedProviders(state.snapshot);
     const inspected = selectInspectedBundleProvider(state, view, this.inspectedBundleProvider);
     const inspectedProvider = inspected.provider;
-    const activeBuild = inspectedProvider ? state.snapshot.builds[inspectedProvider] : undefined;
-    const activeQuote = inspectedProvider ? state.snapshot.quotes[inspectedProvider] : undefined;
+    const activeBuild =
+      inspectedProvider && verifiedJoined.includes(inspectedProvider)
+        ? state.snapshot.builds[inspectedProvider]
+        : undefined;
+    const activeQuote =
+      inspectedProvider && verifiedJoined.includes(inspectedProvider)
+        ? state.snapshot.quotes[inspectedProvider]
+        : undefined;
 
     if (inspectedProvider && activeBuild && activeQuote) {
       const stagesGroup = el('div', 'inspector-group');
@@ -592,12 +651,7 @@ export class ProofInspectorController {
         : `${activeName} stages and calls`;
       headBar.appendChild(el('h2', 'inspector-heading', headingText));
 
-      const hasBothBuilds = Boolean(
-        state.snapshot.builds.fynd &&
-          state.snapshot.quotes.fynd &&
-          state.snapshot.builds.bebop &&
-          state.snapshot.quotes.bebop,
-      );
+      const hasBothBuilds = verifiedJoined.length === 2;
       if (hasBothBuilds) {
         const seg = el('div', 'inspector-seg');
         seg.setAttribute('role', 'group');

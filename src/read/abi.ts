@@ -52,6 +52,17 @@ export const PROTOCOL_ADAPTER_READ_ABI = [
   },
 ] as const;
 
+export const TRANSACTION_EXECUTED_TOPIC_COUNT = 2 as const;
+export const ACTION_EXECUTED_TOPIC_COUNT = 1 as const;
+
+export const ACTION_EXECUTED_DATA_PARAMS = [
+  { name: 'actionTreeRoot', type: 'bytes32' },
+  { name: 'nullifiers', type: 'bytes32[]' },
+  { name: 'consumedLogicRefs', type: 'bytes32[]' },
+  { name: 'commitments', type: 'bytes32[]' },
+  { name: 'createdLogicRefs', type: 'bytes32[]' },
+] as const;
+
 export const PROTOCOL_ADAPTER_EVENT_ABI = [
   {
     type: 'event',

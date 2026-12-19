@@ -1,5 +1,5 @@
 import { decodeFunctionResult, encodeFunctionData, type Hex } from 'viem';
-import { z } from 'zod';
+import { z } from './zod-jitless.ts';
 import { PROTOCOL_ADAPTER_READ_ABI } from './abi.ts';
 import { ALLOWED_UPSTREAMS, PINS, addressesMatch } from './registry.ts';
 import { BYTE_LIMITS, ReadWireClient } from './wire.ts';

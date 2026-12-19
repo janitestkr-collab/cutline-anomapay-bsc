@@ -4,6 +4,7 @@ import { readFileSync } from 'node:fs';
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type { Hex } from 'viem';
+import { z } from '../../src/read/zod-jitless.ts';
 import { fetchBscLiveState, parseBscPinnedBatchResults } from '../../src/read/bsc.ts';
 import {
   inspectBscReceipt,
@@ -594,6 +595,7 @@ describe('Wire Limits, BSC State, Dynamic Receipt + Galileo, Privacy & CSP (T52â
       'src/read/network.worker.ts',
       'src/read/registry.ts',
       'src/read/wire.ts',
+      'src/read/zod-jitless.ts',
       'src/build/arm.worker.ts',
       'src/build/invariants.ts',
       'src/build/route.ts',
@@ -635,5 +637,113 @@ describe('Wire Limits, BSC State, Dynamic Receipt + Galileo, Privacy & CSP (T52â
 
     const css = readFileSync(resolve(REPO_ROOT, 'src/styles.css'), 'utf8');
     assert.ok(!/\/\*\s*Hallmark/i.test(css), 'Public src/styles.css must not contain internal Hallmark comments');
+  });
+
+  it('T74: Corrupt ProtocolAdapter event wire framing (extra topic, non-empty TransactionExecuted data, trailing ActionExecuted byte) fails with unsupported_structure and 0 Galileo calls', async () => {
+    const extraTopic = (`0x${'ab'.repeat(32)}`) as Hex;
+    const findLog = (
+      receipt: ReturnType<typeof makeSyntheticReceiptFixtures>['receipt'],
+      logIndexHex: string,
+    ): Record<string, unknown> => {
+      const hit = receipt.logs.find((l) => l['logIndex'] === logIndexHex);
+      assert.ok(hit, `Expected synthetic log at ${logIndexHex}`);
+      return hit;
+    };
+    const cases = [
+      {
+        name: 'txExecutedExtraTopic',
+        mutate: (receipt: ReturnType<typeof makeSyntheticReceiptFixtures>['receipt']) => {
+          const txLog = findLog(receipt, '0x157');
+          const topics = txLog['topics'] as string[];
+          topics.push(extraTopic);
+        },
+      },
+      {
+        name: 'txExecutedNonEmptyData',
+        mutate: (receipt: ReturnType<typeof makeSyntheticReceiptFixtures>['receipt']) => {
+          const txLog = findLog(receipt, '0x157');
+          txLog['data'] = '0x01';
+        },
+      },
+      {
+        name: 'actionExecutedExtraTopic',
+        mutate: (receipt: ReturnType<typeof makeSyntheticReceiptFixtures>['receipt']) => {
+          const actLog = findLog(receipt, '0x155');
+          const topics = actLog['topics'] as string[];
+          topics.push(extraTopic);
+        },
+      },
+      {
+        name: 'actionExecutedTrailingByte',
+        mutate: (receipt: ReturnType<typeof makeSyntheticReceiptFixtures>['receipt']) => {
+          const actLog = findLog(receipt, '0x155');
+          actLog['data'] = `${String(actLog['data'])}00`;
+        },
+      },
+    ] as const;
+
+    for (const tc of cases) {
+      const fix = makeSyntheticReceiptFixtures();
+      tc.mutate(fix.receipt);
+
+      let galileoCalls = 0;
+      let postHeaderCalls = 0;
+      const wire = new ReadWireClient(async (url, init) => {
+        if (url.includes('galileo')) {
+          galileoCalls++;
+          return jsonRes(url.endsWith('/health') ? fix.galileoHealth : fix.galileoNullifiers);
+        }
+        const req = JSON.parse(String(init?.body)) as Array<{ id: number }>;
+        if (req[0]!.id === 201) {
+          return jsonRes([
+            { jsonrpc: '2.0', id: 201, result: '0x38' },
+            { jsonrpc: '2.0', id: 202, result: fix.receipt },
+          ]);
+        }
+        if (req[0]!.id === 204) {
+          postHeaderCalls++;
+        }
+        return jsonRes([{ jsonrpc: '2.0', id: req[0]!.id, result: fix.block }]);
+      });
+
+      const out = await inspectBscReceipt(wire, PINS.exampleReceiptTxHash, { disableFallback: true });
+      assert.equal(out.status, 'unsupported_structure', `${tc.name}: expected unsupported_structure`);
+      assert.equal(galileoCalls, 0, `${tc.name}: expected 0 Galileo calls`);
+      assert.equal(postHeaderCalls, 0, `${tc.name}: expected 0 post-header calls`);
+    }
+  });
+
+  it('T76: Zod v4 runs in jitless mode before first schema creation in main, network.worker, and arm.worker while keeping strict CSP unchanged', () => {
+    assert.equal(z.config().jitless, true, 'Zod global config must enable jitless mode');
+
+    // All three entry points must evaluate zod-jitless.ts as their very first import
+    const entryFiles = [
+      { rel: 'src/main.ts', pattern: /^import ['"]\.\/read\/zod-jitless\.ts['"];/m },
+      { rel: 'src/read/network.worker.ts', pattern: /^import \{ z \} from ['"]\.\/zod-jitless\.ts['"];/m },
+      { rel: 'src/build/arm.worker.ts', pattern: /^import \{ z \} from ['"]\.\.\/read\/zod-jitless\.ts['"];/m },
+    ] as const;
+    for (const entry of entryFiles) {
+      const content = readFileSync(resolve(REPO_ROOT, entry.rel), 'utf8');
+      const firstImport = content.match(/^import .*$/m)?.[0] ?? '';
+      assert.match(firstImport, entry.pattern, `${entry.rel} must import zod-jitless.ts first`);
+    }
+
+    // No src/ file outside zod-jitless.ts may import directly from 'zod'
+    const otherSrcFiles = [
+      'src/read/registry.ts',
+      'src/read/bsc.ts',
+      'src/read/history.ts',
+      'src/read/network.worker.ts',
+      'src/build/arm.worker.ts',
+      'src/main.ts',
+    ];
+    for (const rel of otherSrcFiles) {
+      const content = readFileSync(resolve(REPO_ROOT, rel), 'utf8');
+      assert.doesNotMatch(content, /from ['"]zod['"]/, `${rel} must import z via zod-jitless.ts`);
+    }
+
+    // Strict CSP in public/_headers must remain free of unsafe-eval
+    const headersText = readFileSync(resolve(REPO_ROOT, 'public/_headers'), 'utf8');
+    assert.ok(!headersText.includes('unsafe-eval') || !/'unsafe-eval'/.test(headersText), 'CSP must never allow unsafe-eval');
   });
 });

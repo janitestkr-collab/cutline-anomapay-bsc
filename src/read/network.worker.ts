@@ -9,7 +9,7 @@
  * - Never exposes raw txData, quoteId, keys, witnesses, or payloads to the main thread.
  */
 
-import { z } from 'zod';
+import { z } from './zod-jitless.ts';
 import {
   ALLOWED_UPSTREAMS,
   IntentSchema,

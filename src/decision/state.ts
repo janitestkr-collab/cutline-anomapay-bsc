@@ -387,6 +387,35 @@ export function getVerifiedJoinedProviders(snapshot: CompareSnapshot): ProviderI
   return out;
 }
 
+/**
+ * Effective per-provider availability status after strict quote/build join verification (§2.2, T44).
+ * Ensures any route failing binding verification (outputM, bindingToken, callDigest, generation)
+ * reports an explicit exclusion reason rather than a stale quote-phase "verified" status.
+ */
+export function getEffectiveProviderStatus(
+  snapshot: CompareSnapshot,
+  provider: ProviderId,
+): ProviderAvailabilitySummary {
+  const status = snapshot.providerStatuses[provider];
+  const q = snapshot.quotes[provider];
+  const b = snapshot.builds[provider];
+  if (q && b && !bindingsMatch(q, b, snapshot.generation, snapshot.asset, provider)) {
+    return {
+      status: 'rejected',
+      code: 'binding_mismatch',
+      detail: 'Local build verification mismatch',
+    };
+  }
+  if (status.status === 'verified' && (!q || !b)) {
+    return {
+      status: 'unavailable',
+      code: snapshot.buildReceived ? 'local_preview_unavailable' : 'building_locally',
+      detail: snapshot.buildReceived ? 'Local preview unavailable' : 'Building locally in browser',
+    };
+  }
+  return status;
+}
+
 export interface ProviderTimingDetail {
   readonly quoteRemainingMs: number;
   readonly permit2RemainingMs: number | null;
@@ -1307,13 +1336,24 @@ export function applyOnlineTransition(state: CutlineState): CutlineState {
 // --- Independent Receipt Inspector Transitions (never overwrite swap comparison) ---
 
 export function setInspectorInputText(state: CutlineState, rawText: string): CutlineState {
+  if (rawText === state.inspector.inputText) {
+    return state;
+  }
+  const shouldBumpRequestId =
+    state.inspector.phase === 'checking' ||
+    state.inspector.phase === 'done' ||
+    state.inspector.record !== null;
   return {
     ...state,
     inspector: {
       ...state.inspector,
+      requestId: shouldBumpRequestId
+        ? state.inspector.requestId + 1
+        : state.inspector.requestId,
       inputText: rawText,
+      phase: 'idle',
+      record: null,
       validationError: null,
-      ...(state.inspector.phase === 'invalid' ? { phase: 'idle' as const } : {}),
     },
   };
 }
@@ -1330,6 +1370,7 @@ export function startInspectorCheck(state: CutlineState):
         inspector: {
           ...state.inspector,
           phase: 'invalid',
+          record: null,
           validationError: parsed.detail,
         },
       },
@@ -1346,6 +1387,7 @@ export function startInspectorCheck(state: CutlineState):
         ...state.inspector,
         requestId: nextReqId,
         phase: 'checking',
+        record: null,
         validationError: null,
       },
     },
@@ -1493,7 +1535,7 @@ export function deriveCompareView(
   }
 
   // Single provider mode (T08, T09, T10): distinguish config-only vs temporarily missing vs rejected
-  const otherStatus = state.snapshot.providerStatuses[otherProvider];
+  const otherStatus = getEffectiveProviderStatus(state.snapshot, otherProvider);
   let singleProviderTitle: string;
   let unavailableReason: string;
   const activeName = activeProvider === 'bebop' ? 'Bebop' : 'Fynd';
@@ -1584,14 +1626,21 @@ export function buildPublicSummaryCopyText(
       : state.statusMessage || phase;
   lines.push(`Status: ${statusLabel}`);
 
+  const verifiedSet = new Set<ProviderId>(getVerifiedJoinedProviders(snapshot));
   for (const p of ['fynd', 'bebop'] as const) {
-    const q = snapshot.quotes[p];
-    const b = snapshot.builds[p];
-    if (!q || !b) continue;
     const name = p === 'bebop' ? 'Bebop' : 'Fynd';
-    lines.push(
-      `${name}: quote=${formatUnitsExact(q.buyAmount)} ${q.buySymbol} (${q.buyAmount.toString()} atomic) | wrap/min=${formatUnitsExact(b.outputM)} ${q.buySymbol} (${b.outputM.toString()} atomic) | expires=${formatUtcDateTime(q.expirySec)} | scope=${q.verificationScope}`,
-    );
+    if (verifiedSet.has(p)) {
+      const q = snapshot.quotes[p]!;
+      const b = snapshot.builds[p]!;
+      lines.push(
+        `${name}: quote=${formatUnitsExact(q.buyAmount)} ${q.buySymbol} (${q.buyAmount.toString()} atomic) | wrap/min=${formatUnitsExact(b.outputM)} ${q.buySymbol} (${b.outputM.toString()} atomic) | expires=${formatUtcDateTime(q.expirySec)} | scope=${q.verificationScope}`,
+      );
+    } else {
+      const eff = getEffectiveProviderStatus(snapshot, p);
+      if (eff.status === 'rejected' && eff.code === 'binding_mismatch') {
+        lines.push(`${name}: excluded (${eff.detail})`);
+      }
+    }
   }
 
   return lines.join('\n');

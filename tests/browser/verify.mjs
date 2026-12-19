@@ -327,6 +327,8 @@ async function main() {
 
     const consoleErrors = [];
     const pageErrors = [];
+    const workerCspViolations = [];
+    const cspInstrumentedWorkers = new Set();
     const mainThreadExternalRequests = [];
     const wasmResponses = [];
     let recordingSwitchRequests = false;
@@ -337,8 +339,17 @@ async function main() {
     const mainSessionId = undefined;
 
     cdp.on('Runtime.consoleAPICalled', (p) => {
+      const joined = p.args.map((a) => a.value ?? a.description ?? '').join(' ');
+      if (joined.startsWith('__CUTLINE_CSP_VIOLATION__')) {
+        try {
+          workerCspViolations.push(JSON.parse(joined.slice('__CUTLINE_CSP_VIOLATION__'.length)));
+        } catch {
+          workerCspViolations.push({ raw: joined });
+        }
+        return;
+      }
       if (p.type === 'error') {
-        consoleErrors.push(p.args.map((a) => a.value ?? a.description ?? '').join(' '));
+        consoleErrors.push(joined);
       }
     });
     cdp.on('Runtime.exceptionThrown', (p) => {
@@ -388,6 +399,31 @@ async function main() {
         await cdp.send('Network.enable', {}, p.sessionId);
         await cdp.send('Runtime.enable', {}, p.sessionId);
         await cdp.send('Log.enable', {}, p.sessionId);
+        const targetUrl = p.targetInfo?.url || '';
+        if (p.targetInfo?.type === 'worker' || targetUrl.includes('worker.js')) {
+          await cdp.send(
+            'Runtime.evaluate',
+            {
+              expression: `(() => {
+                self.addEventListener('securitypolicyviolation', (e) => {
+                  console.warn('__CUTLINE_CSP_VIOLATION__' + JSON.stringify({
+                    context: self.location ? self.location.pathname : 'worker',
+                    violatedDirective: e.violatedDirective,
+                    effectiveDirective: e.effectiveDirective,
+                    blockedURI: e.blockedURI,
+                    sourceFile: e.sourceFile,
+                    lineNumber: e.lineNumber,
+                    disposition: e.disposition,
+                  }));
+                });
+              })()`,
+            },
+            p.sessionId,
+          );
+          if (targetUrl) {
+            cspInstrumentedWorkers.add(targetUrl);
+          }
+        }
       } catch {
         // ignore short-lived workers
       } finally {
@@ -403,6 +439,42 @@ async function main() {
     await cdp.send('Runtime.enable');
     await cdp.send('Network.enable');
     await cdp.send('Log.enable');
+    await cdp.send('Page.addScriptToEvaluateOnNewDocument', {
+      source: `(() => {
+        window.__cspViolations = [];
+        document.addEventListener('securitypolicyviolation', (e) => {
+          window.__cspViolations.push({
+            context: 'document',
+            violatedDirective: e.violatedDirective,
+            effectiveDirective: e.effectiveDirective,
+            blockedURI: e.blockedURI,
+            sourceFile: e.sourceFile,
+            lineNumber: e.lineNumber,
+            disposition: e.disposition,
+          });
+        });
+        window.__switchLayoutShifts = [];
+        window.__recordSwitchShifts = false;
+        if (typeof PerformanceObserver === 'function') {
+          try {
+            const obs = new PerformanceObserver((list) => {
+              if (!window.__recordSwitchShifts) return;
+              for (const entry of list.getEntries()) {
+                if (entry.value > 0) {
+                  window.__switchLayoutShifts.push({
+                    value: entry.value,
+                    hadRecentInput: Boolean(entry.hadRecentInput),
+                  });
+                }
+              }
+            });
+            obs.observe({ type: 'layout-shift', buffered: false });
+          } catch {
+            // ignore unsupported observer
+          }
+        }
+      })()`,
+    });
     await cdp.send('Target.setAutoAttach', {
       autoAttach: true,
       waitForDebuggerOnStart: true,
@@ -495,23 +567,73 @@ async function main() {
 
     await saveShot(cdp, '01-desktop-1440-initial.png');
 
-    // 2. Zero-network switch (Fynd -> Bebop) + <500ms latency + 0px CLS + zero tick DOM rebuilds / aria-live spam (L03, L08, T60)
+    // 2. Zero-network switch (Fynd -> Bebop) + <500ms latency + 0px x/y CLS + zero tick DOM rebuilds / aria-live spam (L03, L08, T60)
     let switchLatencyMs = null;
     let switchClsPx = null;
+    let switchMaxShiftX = null;
+    let switchMaxShiftY = null;
+    let switchLayoutShiftScore = 0;
     let switchedSnap = null;
     if (initial.state === 'dual') {
-      const ledgerTopBefore = await evalJs(`Math.round(document.getElementById('ledger-section').getBoundingClientRect().top)`);
+      const readLayoutRects = `(() => {
+        const pick = (sel) => {
+          const el = document.querySelector(sel);
+          if (!el) return null;
+          const r = el.getBoundingClientRect();
+          return { x: r.x, y: r.y, w: r.width, h: r.height };
+        };
+        return {
+          heroProvider: pick('#hero-provider'),
+          heroPair: pick('#hero-pair'),
+          wrapFigure: pick('#wrap-figure'),
+          ctaRow: pick('.cta-row'),
+          primaryCta: pick('#primary-cta'),
+          ledgerSection: pick('#ledger-section'),
+          approvalNum: pick('#ledger-approval-num'),
+          approvalUnit: pick('#ledger-approval-unit'),
+          wrapNum: pick('#ledger-wrap-num'),
+          wrapUnit: pick('#ledger-wrap-unit'),
+          sameLabel: pick('#ledger-same-label'),
+        };
+      })()`;
+      const rectsBefore = await evalJs(readLayoutRects);
+      await evalJs(`(() => { window.__switchLayoutShifts = []; window.__recordSwitchShifts = true; })()`);
       recordingSwitchRequests = true;
       const t0 = Date.now();
       await evalJs(`document.getElementById('primary-cta').click()`);
       switchedSnap = await waitForActiveState(evalJs, 3_000);
       switchLatencyMs = Date.now() - t0;
       recordingSwitchRequests = false;
-      const ledgerTopAfter = await evalJs(`Math.round(document.getElementById('ledger-section').getBoundingClientRect().top)`);
-      switchClsPx = Math.abs(ledgerTopAfter - ledgerTopBefore);
+      await new Promise((r) => setTimeout(r, 80));
+      const rectsAfter = await evalJs(readLayoutRects);
+      const shiftEntries = await evalJs(`(() => {
+        window.__recordSwitchShifts = false;
+        return window.__switchLayoutShifts || [];
+      })()`);
 
-      if (switchClsPx > 0) {
-        throw new Error(`Expected 0px vertical CLS on route switch, got ${switchClsPx}px (${ledgerTopBefore} -> ${ledgerTopAfter})`);
+      switchClsPx = Math.round(Math.abs(rectsAfter.ledgerSection.y - rectsBefore.ledgerSection.y));
+      switchMaxShiftX = 0;
+      switchMaxShiftY = 0;
+      const shiftedKeys = [];
+      for (const key of Object.keys(rectsBefore)) {
+        const b = rectsBefore[key];
+        const a = rectsAfter[key];
+        if (!b || !a) continue;
+        const dx = Math.abs(a.x - b.x);
+        const dy = Math.abs(a.y - b.y);
+        switchMaxShiftX = Math.max(switchMaxShiftX, dx);
+        switchMaxShiftY = Math.max(switchMaxShiftY, dy);
+        if (dx > 0.5 || dy > 0.5) {
+          shiftedKeys.push({ key, dx: Number(dx.toFixed(2)), dy: Number(dy.toFixed(2)), before: b, after: a });
+        }
+      }
+      switchLayoutShiftScore = shiftEntries.reduce((sum, e) => sum + (e.value || 0), 0);
+
+      if (shiftedKeys.length > 0) {
+        throw new Error(`Expected 0px x/y layout shift on route switch, got: ${JSON.stringify(shiftedKeys)}`);
+      }
+      if (switchLayoutShiftScore > 0) {
+        throw new Error(`Expected 0 PerformanceObserver layout-shift on route switch, got ${switchLayoutShiftScore}: ${JSON.stringify(shiftEntries)}`);
       }
 
       if (switchRequests.length !== 0) {
@@ -793,6 +915,21 @@ async function main() {
     }
 
     await saveShot(cdp, '05-desktop-1440-inspector-receipt.png', { full: true });
+
+    // Editing #receipt-hash-input to another valid 66-char hash immediately clears the stale receipt verdict (P2-1)
+    const afterReceiptEdit = await evalJs(`(() => {
+      const input = document.getElementById('receipt-hash-input');
+      input.value = '0x' + '1'.repeat(64);
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+      const region = document.getElementById('receipt-result-region');
+      return {
+        hidden: Boolean(region?.hidden),
+        text: region?.textContent?.trim() || '',
+      };
+    })()`);
+    if (!afterReceiptEdit.hidden || afterReceiptEdit.text !== '') {
+      throw new Error(`Editing #receipt-hash-input must immediately clear stale receipt verdict: ${JSON.stringify(afterReceiptEdit)}`);
+    }
 
     // Escape closes Proof Inspector and returns focus to #inspector-toggle
     await cdp.send('Input.dispatchKeyEvent', {
@@ -1100,7 +1237,20 @@ async function main() {
       throw new Error(`Offline/online lifecycle check failed: ${JSON.stringify(offlineCheck)}`);
     }
 
-    // Final invariant checks (L01, 0 errors)
+    // Final invariant checks (L01, 0 errors, 0 CSP violations across document & both workers)
+    const documentCspViolations = await evalJs(`window.__cspViolations || []`);
+    const instrumentedList = [...cspInstrumentedWorkers];
+    const sawNetworkWorkerCsp = instrumentedList.some((u) => u.includes('network.worker.js'));
+    const sawArmWorkerCsp = instrumentedList.some((u) => u.includes('arm.worker.js'));
+    if (!sawNetworkWorkerCsp || !sawArmWorkerCsp) {
+      throw new Error(`CSP listener did not instrument both workers: ${JSON.stringify(instrumentedList)}`);
+    }
+    if (documentCspViolations.length > 0 || workerCspViolations.length > 0) {
+      throw new Error(
+        `CSP securitypolicyviolation detected: document=${JSON.stringify(documentCspViolations)} workers=${JSON.stringify(workerCspViolations)}`,
+      );
+    }
+
     const validWasm = wasmResponses.filter((w) => w.status === 200 && w.mimeType === 'application/wasm');
     if (validWasm.length === 0) {
       throw new Error(`No HTTP 200 application/wasm response observed: ${JSON.stringify(wasmResponses)}`);
@@ -1123,10 +1273,14 @@ async function main() {
           switchedWrap: switchedSnap?.wrapFigure ?? null,
           switchLatencyMs,
           switchClsPx,
+          switchMaxShiftX: switchMaxShiftX !== null ? Number(switchMaxShiftX.toFixed(2)) : null,
+          switchMaxShiftY: switchMaxShiftY !== null ? Number(switchMaxShiftY.toFixed(2)) : null,
+          switchLayoutShiftScore,
           aaplbState: aaplbSnap.state,
           receiptStatus: 'Galileo matched 1/1',
           wasmResponses: validWasm.length,
           mainThreadExternalRequests: 0,
+          cspViolations: { document: 0, workers: 0, instrumentedWorkers: instrumentedList.length },
           viewports: viewportChecks,
           consoleErrors: 0,
           pageErrors: 0,

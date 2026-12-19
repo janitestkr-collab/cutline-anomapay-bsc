@@ -5,6 +5,7 @@
  * and full page lifecycle invalidation (pagehide / BFCache / visibilitychange / offline).
  */
 
+import './read/zod-jitless.ts';
 import {
   applyBuildBatchResult,
   applyCompareError,
@@ -315,17 +316,33 @@ function renderUI(options?: {
   }
 }
 
-function handleCompareNetworkMessage(event: MessageEvent<NetworkWorkerOutMessage>): void {
+export function isCurrentWorkerEvent<T>(
+  spawnGeneration: number,
+  currentGeneration: number,
+  workerInstance: T,
+  activeWorker: T | null,
+): boolean {
+  return spawnGeneration === currentGeneration && activeWorker === workerInstance;
+}
+
+function handleCompareNetworkMessage(
+  event: MessageEvent<NetworkWorkerOutMessage>,
+  spawnGeneration: number,
+  workerInstance: Worker,
+): void {
+  if (!isCurrentWorkerEvent(spawnGeneration, state.generation, workerInstance, compareNetworkWorker)) {
+    return;
+  }
   const msg = event.data;
   if (msg.type === 'receipt_result') {
     return;
   }
-  if (msg.generation !== state.generation) {
+  if (msg.generation !== spawnGeneration || msg.generation !== state.generation) {
     return;
   }
 
   if (msg.type === 'compare_read_ready') {
-    if (compareNetworkWorker) {
+    if (compareNetworkWorker === workerInstance) {
       compareNetworkWorker.terminate();
       compareNetworkWorker = null;
     }
@@ -356,7 +373,7 @@ function handleCompareNetworkMessage(event: MessageEvent<NetworkWorkerOutMessage
           : msg.code === 'unsupported'
             ? 'unsupported'
             : 'unavailable';
-    state = applyCompareError(state, msg.generation, mappedPhase, msg.detail, {
+    state = applyCompareError(state, spawnGeneration, mappedPhase, msg.detail, {
       ...(msg.bsc ? { bsc: msg.bsc } : {}),
       ...(msg.retryAfterSec !== undefined ? { retryAfterSec: msg.retryAfterSec } : {}),
       cooldowns: msg.cooldowns,
@@ -366,16 +383,23 @@ function handleCompareNetworkMessage(event: MessageEvent<NetworkWorkerOutMessage
   }
 }
 
-function handleArmMessage(event: MessageEvent<ArmWorkerOutMessage>): void {
+function handleArmMessage(
+  event: MessageEvent<ArmWorkerOutMessage>,
+  spawnGeneration: number,
+  workerInstance: Worker,
+): void {
+  if (!isCurrentWorkerEvent(spawnGeneration, state.generation, workerInstance, armWorker)) {
+    return;
+  }
   const msg = event.data;
   if (msg.type === 'warmup_ready' || msg.type === 'warmup_failed') {
     return;
   }
-  if (msg.generation !== state.generation) {
+  if (msg.generation !== spawnGeneration || msg.generation !== state.generation) {
     return;
   }
 
-  if (armWorker) {
+  if (armWorker === workerInstance) {
     armWorker.terminate();
     armWorker = null;
   }
@@ -395,7 +419,7 @@ function handleArmMessage(event: MessageEvent<ArmWorkerOutMessage>): void {
 
   if (msg.type === 'build_error') {
     clearGenerationTimeout();
-    state = applyCompareError(state, msg.generation, 'local_preview_unavailable', 'Local preview unavailable');
+    state = applyCompareError(state, spawnGeneration, 'local_preview_unavailable', 'Local preview unavailable');
     renderUI({ announce: 'Local preview unavailable.' });
   }
 }
@@ -435,35 +459,48 @@ function dispatchCompareWorkers(): void {
   clearGenerationTimeout();
   terminateCompareWorkers();
 
-  compareNetworkWorker = new Worker(new URL('./read/network.worker.ts', import.meta.url), {
+  const activeGen = state.generation;
+
+  const netWorker = new Worker(new URL('./read/network.worker.ts', import.meta.url), {
     type: 'module',
     name: 'cutline-network-compare',
   });
-  compareNetworkWorker.addEventListener('message', handleCompareNetworkMessage);
-  compareNetworkWorker.addEventListener('error', () => {
+  compareNetworkWorker = netWorker;
+  netWorker.addEventListener('message', (event: MessageEvent<NetworkWorkerOutMessage>) => {
+    handleCompareNetworkMessage(event, activeGen, netWorker);
+  });
+  netWorker.addEventListener('error', () => {
+    if (!isCurrentWorkerEvent(activeGen, state.generation, netWorker, compareNetworkWorker)) {
+      return;
+    }
     clearGenerationTimeout();
     terminateCompareWorkers();
-    state = applyCompareError(state, state.generation, 'unavailable', 'Could not read BNB Chain.');
+    state = applyCompareError(state, activeGen, 'unavailable', 'Could not read BNB Chain.');
     renderUI({ announce: 'Could not read BNB Chain.' });
   });
 
-  armWorker = new Worker(new URL('./build/arm.worker.ts', import.meta.url), {
+  const buildWorker = new Worker(new URL('./build/arm.worker.ts', import.meta.url), {
     type: 'module',
     name: 'cutline-arm',
   });
-  armWorker.addEventListener('message', handleArmMessage);
-  armWorker.addEventListener('error', () => {
+  armWorker = buildWorker;
+  buildWorker.addEventListener('message', (event: MessageEvent<ArmWorkerOutMessage>) => {
+    handleArmMessage(event, activeGen, buildWorker);
+  });
+  buildWorker.addEventListener('error', () => {
+    if (!isCurrentWorkerEvent(activeGen, state.generation, buildWorker, armWorker)) {
+      return;
+    }
     clearGenerationTimeout();
-    if (armWorker) {
+    if (armWorker === buildWorker) {
       armWorker.terminate();
       armWorker = null;
     }
-    state = applyCompareError(state, state.generation, 'local_preview_unavailable', 'Local preview unavailable');
+    state = applyCompareError(state, activeGen, 'local_preview_unavailable', 'Local preview unavailable');
     renderUI({ announce: 'Local preview unavailable.' });
   });
-  armWorker.postMessage({ type: 'warmup' });
+  buildWorker.postMessage({ type: 'warmup' });
 
-  const activeGen = state.generation;
   generationTimeoutId = window.setTimeout(() => {
     generationTimeoutId = null;
     if (state.generation !== activeGen) return;
@@ -480,8 +517,8 @@ function dispatchCompareWorkers(): void {
   }, GENERATION_TIMEOUT_MS);
 
   const channel = new MessageChannel();
-  armWorker.postMessage({ type: 'attach_channel', generation: activeGen }, [channel.port2]);
-  compareNetworkWorker.postMessage(
+  buildWorker.postMessage({ type: 'attach_channel', generation: activeGen }, [channel.port2]);
+  netWorker.postMessage(
     {
       type: 'start_compare',
       generation: activeGen,
@@ -542,8 +579,13 @@ export function runChangeIntent(nextIntent: Intent): void {
 export function runUndo(): void {
   const wallNowMs = Date.now();
   const monoNowMs = getCommonMonoMs();
+  const prevGeneration = state.generation;
   const res = undoLastIntent(state, wallNowMs, monoNowMs);
   state = res.state;
+  if (state.generation !== prevGeneration) {
+    clearGenerationTimeout();
+    terminateCompareWorkers();
+  }
   const view = deriveCompareView(state, wallNowMs, monoNowMs);
   const ann = res.needsRefresh
     ? `Restored ${state.intent.preset} USDT to ${state.intent.asset}. Refreshing quotes.`
@@ -593,19 +635,26 @@ export function runInspectReceipt(txHashText: string): void {
   }
 
   terminateInspectorWorker();
-  inspectorNetworkWorker = new Worker(new URL('./read/network.worker.ts', import.meta.url), {
+  const recWorker = new Worker(new URL('./read/network.worker.ts', import.meta.url), {
     type: 'module',
     name: 'cutline-network-inspector',
   });
+  inspectorNetworkWorker = recWorker;
   const reqId = started.requestId;
-  inspectorNetworkWorker.addEventListener('message', (event: MessageEvent<NetworkWorkerOutMessage>) => {
+  recWorker.addEventListener('message', (event: MessageEvent<NetworkWorkerOutMessage>) => {
+    if (!isCurrentWorkerEvent(reqId, state.inspector.requestId, recWorker, inspectorNetworkWorker)) {
+      return;
+    }
     const msg = event.data;
-    if (msg.type !== 'receipt_result') return;
+    if (msg.type !== 'receipt_result' || msg.requestId !== reqId) return;
     terminateInspectorWorker();
     state = applyInspectorResult(state, msg.requestId, msg.record, msg.cooldowns, Date.now());
     renderUI({ announce: `Receipt check: ${msg.record.label}.` });
   });
-  inspectorNetworkWorker.addEventListener('error', () => {
+  recWorker.addEventListener('error', () => {
+    if (!isCurrentWorkerEvent(reqId, state.inspector.requestId, recWorker, inspectorNetworkWorker)) {
+      return;
+    }
     terminateInspectorWorker();
     state = applyInspectorResult(
       state,
@@ -628,7 +677,8 @@ export function runInspectReceipt(txHashText: string): void {
 
   inspectorTimeoutId = window.setTimeout(() => {
     inspectorTimeoutId = null;
-    if (state.inspector.requestId !== reqId || state.inspector.phase !== 'checking') return;
+    if (!isCurrentWorkerEvent(reqId, state.inspector.requestId, recWorker, inspectorNetworkWorker)) return;
+    if (state.inspector.phase !== 'checking') return;
     terminateInspectorWorker();
     state = applyInspectorResult(
       state,
@@ -649,7 +699,7 @@ export function runInspectReceipt(txHashText: string): void {
     renderUI({ announce: 'Receipt lookup timed out.' });
   }, INSPECTOR_TIMEOUT_MS);
 
-  inspectorNetworkWorker.postMessage({
+  recWorker.postMessage({
     type: 'inspect_receipt',
     requestId: reqId,
     txHash: started.txHash,
@@ -825,12 +875,20 @@ function mountDom(): boolean {
         runRefresh({ resetWasmRetry: true });
       },
       onReceiptInput: (value) => {
+        const prevReqId = state.inspector.requestId;
         state = setInspectorInputText(state, value);
+        if (state.inspector.requestId !== prevReqId) {
+          terminateInspectorWorker();
+        }
         renderUI();
       },
       onUseExample: (exampleHash) => {
         // Fill ONLY — zero external requests (§2.3 #1, T54)
+        const prevReqId = state.inspector.requestId;
         state = setInspectorInputText(state, exampleHash);
+        if (state.inspector.requestId !== prevReqId) {
+          terminateInspectorWorker();
+        }
         renderUI();
       },
       onCheckReceipt: (value) => {

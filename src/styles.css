@@ -285,6 +285,8 @@ input {
 
 .route-provider {
   color: var(--ink);
+  display: inline-block;
+  min-width: 6ch;
 }
 
 .route-notice {
@@ -340,6 +342,7 @@ input {
 
 .cta-row {
   margin-top: var(--space-0);
+  min-width: 256px;
   display: flex;
   align-items: center;
   justify-content: flex-end;
@@ -422,6 +425,7 @@ input {
 .primary-cta {
   appearance: none;
   min-height: 52px;
+  min-width: 176px;
   padding: var(--space-0) var(--space-lg);
   border: 0;
   border-radius: var(--radius-md);
@@ -581,6 +585,18 @@ input {
   color: var(--ink);
   white-space: nowrap;
   font-variant-numeric: tabular-nums;
+}
+
+.ledger-amount-num {
+  display: inline-block;
+  min-width: 9.5ch;
+  text-align: right;
+}
+
+.ledger-amount-unit {
+  display: inline-block;
+  min-width: 5.5ch;
+  text-align: left;
 }
 
 .ledger-bridge {
@@ -1271,8 +1287,14 @@ input {
   }
   .cta-row {
     margin-top: var(--space-md);
+    min-width: 0;
     justify-content: flex-start;
     flex-wrap: wrap;
+  }
+  .ledger-amount-num,
+  .ledger-amount-unit {
+    min-width: 0;
+    text-align: left;
   }
   .ledger-amount-row {
     grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
@@ -1423,6 +1445,7 @@ input {
     gap: var(--space-xs);
   }
   .primary-cta {
+    min-width: 0;
     width: 100%;
     order: 1;
   }
