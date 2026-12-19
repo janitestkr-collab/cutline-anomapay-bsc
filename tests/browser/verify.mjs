@@ -489,6 +489,9 @@ async function main() {
     if (craftCheck.scopeCount !== 2) {
       throw new Error(`Expected 2-sentence Scope footer, got ${craftCheck.scopeCount}`);
     }
+    if (initial.offchainQuote.includes('UTC') && !initial.offchainQuote.includes('USD ref ')) {
+      throw new Error(`Expected "USD ref HH:MM:SS UTC" in off-chain quote line, got: ${initial.offchainQuote}`);
+    }
 
     await saveShot(cdp, '01-desktop-1440-initial.png');
 
@@ -560,8 +563,35 @@ async function main() {
       inp.click();
     })()`);
     const aaplbSnap = await waitForActiveState(evalJs, 25_000);
+    await new Promise((r) => setTimeout(r, 220));
     if (!aaplbSnap.pair.includes('AAPLB')) {
       throw new Error(`Expected AAPLB pair after switch, got: ${aaplbSnap.pair}`);
+    }
+    const aaplbUndoStyle = await evalJs(`(() => {
+      const cta = document.getElementById('primary-cta');
+      const undo = document.getElementById('undo-btn');
+      const uStyle = getComputedStyle(undo);
+      const uRect = undo.getBoundingClientRect();
+      return {
+        ctaHidden: Boolean(cta?.hidden),
+        undoHidden: Boolean(undo?.hidden),
+        undoText: undo?.textContent?.trim() || '',
+        undoVariant: undo?.dataset?.variant || '',
+        undoBg: uStyle.backgroundColor,
+        undoBorderStyle: uStyle.borderTopStyle,
+        undoHeight: Math.round(uRect.height),
+      };
+    })()`);
+    if (
+      !aaplbUndoStyle.ctaHidden ||
+      aaplbUndoStyle.undoHidden ||
+      aaplbUndoStyle.undoVariant !== 'secondary' ||
+      aaplbUndoStyle.undoBg !== 'rgb(244, 242, 240)' ||
+      aaplbUndoStyle.undoBorderStyle !== 'solid' ||
+      aaplbUndoStyle.undoHeight < 44 ||
+      !aaplbUndoStyle.undoText.includes('Undo asset change')
+    ) {
+      throw new Error(`Single-provider AAPLB Undo must use neutral #f4f2f0 secondary style with lime CTA hidden: ${JSON.stringify(aaplbUndoStyle)}`);
     }
     await saveShot(cdp, '03-desktop-1440-aaplb.png');
 
@@ -592,6 +622,17 @@ async function main() {
       const h2Count = bundle.querySelectorAll('h2').length;
       const inlineStyled = bundle.querySelectorAll('[style]').length;
       const segBtns = [...bundle.querySelectorAll('.inspector-seg-btn')];
+      const headerExpiry = document.getElementById('offchain-expiry-text')?.textContent?.trim() || '';
+      const activeMatch = text.match(/Active \\((\\d+)s remaining\\)/);
+      const inspectorRemSec = activeMatch ? Number(activeMatch[1]) : null;
+      const permit2Match = headerExpiry.match(/Permit2 (\\d+)s/);
+      let headerRemSec = null;
+      if (permit2Match) {
+        headerRemSec = Number(permit2Match[1]);
+      } else {
+        const secNums = [...headerExpiry.matchAll(/(\\d+)s/g)].map((m) => Number(m[1]));
+        headerRemSec = secNums.length ? Math.min(...secNums) : null;
+      }
       return {
         open: !panel.hidden,
         expanded: document.getElementById('inspector-toggle')?.getAttribute('aria-expanded'),
@@ -601,6 +642,9 @@ async function main() {
         hasCu2: text.includes('CU2'),
         hasCu3: text.includes('CU3'),
         hasPermit2: text.includes('Permit2'),
+        hasMinBuyNote: text.includes(
+          'ARM binds static wrap to minBuyAmount; any fill above minBuyAmount depends on opaque router settlement (not verified).',
+        ),
         hasCopyBtn: Boolean(document.getElementById('copy-summary-btn')),
         hasRawTxLeak: text.includes('quoteId') || text.includes('txData'),
         minChipH,
@@ -608,6 +652,9 @@ async function main() {
         inlineStyled,
         segBtnCount: segBtns.length,
         hasDateStamp: /\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2} UTC/.test(text),
+        headerExpiry,
+        headerRemSec,
+        inspectorRemSec,
       };
     })()`);
     if (
@@ -619,12 +666,15 @@ async function main() {
       !tab1Check.hasCu2 ||
       !tab1Check.hasCu3 ||
       !tab1Check.hasPermit2 ||
+      !tab1Check.hasMinBuyNote ||
       !tab1Check.hasCopyBtn ||
       tab1Check.hasRawTxLeak ||
       tab1Check.minChipH < 44 ||
       tab1Check.h2Count < 3 ||
       tab1Check.inlineStyled > 0 ||
-      !tab1Check.hasDateStamp
+      !tab1Check.hasDateStamp ||
+      tab1Check.headerRemSec === null ||
+      tab1Check.headerRemSec !== tab1Check.inspectorRemSec
     ) {
       throw new Error(`Proof Inspector Tab 1 check failed: ${JSON.stringify(tab1Check)}`);
     }
@@ -671,21 +721,26 @@ async function main() {
     });
     await new Promise((r) => setTimeout(r, 120));
 
-    const tab2Focus = await evalJs(`(() => ({
-      activeId: document.activeElement?.id || '',
-      tab2Selected: document.getElementById('tab-receipt')?.getAttribute('aria-selected'),
-      panel1Hidden: Boolean(document.getElementById('panel-bundle')?.hidden),
-      panel2Hidden: Boolean(document.getElementById('panel-receipt')?.hidden),
-      hasPaState: (document.getElementById('panel-receipt')?.textContent || '').includes('ProtocolAdapter'),
-    }))()`);
+    const tab2Focus = await evalJs(`(() => {
+      const panelText = document.getElementById('panel-receipt')?.textContent || '';
+      return {
+        activeId: document.activeElement?.id || '',
+        tab2Selected: document.getElementById('tab-receipt')?.getAttribute('aria-selected'),
+        panel1Hidden: Boolean(document.getElementById('panel-bundle')?.hidden),
+        panel2Hidden: Boolean(document.getElementById('panel-receipt')?.hidden),
+        hasPaState: panelText.includes('ProtocolAdapter'),
+        hasProxyLabels: /PA \\d+ B \\(proxy\\), ERC20Forwarder \\d+ B \\(proxy\\)/.test(panelText),
+      };
+    })()`);
     if (
       tab2Focus.activeId !== 'tab-receipt' ||
       tab2Focus.tab2Selected !== 'true' ||
       !tab2Focus.panel1Hidden ||
       tab2Focus.panel2Hidden ||
-      !tab2Focus.hasPaState
+      !tab2Focus.hasPaState ||
+      !tab2Focus.hasProxyLabels
     ) {
-      throw new Error(`Keyboard ArrowRight tab navigation failed: ${JSON.stringify(tab2Focus)}`);
+      throw new Error(`Keyboard ArrowRight tab navigation / Tab 2 proxy check failed: ${JSON.stringify(tab2Focus)}`);
     }
 
     // Use example fills input ONLY with 0 outbound requests (T54)
@@ -764,6 +819,10 @@ async function main() {
     if (!afterEscape.panelHidden || afterEscape.expanded !== 'false' || afterEscape.activeId !== 'inspector-toggle') {
       throw new Error(`Escape failed to close Proof Inspector & restore focus: ${JSON.stringify(afterEscape)}`);
     }
+
+    // Clear keyboard focus ring before resting-state responsive captures
+    await evalJs(`document.getElementById('inspector-toggle')?.blur()`);
+    await new Promise((r) => setTimeout(r, 80));
 
     // 5. Responsive viewports: 1366x768, 390x844, 360x800, 200% zoom (720x450 dpr=2) (T60)
     const viewportChecks = [];
@@ -851,6 +910,81 @@ async function main() {
 
       await saveShot(cdp, vp.shot, { full: vp.full });
     }
+
+    // 5b. Expanded mobile 390x844 Proof Inspector Tab 1 QA capture (0px overflow, >=44px targets)
+    await cdp.send('Emulation.setDeviceMetricsOverride', {
+      width: 390,
+      height: 844,
+      deviceScaleFactor: 1,
+      mobile: true,
+    });
+    await evalJs(`(() => {
+      const toggle = document.getElementById('inspector-toggle');
+      if (toggle.getAttribute('aria-expanded') !== 'true') {
+        toggle.click();
+      }
+      document.getElementById('tab-bundle').click();
+      document.activeElement?.blur();
+    })()`);
+    await new Promise((r) => setTimeout(r, 180));
+
+    const mobileInspectorCheck = await evalJs(`(() => {
+      const panel = document.getElementById('inspector-panel');
+      const bundle = document.getElementById('panel-bundle');
+      const targets = [
+        ...bundle.querySelectorAll('.hex-chip, .inspector-seg-btn, #copy-summary-btn'),
+        document.getElementById('inspector-toggle'),
+        document.getElementById('tab-bundle'),
+        document.getElementById('tab-receipt'),
+      ].filter(Boolean);
+      let minW = Infinity;
+      let minH = Infinity;
+      for (const t of targets) {
+        const r = t.getBoundingClientRect();
+        if (r.width > 0 && r.height > 0) {
+          minW = Math.min(minW, r.width);
+          minH = Math.min(minH, r.height);
+        }
+      }
+      const tableWrap = bundle.querySelector('.inspector-table-wrap');
+      const tableOverflowPx = tableWrap ? Math.max(0, tableWrap.scrollWidth - tableWrap.clientWidth) : 0;
+      const text = bundle?.textContent || '';
+      return {
+        open: !panel.hidden,
+        bundleVisible: !bundle.hidden,
+        overflowPx: Math.max(0, document.documentElement.scrollWidth - window.innerWidth),
+        tableOverflowPx,
+        scrollH: document.documentElement.scrollHeight,
+        minTargetW: Math.round(minW),
+        minTargetH: Math.round(minH),
+        hasMinBuyNote: text.includes('ARM binds static wrap to minBuyAmount'),
+      };
+    })()`);
+    viewportChecks.push({ viewport: '390x844@1x-inspector-tab1', ...mobileInspectorCheck });
+
+    if (
+      !mobileInspectorCheck.open ||
+      !mobileInspectorCheck.bundleVisible ||
+      mobileInspectorCheck.overflowPx > 0 ||
+      mobileInspectorCheck.tableOverflowPx > 0 ||
+      mobileInspectorCheck.minTargetH < 44 ||
+      mobileInspectorCheck.minTargetW < 44 ||
+      !mobileInspectorCheck.hasMinBuyNote
+    ) {
+      throw new Error(`Expanded mobile 390x844 Tab 1 check failed: ${JSON.stringify(mobileInspectorCheck)}`);
+    }
+
+    await saveShot(cdp, '10-mobile-390-inspector.png', { full: true });
+
+    // Close Proof Inspector cleanly before reduced-motion & lifecycle checks
+    await evalJs(`(() => {
+      const toggle = document.getElementById('inspector-toggle');
+      if (toggle.getAttribute('aria-expanded') === 'true') {
+        toggle.click();
+      }
+      toggle.blur();
+    })()`);
+    await new Promise((r) => setTimeout(r, 120));
 
     // 6. Reduced motion verification (T60)
     await cdp.send('Emulation.setDeviceMetricsOverride', {

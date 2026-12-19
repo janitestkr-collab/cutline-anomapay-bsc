@@ -29,7 +29,7 @@ import {
   type CutlineState,
   type DerivedCompareView,
 } from './decision/state.ts';
-import { formatDistinctPair, formatTokenDisplay, formatUsdEquivalent } from './decision/units.ts';
+import { formatTokenDisplay } from './decision/units.ts';
 import {
   DEFAULT_INTENT,
   type AssetId,
@@ -40,7 +40,7 @@ import {
 import { GENERATION_TIMEOUT_MS, INSPECTOR_TIMEOUT_MS } from './read/wire.ts';
 import type { NetworkWorkerOutMessage } from './read/network.worker.ts';
 import type { ArmWorkerOutMessage } from './build/arm.worker.ts';
-import { SplitLedgerController } from './ui/ledger.ts';
+import { formatHeroReasonText, SplitLedgerController } from './ui/ledger.ts';
 import { ProofInspectorController } from './ui/trace.ts';
 
 let state: CutlineState = createInitialState(DEFAULT_INTENT);
@@ -132,95 +132,6 @@ function terminateAllWorkers(): void {
   terminateInspectorWorker();
 }
 
-function stripTrailingPeriod(text: string): string {
-  return text.endsWith('.') ? text.slice(0, -1) : text;
-}
-
-function buildReasonText(currentState: CutlineState, view: DerivedCompareView): string {
-  if (view.mode === 'dual' && view.comparison) {
-    if (view.baselineLine && currentState.baselineProvider && view.activeBuild && view.activeQuote) {
-      const baseBuild = currentState.snapshot.builds[currentState.baselineProvider];
-      const baseQuote = currentState.snapshot.quotes[currentState.baselineProvider];
-      const usdPrice = currentState.snapshot.price?.usdPrice ?? null;
-      const deltaFromBase = baseBuild ? view.activeBuild.outputM - baseBuild.outputM : 0n;
-      const baseUsd =
-        baseBuild && deltaFromBase !== 0n && usdPrice !== null
-          ? formatUsdEquivalent(deltaFromBase, usdPrice, { signed: true })
-          : null;
-      const usdPart = baseUsd ? ` (${baseUsd})` : '';
-      if (view.comparison.rankingInverted) {
-        const quoteDir = view.comparison.deltaQuote > 0n ? 'lower' : 'higher';
-        let quotePairPart = '';
-        if (baseQuote) {
-          const qPair = formatDistinctPair(
-            view.activeQuote.buyAmount,
-            baseQuote.buyAmount,
-            currentState.intent.asset,
-          );
-          const activeQNum = qPair.aText.split(' ')[0] ?? qPair.aText;
-          const baseQNum = qPair.bText.split(' ')[0] ?? qPair.bText;
-          quotePairPart = ` (${activeQNum} vs ${baseQNum})`;
-        }
-        return `${view.baselineLine}${usdPart}, despite a ${quoteDir} quote${quotePairPart}.`;
-      }
-      return `${view.baselineLine}${usdPart}.`;
-    }
-    const usdPart =
-      view.comparison.deltaWrap !== 0n && view.deltaWrapUsdDisplay
-        ? ` (${view.deltaWrapUsdDisplay})`
-        : '';
-    return `${stripTrailingPeriod(view.comparison.headlineReason)}${usdPart}.`;
-  }
-
-  if (view.mode === 'single') {
-    const title = view.singleProviderTitle ?? 'One quote unavailable';
-    const rawDetail = view.unavailableReason ?? '';
-    const otherName = view.otherProvider ? providerName(view.otherProvider) : 'Second route';
-    const detail =
-      !rawDetail || rawDetail.trim().toLowerCase() === title.trim().toLowerCase()
-        ? `${otherName} is not configured for ${currentState.intent.asset}.`
-        : rawDetail;
-    return `${title}. ${detail}`;
-  }
-
-  switch (currentState.phase) {
-    case 'loading':
-      return 'Reading BNB Chain state and live swap quotes.';
-    case 'building_locally':
-      return 'Building unsigned ARM sample resources locally in your browser.';
-    case 'refresh_required':
-      return 'Quote or local preview deadline is within 5 seconds. Refresh quotes to continue.';
-    case 'expired':
-      return currentState.expiryReason === 'permit2_expired'
-        ? 'Local Permit2 preview deadline expired. Refresh quotes for a new sample.'
-        : 'Quote expired. Refresh quotes to compare current routes.';
-    case 'stale':
-      return 'Observed BNB Chain block state is older than 60 seconds. Refresh quotes.';
-    case 'check_device_time':
-      return 'Device clock differs from the observed BNB Chain block timestamp by more than 15 seconds.';
-    case 'offline':
-      return 'You are offline. Reconnect and refresh quotes to inspect current routes.';
-    case 'paused':
-      return currentState.statusMessage || 'Protocol is paused on BNB Chain.';
-    case 'rate_limited': {
-      const wallNow = Date.now();
-      if (currentState.retryAfterUntilMs !== null && currentState.retryAfterUntilMs > wallNow) {
-        const waitSec = Math.max(1, Math.ceil((currentState.retryAfterUntilMs - wallNow) / 1000));
-        return `Upstream rate limit active. Try again in ${waitSec}s.`;
-      }
-      return 'Rate limit elapsed. Refresh quotes to try again.';
-    }
-    case 'local_preview_unavailable':
-      return currentState.wasmRetryUsed
-        ? 'Local ARM WebAssembly build failed after retry. Refresh quotes to try again.'
-        : 'Local ARM WebAssembly build did not complete. Retry local build once.';
-    case 'unsupported':
-      return currentState.statusMessage || 'Configuration does not match pinned BNB Chain contracts.';
-    default:
-      return currentState.statusMessage || 'Quotes are currently unavailable.';
-  }
-}
-
 function buildInactiveHeadline(currentState: CutlineState): string {
   switch (currentState.phase) {
     case 'loading':
@@ -252,9 +163,13 @@ function buildInactiveHeadline(currentState: CutlineState): string {
   }
 }
 
-function renderUI(options?: { readonly animateSwitch?: boolean; readonly announce?: string }): void {
-  const wallNowMs = Date.now();
-  const monoNowMs = getCommonMonoMs();
+function renderUI(options?: {
+  readonly animateSwitch?: boolean;
+  readonly announce?: string;
+  readonly nowMs?: { readonly wallNowMs: number; readonly monoNowMs: number };
+}): void {
+  const wallNowMs = options?.nowMs?.wallNowMs ?? Date.now();
+  const monoNowMs = options?.nowMs?.monoNowMs ?? getCommonMonoMs();
   const view = deriveCompareView(state, wallNowMs, monoNowMs);
 
   if (heroEls) {
@@ -318,48 +233,62 @@ function renderUI(options?: { readonly animateSwitch?: boolean; readonly announc
     }
 
     // 4. Live delta reason
-    heroEls.deltaReasonEl.textContent = buildReasonText(state, view);
+    heroEls.deltaReasonEl.textContent = formatHeroReasonText(state, view, wallNowMs);
 
-    // 5. Single primary lime CTA & quiet Undo button (hidden on initial load!)
+    // 5. Single primary lime CTA (strictly route flips / recovery) & Undo button (neutral secondary on 1-provider)
     const cta = heroEls.primaryCtaBtn;
     const undoBtn = heroEls.undoBtn;
     const hasUndo = hasUndoAction(state, view);
 
     if (view.mode === 'dual' && view.otherProvider) {
+      cta.hidden = false;
       cta.textContent = `Preview ${providerName(view.otherProvider)}`;
       cta.dataset['action'] = 'switch';
       cta.dataset['targetProvider'] = view.otherProvider;
       cta.disabled = view.switchLocked;
+      undoBtn.textContent = 'Undo';
+      delete undoBtn.dataset['variant'];
       undoBtn.hidden = !hasUndo;
     } else if (view.mode === 'single' && state.undoHistory !== null) {
-      cta.textContent = getSingleProviderUndoLabel(state.intent, state.undoHistory.previousIntent);
-      cta.dataset['action'] = 'undo';
+      cta.hidden = true;
+      cta.dataset['action'] = 'none';
       delete cta.dataset['targetProvider'];
-      cta.disabled = false;
-      undoBtn.hidden = true;
+      cta.disabled = true;
+      undoBtn.textContent = getSingleProviderUndoLabel(state.intent, state.undoHistory.previousIntent);
+      undoBtn.dataset['variant'] = 'secondary';
+      undoBtn.hidden = false;
     } else if (state.phase === 'local_preview_unavailable' && !state.wasmRetryUsed) {
+      cta.hidden = false;
       cta.textContent = 'Retry local build';
       cta.dataset['action'] = 'retry_wasm';
       delete cta.dataset['targetProvider'];
       cta.disabled = isNavigatorOffline();
+      undoBtn.textContent = 'Undo';
+      delete undoBtn.dataset['variant'];
       undoBtn.hidden = !hasUndo;
     } else if (state.phase === 'loading' || state.phase === 'building_locally') {
+      cta.hidden = false;
       cta.textContent = state.phase === 'building_locally' ? 'Building locally\u2026' : 'Reading BNB Chain\u2026';
       cta.dataset['action'] = 'none';
       delete cta.dataset['targetProvider'];
       cta.disabled = true;
+      undoBtn.textContent = 'Undo';
+      delete undoBtn.dataset['variant'];
       undoBtn.hidden = !hasUndo;
     } else {
       const rateLimitActive =
         state.phase === 'rate_limited' &&
         state.retryAfterUntilMs !== null &&
         state.retryAfterUntilMs > wallNowMs;
+      cta.hidden = false;
       cta.textContent = rateLimitActive
         ? `Wait ${Math.max(1, Math.ceil((state.retryAfterUntilMs! - wallNowMs) / 1000))}s`
         : 'Refresh quotes';
       cta.dataset['action'] = 'refresh';
       delete cta.dataset['targetProvider'];
       cta.disabled = state.phase === 'offline' || rateLimitActive;
+      undoBtn.textContent = 'Undo';
+      delete undoBtn.dataset['variant'];
       undoBtn.hidden = !hasUndo;
     }
   }
@@ -400,8 +329,10 @@ function handleCompareNetworkMessage(event: MessageEvent<NetworkWorkerOutMessage
       compareNetworkWorker.terminate();
       compareNetworkWorker = null;
     }
+    const wallNowMs = Date.now();
+    const monoNowMs = getCommonMonoMs();
     const prevPhase = state.phase;
-    state = applyCompareReadReady(state, msg, Date.now(), getCommonMonoMs());
+    state = applyCompareReadReady(state, msg, wallNowMs, monoNowMs);
     if (state.phase !== 'loading' && state.phase !== 'building_locally') {
       clearGenerationTimeout();
       if (armWorker) {
@@ -409,8 +340,8 @@ function handleCompareNetworkMessage(event: MessageEvent<NetworkWorkerOutMessage
         armWorker = null;
       }
     }
-    const ann = buildPhaseAnnouncement(prevPhase, state);
-    renderUI(ann ? { announce: ann } : undefined);
+    const ann = buildPhaseAnnouncement(prevPhase, state, wallNowMs, monoNowMs);
+    renderUI({ ...(ann ? { announce: ann } : {}), nowMs: { wallNowMs, monoNowMs } });
     return;
   }
 
@@ -450,13 +381,15 @@ function handleArmMessage(event: MessageEvent<ArmWorkerOutMessage>): void {
   }
 
   if (msg.type === 'build_batch_result') {
+    const wallNowMs = Date.now();
+    const monoNowMs = getCommonMonoMs();
     const prevPhase = state.phase;
-    state = applyBuildBatchResult(state, msg, Date.now(), getCommonMonoMs());
+    state = applyBuildBatchResult(state, msg, wallNowMs, monoNowMs);
     if (state.phase !== 'loading' && state.phase !== 'building_locally') {
       clearGenerationTimeout();
     }
-    const ann = buildPhaseAnnouncement(prevPhase, state);
-    renderUI(ann ? { announce: ann } : undefined);
+    const ann = buildPhaseAnnouncement(prevPhase, state, wallNowMs, monoNowMs);
+    renderUI({ ...(ann ? { announce: ann } : {}), nowMs: { wallNowMs, monoNowMs } });
     return;
   }
 
@@ -467,9 +400,14 @@ function handleArmMessage(event: MessageEvent<ArmWorkerOutMessage>): void {
   }
 }
 
-function buildPhaseAnnouncement(prevPhase: CutlineState['phase'], nextState: CutlineState): string | null {
+function buildPhaseAnnouncement(
+  prevPhase: CutlineState['phase'],
+  nextState: CutlineState,
+  wallNowMs: number,
+  monoNowMs: number,
+): string | null {
   if (nextState.phase === prevPhase) return null;
-  const view = deriveCompareView(nextState, Date.now(), getCommonMonoMs());
+  const view = deriveCompareView(nextState, wallNowMs, monoNowMs);
   if (nextState.phase === 'ready' && view.wrapDisplay && view.activeProvider) {
     return `${providerName(view.activeProvider)} ready: ${view.wrapDisplay}.`;
   }
@@ -574,39 +512,45 @@ export function runRetryLocalBuild(): void {
 }
 
 export function runSwitchProvider(nextProvider: ProviderId): void {
+  const wallNowMs = Date.now();
+  const monoNowMs = getCommonMonoMs();
   const prevProvider = state.intent.preferredProvider;
-  state = switchProvider(state, nextProvider, Date.now(), getCommonMonoMs());
+  state = switchProvider(state, nextProvider, wallNowMs, monoNowMs);
   const changed = state.intent.preferredProvider !== prevProvider;
-  const view = deriveCompareView(state, Date.now(), getCommonMonoMs());
+  const view = deriveCompareView(state, wallNowMs, monoNowMs);
   const ann =
     changed && view.wrapDisplay
       ? `Switched to ${providerName(nextProvider)}: ${view.wrapDisplay}.`
       : undefined;
-  renderUI({ animateSwitch: changed, ...(ann ? { announce: ann } : {}) });
+  renderUI({ animateSwitch: changed, ...(ann ? { announce: ann } : {}), nowMs: { wallNowMs, monoNowMs } });
 }
 
 export function runChangeIntent(nextIntent: Intent): void {
-  const res = changeIntent(state, nextIntent, Date.now(), getCommonMonoMs());
+  const wallNowMs = Date.now();
+  const monoNowMs = getCommonMonoMs();
+  const res = changeIntent(state, nextIntent, wallNowMs, monoNowMs);
   if (!res.ok) return;
   const prevProvider = state.intent.preferredProvider;
   state = res.state;
   const switchedLocally = !res.needsFetch && state.intent.preferredProvider !== prevProvider;
-  renderUI({ animateSwitch: switchedLocally });
+  renderUI({ animateSwitch: switchedLocally, nowMs: { wallNowMs, monoNowMs } });
   if (res.needsFetch) {
     dispatchCompareWorkers();
   }
 }
 
 export function runUndo(): void {
-  const res = undoLastIntent(state, Date.now(), getCommonMonoMs());
+  const wallNowMs = Date.now();
+  const monoNowMs = getCommonMonoMs();
+  const res = undoLastIntent(state, wallNowMs, monoNowMs);
   state = res.state;
-  const view = deriveCompareView(state, Date.now(), getCommonMonoMs());
+  const view = deriveCompareView(state, wallNowMs, monoNowMs);
   const ann = res.needsRefresh
     ? `Restored ${state.intent.preset} USDT to ${state.intent.asset}. Refreshing quotes.`
     : view.wrapDisplay
       ? `Restored ${providerName(state.intent.preferredProvider)}: ${view.wrapDisplay}.`
       : undefined;
-  renderUI({ animateSwitch: !res.needsRefresh, ...(ann ? { announce: ann } : {}) });
+  renderUI({ animateSwitch: !res.needsRefresh, ...(ann ? { announce: ann } : {}), nowMs: { wallNowMs, monoNowMs } });
   if (res.needsRefresh) {
     dispatchCompareWorkers();
   }
@@ -918,8 +862,8 @@ function handleTick(): void {
   state = applyTimingTick(state, wallNowMs, monoNowMs);
 
   if (state.phase !== prevPhase || state.retryAfterUntilMs !== prevRetry) {
-    const ann = buildPhaseAnnouncement(prevPhase, state);
-    renderUI(ann ? { announce: ann } : undefined);
+    const ann = buildPhaseAnnouncement(prevPhase, state, wallNowMs, monoNowMs);
+    renderUI({ ...(ann ? { announce: ann } : {}), nowMs: { wallNowMs, monoNowMs } });
     return;
   }
 

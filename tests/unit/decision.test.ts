@@ -30,8 +30,21 @@ import {
   undoLastIntent,
   type CutlineState,
 } from '../../src/decision/state.ts';
-import { formatOffchainExpiryText } from '../../src/ui/ledger.ts';
-import { formatReceiptHeading, selectInspectedBundleProvider } from '../../src/ui/trace.ts';
+import {
+  formatHeroReasonText,
+  formatOffchainExpiryText,
+  formatOffchainQuoteLine,
+} from '../../src/ui/ledger.ts';
+import {
+  ARM_STATIC_WRAP_NOTE,
+  formatBundleExpiryStatus,
+  formatContractBytecodeSummary,
+  formatReceiptHeading,
+  selectInspectedBundleProvider,
+} from '../../src/ui/trace.ts';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import {
   REF_BEBOP_AMOUNT,
   REF_BEBOP_EXPIRY_SEC,
@@ -703,20 +716,24 @@ describe('Delta Math, Display Formatting, USD Prices, Switching, Undo & Timing (
     assert.equal(inspectedExp.isLastObserved, true);
   });
 
-  it('T65: Off-chain expiry suppresses Permit2 timer on <5s skew and shows (Permit2 Ns) when >=5s below quote TTL', () => {
+  it('T65: Off-chain expiry suppresses Permit2 suffix on <5s skew while syncing countdown to effSec, and shows (Permit2 Ns) when >=5s below quote TTL', () => {
     const wallMs = REF_RECEIVED_SEC * 1000;
     const monoMs = 100_000;
-    // Bebop quote 60s, Permit2 58s (2s skew < 5s) -> suppress (Permit2 ...)
+    // Bebop quote 60s, Permit2 58s (2s skew < 5s) -> suppress (Permit2 ...), clamp Bebop to 56s to match Inspector Active (56s remaining)
     const smallSkew = makeReadyDualState({ wallMs, monoMs, fyndPermit2OffsetSec: 58, bebopPermit2OffsetSec: 58 });
     const txtSmall = formatOffchainExpiryText(smallSkew, wallMs + 2_000, monoMs + 2_000);
-    assert.equal(txtSmall, 'Fynd 298s, Bebop 58s');
+    const inspSmall = formatBundleExpiryStatus(smallSkew, wallMs + 2_000, monoMs + 2_000);
+    assert.equal(txtSmall, 'Fynd 298s, Bebop 56s');
+    assert.equal(inspSmall, 'Active (56s remaining)');
     assert.ok(!txtSmall.includes('local'));
     assert.ok(!txtSmall.includes('Permit2'));
 
-    // Bebop quote 60s, Permit2 45s (15s skew >= 5s) -> show (Permit2 43s)
+    // Bebop quote 60s, Permit2 45s (15s skew >= 5s) -> show (Permit2 43s) matching Inspector Active (43s remaining)
     const bigSkew = makeReadyDualState({ wallMs, monoMs, fyndPermit2OffsetSec: 45, bebopPermit2OffsetSec: 45 });
     const txtBig = formatOffchainExpiryText(bigSkew, wallMs + 2_000, monoMs + 2_000);
+    const inspBig = formatBundleExpiryStatus(bigSkew, wallMs + 2_000, monoMs + 2_000);
     assert.equal(txtBig, 'Fynd 298s, Bebop 58s (Permit2 43s)');
+    assert.equal(inspBig, 'Active (43s remaining)');
   });
 
   it('T66: formatUtcDateTime includes YYYY-MM-DD, receipt heading shows 429 retryAfterSec, and offline aborts active Tab 2 check', () => {
@@ -748,5 +765,120 @@ describe('Delta Math, Display Formatting, USD Prices, Switching, Undo & Timing (
     assert.equal(offlined.inspector.phase, 'done');
     assert.equal(offlined.inspector.record?.reason, 'offline');
     assert.equal(offlined.inspector.requestId, started.requestId + 1);
+  });
+
+  it('T70: Hero causal minBuy clause formats both inverted directions accurately and Tab 1 ARM static wrap note is present', () => {
+    const wallMs = REF_RECEIVED_SEC * 1000;
+    const monoMs = 100_000;
+    const baseState = makeReadyDualState({ wallMs, monoMs });
+    const withPrice: CutlineState = {
+      ...baseState,
+      snapshot: {
+        ...baseState.snapshot,
+        price: {
+          asset: 'SPYB',
+          address: PINS.spybAddress,
+          usdPrice: 732.71348514,
+          lastUpdatedAt: new Date((REF_RECEIVED_SEC - 30) * 1000).toISOString(),
+          lastUpdatedAtSec: REF_RECEIVED_SEC - 30,
+        },
+      },
+    };
+
+    // Lower-wrap active (Fynd), alt.buy (Bebop) < cur.buy (Fynd)
+    const fyndViewWithPrice = deriveCompareView(withPrice, wallMs + 1_000, monoMs + 1_000);
+    assert.equal(
+      formatHeroReasonText(withPrice, fyndViewWithPrice, wallMs + 1_000),
+      'Bebop wraps ≈0.002914 SPYB more (≈$2.14): lower quote, higher minBuy wrap.',
+    );
+
+    const fyndViewNoPrice = deriveCompareView(baseState, wallMs + 1_000, monoMs + 1_000);
+    assert.equal(
+      formatHeroReasonText(baseState, fyndViewNoPrice, wallMs + 1_000),
+      'Bebop wraps ≈0.002914 SPYB more: lower quote, higher minBuy wrap.',
+    );
+
+    // Higher-wrap active (Bebop), alt.buy (Fynd) > cur.buy (Bebop)
+    const switchedWithPrice = switchProvider(withPrice, 'bebop', wallMs + 2_000, monoMs + 2_000);
+    const bebopViewWithPrice = deriveCompareView(switchedWithPrice, wallMs + 2_000, monoMs + 2_000);
+    assert.equal(
+      formatHeroReasonText(switchedWithPrice, bebopViewWithPrice, wallMs + 2_000),
+      'Fynd quotes higher (≈0.341159 vs ≈0.340662), but wraps ≈0.002914 SPYB less at minBuy (≈$2.14).',
+    );
+
+    const switchedNoPrice = switchProvider(baseState, 'bebop', wallMs + 2_000, monoMs + 2_000);
+    const bebopViewNoPrice = deriveCompareView(switchedNoPrice, wallMs + 2_000, monoMs + 2_000);
+    assert.equal(
+      formatHeroReasonText(switchedNoPrice, bebopViewNoPrice, wallMs + 2_000),
+      'Fynd quotes higher (≈0.341159 vs ≈0.340662), but wraps ≈0.002914 SPYB less at minBuy.',
+    );
+
+    assert.equal(
+      ARM_STATIC_WRAP_NOTE,
+      'ARM binds static wrap to minBuyAmount; any fill above minBuyAmount depends on opaque router settlement (not verified).',
+    );
+  });
+
+  it('T71: Off-chain quote uses USD ref HH:MM:SS UTC and header/Inspector countdown seconds stay synced on shared tick', () => {
+    const wallMs = REF_RECEIVED_SEC * 1000;
+    const monoMs = 100_000;
+    const baseState = makeReadyDualState({ wallMs, monoMs });
+    // Simulate BSC observed 1s earlier than quotes (creating 1s BSC staleness lead over Bebop TTL)
+    const bscEarlierState: CutlineState = {
+      ...baseState,
+      snapshot: {
+        ...baseState.snapshot,
+        bsc: {
+          ...baseState.snapshot.bsc!,
+          observedWallMs: wallMs - 1_000,
+          observedMonoMs: monoMs - 1_000,
+        },
+        price: {
+          asset: 'SPYB',
+          address: PINS.spybAddress,
+          usdPrice: 732.71348514,
+          lastUpdatedAt: new Date((REF_RECEIVED_SEC - 30) * 1000).toISOString(),
+          lastUpdatedAtSec: REF_RECEIVED_SEC - 30, // 06:15:00 UTC
+        },
+      },
+    };
+
+    const tickWall = wallMs + 5_000;
+    const tickMono = monoMs + 5_000;
+    const view = deriveCompareView(bscEarlierState, tickWall, tickMono);
+    const quoteLine = formatOffchainQuoteLine(bscEarlierState, view);
+    assert.ok(quoteLine.includes('USD ref 06:15:00 UTC'), `Expected USD ref timestamp, got: ${quoteLine}`);
+    assert.ok(!quoteLine.includes(' at 06:15:00 UTC'), `Must not use ambiguous "at" timestamp: ${quoteLine}`);
+
+    const headerExpiry = formatOffchainExpiryText(bscEarlierState, tickWall, tickMono);
+    const inspectorExpiry = formatBundleExpiryStatus(bscEarlierState, tickWall, tickMono);
+    assert.equal(headerExpiry, 'Fynd 295s, Bebop 54s');
+    assert.equal(inspectorExpiry, 'Active (54s remaining)');
+
+    // Refresh-required window (<=5s) also matches identically
+    const refReqWall = wallMs + 56_000;
+    const refReqMono = monoMs + 56_000;
+    assert.equal(formatOffchainExpiryText(bscEarlierState, refReqWall, refReqMono), 'Expires in 3s');
+    assert.equal(formatBundleExpiryStatus(bscEarlierState, refReqWall, refReqMono), 'Refresh required (3s remaining)');
+  });
+
+  it('T72: Tab 2 bytecode summary appends (proxy) for 1..200 B PA/ERC20Forwarder and CSS enforces #inspector-toggle:focus-visible & neutral single-provider Undo', () => {
+    assert.equal(
+      formatContractBytecodeSummary({ protocolAdapter: 100, forwarder: 100, genericCallForwarder: 3829 }),
+      'PA 100 B (proxy), ERC20Forwarder 100 B (proxy), GenericCallForwarder 3829 B',
+    );
+    assert.equal(
+      formatContractBytecodeSummary({ protocolAdapter: 1, forwarder: 200, genericCallForwarder: 100 }),
+      'PA 1 B (proxy), ERC20Forwarder 200 B (proxy), GenericCallForwarder 100 B',
+    );
+    assert.equal(
+      formatContractBytecodeSummary({ protocolAdapter: 0, forwarder: 201, genericCallForwarder: 3829 }),
+      'PA 0 B, ERC20Forwarder 201 B, GenericCallForwarder 3829 B',
+    );
+
+    const repoRoot = resolve(fileURLToPath(new URL('../../', import.meta.url)));
+    const css = readFileSync(resolve(repoRoot, 'src/styles.css'), 'utf8');
+    assert.match(css, /#inspector-toggle:focus-visible\s*\{[\s\S]*?outline:\s*2px solid var\(--ink\);/);
+    assert.match(css, /#undo-btn\[data-variant="secondary"\]\s*\{[\s\S]*?background-color:\s*var\(--canvas-soft\);/);
   });
 });

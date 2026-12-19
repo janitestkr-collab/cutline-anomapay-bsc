@@ -157,7 +157,20 @@ function formatProviderStatusSummary(status: ProviderAvailabilitySummary): strin
   }
 }
 
-function formatBundleExpiryStatus(state: CutlineState, wallNowMs: number, monoNowMs: number): string {
+export const ARM_STATIC_WRAP_NOTE =
+  'ARM binds static wrap to minBuyAmount; any fill above minBuyAmount depends on opaque router settlement (not verified).';
+
+export function formatContractBytecodeSummary(codeSizes: {
+  readonly protocolAdapter: number;
+  readonly forwarder: number;
+  readonly genericCallForwarder: number;
+}): string {
+  const fmtProxyable = (label: string, bytes: number): string =>
+    bytes >= 1 && bytes <= 200 ? `${label} ${bytes} B (proxy)` : `${label} ${bytes} B`;
+  return `${fmtProxyable('PA', codeSizes.protocolAdapter)}, ${fmtProxyable('ERC20Forwarder', codeSizes.forwarder)}, GenericCallForwarder ${codeSizes.genericCallForwarder} B`;
+}
+
+export function formatBundleExpiryStatus(state: CutlineState, wallNowMs: number, monoNowMs: number): string {
   if (state.phase === 'loading') return 'Reading BNB Chain';
   if (state.phase === 'building_locally') return 'Building locally in browser';
   if (state.phase === 'offline') return 'Offline';
@@ -445,6 +458,9 @@ export class ProofInspectorController {
    * 1-second expiry text update ONLY — zero DOM rebuilds (Rule 4).
    */
   updateExpiryTick(state: CutlineState, wallNowMs: number, monoNowMs: number): void {
+    if (this.latestRender) {
+      this.latestRender = { ...this.latestRender, state, wallNowMs, monoNowMs };
+    }
     if (this.bundleExpiryDd) {
       this.bundleExpiryDd.textContent = formatBundleExpiryStatus(state, wallNowMs, monoNowMs);
     }
@@ -556,6 +572,7 @@ export class ProofInspectorController {
     table.appendChild(tbody);
     tableWrap.appendChild(table);
     quotesGroup.appendChild(tableWrap);
+    quotesGroup.appendChild(el('p', 'inspector-note', ARM_STATIC_WRAP_NOTE));
     this.els.panelBundle.appendChild(quotesGroup);
 
     // Group 3: Unified 3-stage CU1/CU2/CU3 + forwarded calls (preserved on refresh_required/expired/stale, U-P0-1)
@@ -753,7 +770,7 @@ export class ProofInspectorController {
     appendDlRow(
       dl,
       'Contract bytecode present',
-      `PA ${bsc.codeSizes.protocolAdapter} B, ERC20Forwarder ${bsc.codeSizes.forwarder} B, GenericCallForwarder ${bsc.codeSizes.genericCallForwarder} B`,
+      formatContractBytecodeSummary(bsc.codeSizes),
     );
     this.bscStateContainer.appendChild(dl);
   }

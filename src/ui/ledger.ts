@@ -11,7 +11,7 @@ import {
   type CutlineState,
   type DerivedCompareView,
 } from '../decision/state.ts';
-import { formatDistinctPair, formatTokenDisplay } from '../decision/units.ts';
+import { formatDistinctPair, formatTokenDisplay, formatUsdEquivalent } from '../decision/units.ts';
 import type { ProviderId } from '../read/registry.ts';
 
 export interface LedgerElements {
@@ -50,6 +50,156 @@ function splitFormattedAmount(formatted: string, fallbackUnit: string): { num: s
     num: formatted.slice(0, spaceIdx),
     unit: formatted.slice(spaceIdx + 1),
   };
+}
+
+function stripTrailingPeriod(text: string): string {
+  return text.endsWith('.') ? text.slice(0, -1) : text;
+}
+
+/**
+ * Format the hero causal verdict line below the primary wrap figure.
+ * Explains minBuyAmount wrap-floor inversion cleanly in both directions:
+ * - Lower-wrap active & alt.buy < cur.buy:
+ *     `<Alt> wraps <delta> <sym> more (<usd>): lower quote, higher minBuy wrap.`
+ * - Higher-wrap active & alt.buy > cur.buy:
+ *     `<Alt> quotes higher (<altBuy> vs <curBuy>), but wraps <delta> <sym> less at minBuy (<usd>).`
+ */
+export function formatHeroReasonText(
+  currentState: CutlineState,
+  view: DerivedCompareView,
+  wallNowMs: number = Date.now(),
+): string {
+  if (view.mode === 'dual' && view.comparison) {
+    const usdPrice = currentState.snapshot.price?.usdPrice ?? null;
+
+    if (view.otherProvider && view.activeQuote && view.otherQuote && view.activeBuild && view.otherBuild) {
+      const altName = providerLabel(view.otherProvider);
+      const deltaText = view.comparison.wrapDeltaFormatted.absDisplay;
+
+      // Case 1: Lower-wrap provider active & alt.buy < cur.buy
+      if (view.comparison.deltaWrap > 0n && view.comparison.deltaQuote < 0n) {
+        const absUsd = usdPrice !== null ? formatUsdEquivalent(view.comparison.deltaWrap, usdPrice) : null;
+        const usdPart = absUsd ? ` (${absUsd})` : '';
+        return `${altName} wraps ${deltaText} more${usdPart}: lower quote, higher minBuy wrap.`;
+      }
+
+      // Case 2: Higher-wrap provider active & alt.buy > cur.buy
+      if (view.comparison.deltaWrap < 0n && view.comparison.deltaQuote > 0n) {
+        const qPair = formatDistinctPair(
+          view.otherQuote.buyAmount,
+          view.activeQuote.buyAmount,
+          currentState.intent.asset,
+        );
+        const altBuy = splitFormattedAmount(qPair.aText, currentState.intent.asset).num;
+        const curBuy = splitFormattedAmount(qPair.bText, currentState.intent.asset).num;
+        const absUsd = usdPrice !== null ? formatUsdEquivalent(-view.comparison.deltaWrap, usdPrice) : null;
+        const usdPart = absUsd ? ` (${absUsd})` : '';
+        return `${altName} quotes higher (${altBuy} vs ${curBuy}), but wraps ${deltaText} less at minBuy${usdPart}.`;
+      }
+    }
+
+    if (view.baselineLine && currentState.baselineProvider && view.activeBuild) {
+      const baseBuild = currentState.snapshot.builds[currentState.baselineProvider];
+      const deltaFromBase = baseBuild ? view.activeBuild.outputM - baseBuild.outputM : 0n;
+      const baseUsd =
+        baseBuild && deltaFromBase !== 0n && usdPrice !== null
+          ? formatUsdEquivalent(deltaFromBase, usdPrice, { signed: true })
+          : null;
+      const usdPart = baseUsd ? ` (${baseUsd})` : '';
+      return `${view.baselineLine}${usdPart}.`;
+    }
+
+    const usdPart =
+      view.comparison.deltaWrap !== 0n && view.deltaWrapUsdDisplay
+        ? ` (${view.deltaWrapUsdDisplay})`
+        : '';
+    return `${stripTrailingPeriod(view.comparison.headlineReason)}${usdPart}.`;
+  }
+
+  if (view.mode === 'single') {
+    const title = view.singleProviderTitle ?? 'One quote unavailable';
+    const rawDetail = view.unavailableReason ?? '';
+    const otherName = view.otherProvider ? providerLabel(view.otherProvider) : 'Second route';
+    const detail =
+      !rawDetail || rawDetail.trim().toLowerCase() === title.trim().toLowerCase()
+        ? `${otherName} is not configured for ${currentState.intent.asset}.`
+        : rawDetail;
+    return `${title}. ${detail}`;
+  }
+
+  switch (currentState.phase) {
+    case 'loading':
+      return 'Reading BNB Chain state and live swap quotes.';
+    case 'building_locally':
+      return 'Building unsigned ARM sample resources locally in your browser.';
+    case 'refresh_required':
+      return 'Quote or local preview deadline is within 5 seconds. Refresh quotes to continue.';
+    case 'expired':
+      return currentState.expiryReason === 'permit2_expired'
+        ? 'Local Permit2 preview deadline expired. Refresh quotes for a new sample.'
+        : 'Quote expired. Refresh quotes to compare current routes.';
+    case 'stale':
+      return 'Observed BNB Chain block state is older than 60 seconds. Refresh quotes.';
+    case 'check_device_time':
+      return 'Device clock differs from the observed BNB Chain block timestamp by more than 15 seconds.';
+    case 'offline':
+      return 'You are offline. Reconnect and refresh quotes to inspect current routes.';
+    case 'paused':
+      return currentState.statusMessage || 'Protocol is paused on BNB Chain.';
+    case 'rate_limited': {
+      if (currentState.retryAfterUntilMs !== null && currentState.retryAfterUntilMs > wallNowMs) {
+        const waitSec = Math.max(1, Math.ceil((currentState.retryAfterUntilMs - wallNowMs) / 1000));
+        return `Upstream rate limit active. Try again in ${waitSec}s.`;
+      }
+      return 'Rate limit elapsed. Refresh quotes to try again.';
+    }
+    case 'local_preview_unavailable':
+      return currentState.wasmRetryUsed
+        ? 'Local ARM WebAssembly build failed after retry. Refresh quotes to try again.'
+        : 'Local ARM WebAssembly build did not complete. Retry local build once.';
+    case 'unsupported':
+      return currentState.statusMessage || 'Configuration does not match pinned BNB Chain contracts.';
+    default:
+      return currentState.statusMessage || 'Quotes are currently unavailable.';
+  }
+}
+
+export function formatOffchainQuoteLine(state: CutlineState, view: DerivedCompareView): string {
+  const asset = state.intent.asset;
+  const preset = state.intent.preset;
+
+  if (view.mode !== 'inactive' && view.activeProvider && view.activeQuote && view.activeBuild) {
+    const pair = formatDistinctPair(
+      view.activeQuote.buyAmount,
+      view.activeBuild.outputM,
+      asset,
+    );
+    const quoteSplit = splitFormattedAmount(pair.aText, asset);
+    const usdPart =
+      view.wrapUsdDisplay && state.snapshot.price
+        ? ` (${view.wrapUsdDisplay} USD ref ${formatUtcTime(state.snapshot.price.lastUpdatedAtSec)})`
+        : '';
+    return `Off-chain quote ${quoteSplit.num} \u2192 Wrap ${pair.bText}${usdPart}`;
+  }
+
+  if (
+    state.lastObserved &&
+    state.lastObserved.asset === asset &&
+    state.lastObserved.preset === preset &&
+    state.phase !== 'loading' &&
+    state.phase !== 'building_locally'
+  ) {
+    const obs = state.lastObserved;
+    const pName = providerLabel(obs.selectedProvider);
+    const lastWrap = formatTokenDisplay(obs.minBuyAmount, asset);
+    const lastQuote = formatTokenDisplay(obs.buyAmount, asset);
+    const lastQuoteNum = splitFormattedAmount(lastQuote, asset).num;
+    return `Last observed (${pName}): Quote ${lastQuoteNum} \u2192 Wrap ${lastWrap}`;
+  }
+
+  return state.phase === 'loading' || state.phase === 'building_locally'
+    ? 'Off-chain quote loading'
+    : 'Off-chain quote unavailable';
 }
 
 function prefersReducedMotion(): boolean {
@@ -121,7 +271,9 @@ export function formatOffchainExpiryText(
     if (minQuoteSec - effSec >= 5) {
       return `Fynd ${fyndSec}s, Bebop ${bebopSec}s (Permit2 ${effSec}s)`;
     }
-    return `Fynd ${fyndSec}s, Bebop ${bebopSec}s`;
+    const displayFyndSec = fyndSec <= bebopSec ? Math.min(fyndSec, effSec) : fyndSec;
+    const displayBebopSec = bebopSec <= fyndSec ? Math.min(bebopSec, effSec) : bebopSec;
+    return `Fynd ${displayFyndSec}s, Bebop ${displayBebopSec}s`;
   }
 
   const singleProvider: ProviderId | null = fyndT ? 'fynd' : bebopT ? 'bebop' : null;
@@ -131,7 +283,7 @@ export function formatOffchainExpiryText(
     if (qSec - effSec >= 5) {
       return `${name} ${qSec}s (Permit2 ${effSec}s)`;
     }
-    return `Quote expires ${qSec}s`;
+    return `Quote expires ${effSec}s`;
   }
 
   return `Quote expires ${effSec}s`;
@@ -179,13 +331,6 @@ export class SplitLedgerController {
       this.els.wrapNum.textContent = wrapSplit.num;
       this.els.wrapUnit.textContent = wrapSplit.unit;
       this.els.sameLabel.textContent = 'Same amount';
-
-      const quoteSplit = splitFormattedAmount(pair.aText, asset);
-      const usdPart =
-        view.wrapUsdDisplay && state.snapshot.price
-          ? ` (${view.wrapUsdDisplay} at ${formatUtcTime(state.snapshot.price.lastUpdatedAtSec)})`
-          : '';
-      this.els.offchainQuoteLine.textContent = `Off-chain quote ${quoteSplit.num} \u2192 Wrap ${pair.bText}${usdPart}`;
     } else if (
       state.lastObserved &&
       state.lastObserved.asset === asset &&
@@ -202,11 +347,6 @@ export class SplitLedgerController {
       this.els.wrapNum.textContent = '\u2026';
       this.els.wrapUnit.textContent = asset;
       this.els.sameLabel.textContent = 'Same amount';
-
-      const lastWrap = formatTokenDisplay(obs.minBuyAmount, asset);
-      const lastQuote = formatTokenDisplay(obs.buyAmount, asset);
-      const lastQuoteNum = splitFormattedAmount(lastQuote, asset).num;
-      this.els.offchainQuoteLine.textContent = `Last observed (${pName}): Quote ${lastQuoteNum} \u2192 Wrap ${lastWrap}`;
     } else {
       const pName = providerLabel(state.intent.preferredProvider);
       this.els.routerDesktop.textContent = `Router ${pName}`;
@@ -216,11 +356,9 @@ export class SplitLedgerController {
       this.els.wrapNum.textContent = '\u2026';
       this.els.wrapUnit.textContent = asset;
       this.els.sameLabel.textContent = 'Same amount';
-      this.els.offchainQuoteLine.textContent =
-        state.phase === 'loading' || state.phase === 'building_locally'
-          ? 'Off-chain quote loading'
-          : 'Off-chain quote unavailable';
     }
+
+    this.els.offchainQuoteLine.textContent = formatOffchainQuoteLine(state, view);
 
     this.updateExpiryTick(state, wallNowMs, monoNowMs);
 

@@ -389,6 +389,36 @@ input {
   border-radius: var(--radius-xs);
 }
 
+#undo-btn[data-variant="secondary"] {
+  min-height: 52px;
+  padding: var(--space-0) var(--space-lg);
+  border: 1px solid var(--field-border);
+  border-radius: var(--radius-md);
+  background-color: var(--canvas-soft);
+  color: var(--ink);
+  text-decoration: none;
+  white-space: nowrap;
+  transition: background-color 140ms var(--ease-out), border-color 140ms var(--ease-out);
+}
+
+#undo-btn[data-variant="secondary"]:hover:not(:disabled) {
+  background-color: var(--canvas-soft-hover);
+  border-color: var(--ink);
+  color: var(--ink);
+}
+
+#undo-btn[data-variant="secondary"]:active:not(:disabled) {
+  background-color: var(--hairline);
+  border-color: var(--ink);
+  color: var(--ink);
+}
+
+#undo-btn[data-variant="secondary"]:focus-visible {
+  outline: 2px solid var(--ink);
+  outline-offset: 3px;
+  border-radius: var(--radius-md);
+}
+
 .primary-cta {
   appearance: none;
   min-height: 52px;
@@ -698,7 +728,11 @@ input {
   opacity: 0.78;
 }
 
-.inspector-toggle:focus-visible {
+#inspector-toggle:focus:not(:focus-visible) {
+  outline: none;
+}
+
+#inspector-toggle:focus-visible {
   outline: 2px solid var(--ink);
   outline-offset: -2px;
   border-radius: var(--radius-xs);
@@ -1290,13 +1324,17 @@ input {
   .inspector-table td {
     display: grid;
     grid-template-columns: 112px minmax(0, 1fr);
-    gap: var(--space-xs);
+    gap: 2px var(--space-xs);
     padding: var(--space-xxs) var(--space-0);
     border-bottom: 0;
   }
   .inspector-table td::before {
     content: attr(data-label);
     color: var(--ink-muted);
+    grid-column: 1;
+  }
+  .inspector-table td > * {
+    grid-column: 2;
   }
   .inspector-dl {
     grid-template-columns: minmax(0, 1fr);
@@ -1390,6 +1428,10 @@ input {
   }
   .text-action {
     order: 2;
+  }
+  #undo-btn[data-variant="secondary"] {
+    width: 100%;
+    order: 1;
   }
   .ledger-section {
     margin-top: var(--space-md);
@@ -1546,6 +1588,7 @@ input {
 @media (prefers-reduced-motion: reduce) {
   .radio-opt,
   .primary-cta,
+  #undo-btn[data-variant="secondary"],
   .inspector-chevron {
     transition: none;
   }
