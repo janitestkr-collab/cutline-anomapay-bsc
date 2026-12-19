@@ -1,5 +1,5 @@
 import type { CutlineState } from '../decision/state.ts';
-import { compareFloors } from '../decision/ladder.ts';
+import { compareFloors, floorLabels } from '../decision/ladder.ts';
 import { formatUnitsExact, parseUsdt } from '../decision/units.ts';
 import { ALLOWED_ASSETS, ALLOWED_PRESETS, PRICE_FRESHNESS_MAX_SEC, type CatalogAsset, type Intent, type PresetUsdt } from '../read/registry.ts';
 import type { NetworkWorkerOutMessage } from '../read/network.worker.ts';
@@ -7,7 +7,7 @@ import { GENERATION_TIMEOUT_MS } from '../read/wire.ts';
 
 export function mountTradeControls(
   read: () => CutlineState,
-  change: (intent: Intent) => void,
+  change: (intent: Intent, tableFloor?: bigint) => void,
   refresh: () => void,
   mergeCooldowns: (values: Readonly<Record<string, number>>) => void,
 ) {
@@ -15,6 +15,7 @@ export function mountTradeControls(
   const picker = document.querySelector<HTMLDialogElement>('#catalog')!;
   const all = document.querySelector<HTMLButtonElement>('#all-assets')!;
   const search = document.querySelector<HTMLInputElement>('#asset-filter')!;
+  const dual = document.querySelector<HTMLInputElement>('#dual-provider')!;
   const list = document.querySelector<HTMLElement>('#asset-list')!;
   const count = document.querySelector<HTMLElement>('#catalog-count')!;
   const ladder = document.querySelector<HTMLDialogElement>('#ladder')!;
@@ -45,7 +46,8 @@ export function mountTradeControls(
 
   function renderAssets() {
     const query = search.value.trim().toLowerCase();
-    const matches = assets.filter(a => [a.symbol, a.name, a.address].some(v => v.toLowerCase().includes(query)));
+    const matches = assets.filter(a => (!dual.checked || a.providers.length === 2) &&
+      [a.symbol, a.name, a.address].some(v => v.toLowerCase().includes(query)));
     count.textContent = assets.length ? (matches.length ? matches.length + ' assets on BNB Chain' : 'No matches. Try another symbol.')
       : 'Catalog unavailable. Refresh the preview to retry.';
     list.replaceChildren();
@@ -72,6 +74,7 @@ export function mountTradeControls(
     }
   }
   search.oninput = renderAssets;
+  dual.onchange = renderAssets;
   all.onclick = () => {
     search.value = '';
     renderAssets();
@@ -113,10 +116,8 @@ export function mountTradeControls(
       const priceUntil = price ? price.lastUpdatedAtSec + PRICE_FRESHNESS_MAX_SEC : 0;
       const rows = data.rows.map(row => {
         const tr = body.insertRow();
-        const choose = document.createElement('button');
-        choose.textContent = String(row.size);
-        choose.onclick = () => { ladder.close(); apply(row.size); };
-        tr.insertCell().append(choose);
+        if (row.size === intent.preset) tr.setAttribute('aria-current', 'true');
+        tr.insertCell().textContent = String(row.size);
         return { row, f: tr.insertCell(), b: tr.insertCell(), lead: tr.insertCell() };
       });
       function update() {
@@ -126,8 +127,28 @@ export function mountTradeControls(
         if (usd) next = priceUntil;
         for (const {row, f, b, lead} of rows) {
           const result = compareFloors(row, now, decimals, usd);
-          f.textContent = result.fynd === null ? '—' : formatUnitsExact(result.fynd, decimals);
-          b.textContent = result.bebop === null ? '—' : formatUnitsExact(result.bebop, decimals);
+          const labels = floorLabels(result.fynd, result.bebop, decimals);
+          for (const [id, cell] of [['fynd', f], ['bebop', b]] as const) {
+            const floor = row[id];
+            if (!floor || floor.expiry <= now) {
+              cell.textContent = floor ? 'Expired' : row.reasons?.[id] ?? 'No quote · Retry';
+              continue;
+            }
+            if (cell.firstElementChild) continue;
+            const name = id === 'fynd' ? 'Fynd' : 'Bebop';
+            const action = 'Preview ' + row.size + ' · ' + name;
+            const pick = document.createElement('button');
+            pick.textContent = labels[id];
+            pick.title = action + ' · ' + formatUnitsExact(floor.amount, decimals) + ' ' + intent.asset +
+              ' (' + floor.amount + ' atomic units)';
+            pick.setAttribute('aria-label', pick.title);
+            pick.onclick = () => {
+              if (Date.now() >= floor.expiry * 1000) { update(); return; }
+              ladder.close();
+              change({ ...intent, preset: row.size, preferredProvider: id }, floor.amount);
+            };
+            cell.append(pick);
+          }
           lead.textContent = result.lead;
           for (const floor of [row.fynd, row.bebop]) {
             if (floor && floor.expiry > now) next = Math.min(next, floor.expiry);
@@ -169,6 +190,7 @@ export function mountTradeControls(
     reset() {
       current = custom = undefined;
       assets = [];
+      dual.checked = false;
       search.value = '';
       all.textContent = 'All assets';
       list.replaceChildren();

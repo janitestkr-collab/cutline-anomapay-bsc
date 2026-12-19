@@ -290,6 +290,26 @@ export function formatOffchainExpiryText(
   return `Quote expires ${effSec}s`;
 }
 
+export function tableNotice(state: CutlineState, view: DerivedCompareView): string {
+  if (state.tableFloor === undefined) return '';
+  const selected = providerLabel(state.intent.preferredProvider);
+  if (!view.activeBuild || !view.activeProvider) {
+    return state.phase === 'loading' || state.phase === 'building_locally'
+      ? 'Rechecking ' + selected + '…' : selected + ' preview unavailable · Refresh to retry';
+  }
+  if (view.activeProvider !== state.intent.preferredProvider) {
+    return selected + ' unavailable · Showing ' + providerLabel(view.activeProvider) + ' instead';
+  }
+  const amount = view.activeBuild.outputM;
+  const delta = amount - state.tableFloor;
+  const change = delta === 0n ? 'Matches table' :
+    formatTokenDisplay(delta, state.intent.asset, { signed: true, decimals: state.intent.token?.decimals ?? 18 }) + ' vs table';
+  if (!view.otherBuild || !view.otherProvider) return change + ' · Only ' + selected + ' available';
+  const other = view.otherBuild.outputM;
+  return change + ' · ' + (amount === other ? 'Equal floors' :
+    (amount > other ? selected : providerLabel(view.otherProvider)) + ' leads');
+}
+
 export class SplitLedgerController {
   private readonly els: LedgerElements;
   private pulseTimerId: number | null = null;

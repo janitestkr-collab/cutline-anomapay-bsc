@@ -1659,6 +1659,12 @@ input {
   overflow-wrap: anywhere;
 }
 .trade-sheet::backdrop { background: rgb(12 10 8 / 34%); }
+.coverage { display: flex; align-items: center; gap: 8px; min-height: 44px; cursor: pointer; }
+.coverage input { accent-color: var(--charcoal); width: 18px; height: 18px; }
+#ladder { width: min(920px, 96vw); }
+#ladder th:last-child { width: 32%; }
+#size-rows tr[aria-current] { background: var(--canvas-soft-hover); box-shadow: inset 3px 0 var(--charcoal); }
+#size-rows tr[aria-current] td:first-child { font-weight: 650; padding-left: 10px; }
 .trade-sheet header, #asset-list button { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .trade-sheet h2 { font-size: 21px; margin: 0; }
 .trade-sheet p, #asset-list small { font-size: 14px; line-height: 1.45; color: var(--ink-muted); }
@@ -1670,16 +1676,17 @@ input {
 .trade-sheet table { border-collapse: collapse; width: 100%; table-layout: fixed; font-size: clamp(13px, 3vw, 16px); }
 .trade-sheet td, .trade-sheet th { border-bottom: 1px solid var(--hairline); padding: 8px 4px; text-align: right; }
 .trade-sheet :is(td, th):first-child { width: 18%; text-align: left; }
-#size-rows button { max-width: 100%; padding: 0; font-size: inherit; }
+#size-rows button { width: 100%; padding: 0 4px; text-align: right; font-size: inherit; font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .route-pair, .wrap-figure, .ledger-row-text, .ledger-amount-figure { min-width: 0; overflow-wrap: anywhere; }
 .ledger-amount-figure { white-space: normal; flex-wrap: wrap; }
 .ledger-amount-num { max-width: 100%; }
-@media (max-width: 600px) {
+@media (max-width: 800px) {
   /* Keep exact token quantities on one line per provider. */
   #ladder thead { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); overflow: hidden; }
   #size-rows, #size-rows tr { display: block; }
-  #size-rows tr { border-block-start: 1px solid var(--hairline); padding-bottom: 8px; }
-  #size-rows td { display: flex; justify-content: space-between; gap: 8px; border: 0; padding: 3px 0; font-size: 14px; }
+  #size-rows tr { border-block-start: 1px solid var(--hairline); padding: 6px 10px; }
+  #size-rows tr[aria-current] td:first-child { padding-left: 0; }
+  #size-rows td { display: flex; align-items: center; justify-content: space-between; gap: 8px; border: 0; padding: 2px 0; font-size: 14px; }
   #size-rows td:first-child { width: auto; align-items: center; }
   #size-rows td::before { color: var(--ink-muted); flex-shrink: 0; }
   #size-rows td:first-child::before { content: "USDT"; }

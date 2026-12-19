@@ -724,6 +724,9 @@ function verifySingleProviderEntry(
 
   if (!options?.skipWindowCheck) {
     const remainingSec = entry.expiry - receivedAtSec;
+    if (remainingSec <= 0) {
+      return { status: 'rejected', code: 'quote_expired', detail: 'Expired' };
+    }
     if (remainingSec < MIN_INITIAL_REMAINING_SEC) {
       return {
         status: 'rejected',

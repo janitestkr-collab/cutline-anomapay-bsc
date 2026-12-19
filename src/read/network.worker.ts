@@ -290,7 +290,7 @@ if (isWorkerContext) {
       if (sizes) {
         const rows = reads.map(({ size, result, wall }) => sizeRow(size, result.ok
           ? verifyQuoteBatchResponse(result.data, projected.config, size, Math.floor(wall / 1000))
-          : undefined));
+          : undefined, projected.config.supportedProviders));
         post({ type: 'sizes', generation, rows, price: verifiedPrice, cooldowns: wire.exportCooldowns() });
         return;
       }

@@ -55,6 +55,8 @@
         <dialog class="trade-sheet" id="catalog" aria-labelledby="catalog-title">
           <header><h2 id="catalog-title">Receive asset</h2><button type="button">Close</button></header>
           <input type="search" id="asset-filter" placeholder="Find by symbol, name or address" aria-label="Search assets" autofocus />
+          <label class="coverage"><input id="dual-provider" type="checkbox" /> Dual-provider</label>
+          <small>Catalog support only. Live quotes depend on size and liquidity.</small>
           <p id="catalog-count" role="status"></p>
           <div id="asset-list"></div>
         </dialog>
@@ -65,8 +67,8 @@
             <thead><tr><th>USDT</th><th>Fynd</th><th>Bebop</th><th>Higher floor</th></tr></thead>
             <tbody id="size-rows"></tbody>
           </table>
-          <p>Both the USDT input and the wrap floor are public on BSC. USD differences use a recent reference price, before fees. A dash means no current comparison.</p>
-          <p>Choose a size to build its local preview. Set a custom amount to include it here.</p>
+          <p>Pick a floor to refresh that size and route and build a local preview. Both amounts are public on BSC.</p>
+          <p>The lead compares exact floors in basis points (bp) over the lower floor. USD estimates use a recent price, before fees.</p>
           <button type="button" id="refresh-sizes">Refresh sizes</button>
         </dialog>
 
@@ -77,7 +79,7 @@
               <span id="hero-provider" class="route-provider">Fynd</span>
               <span class="route-sep" aria-hidden="true">&middot;</span>
               <span id="hero-pair" class="route-pair">250 USDT to SPYB</span>
-              <span id="hero-notice" class="route-notice" hidden></span>
+              <span id="hero-notice" class="route-notice" role="status" hidden></span>
             </p>
 
             <p id="wrap-figure" class="wrap-figure" data-state="loading">Reading BNB Chain</p>

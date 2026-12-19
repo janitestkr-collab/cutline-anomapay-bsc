@@ -42,7 +42,7 @@ import {
 import { GENERATION_TIMEOUT_MS, INSPECTOR_TIMEOUT_MS } from './read/wire.ts';
 import type { NetworkWorkerOutMessage } from './read/network.worker.ts';
 import type { ArmWorkerOutMessage } from './build/arm.worker.ts';
-import { formatHeroReasonText, SplitLedgerController } from './ui/ledger.ts';
+import { formatHeroReasonText, SplitLedgerController, tableNotice } from './ui/ledger.ts';
 import { ProofInspectorController } from './ui/trace.ts';
 
 let state: CutlineState = createInitialState(DEFAULT_INTENT);
@@ -196,8 +196,9 @@ function renderUI(options?: {
     heroEls.providerEl.textContent = providerName(displayProvider);
     heroEls.pairEl.textContent = `${state.intent.preset} USDT to ${state.intent.asset}`;
 
-    if (state.undoNotice) {
-      heroEls.noticeEl.textContent = state.undoNotice;
+    const notice = state.undoNotice || tableNotice(state, view);
+    if (notice) {
+      heroEls.noticeEl.textContent = notice;
       heroEls.noticeEl.hidden = false;
     } else if (
       state.pendingUndoRefreshNotice &&
@@ -570,10 +571,10 @@ export function runSwitchProvider(nextProvider: ProviderId): void {
   renderUI({ animateSwitch: changed, ...(ann ? { announce: ann } : {}), nowMs: { wallNowMs, monoNowMs } });
 }
 
-export function runChangeIntent(nextIntent: Intent): void {
+export function runChangeIntent(nextIntent: Intent, tableFloor?: bigint): void {
   const wallNowMs = Date.now();
   const monoNowMs = getCommonMonoMs();
-  const res = changeIntent(state, nextIntent, wallNowMs, monoNowMs);
+  const res = changeIntent(state, nextIntent, wallNowMs, monoNowMs, tableFloor);
   if (!res.ok) return;
   const prevProvider = state.intent.preferredProvider;
   state = res.state;

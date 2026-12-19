@@ -8,14 +8,18 @@
 
 Cutline is a single-page, wallet-free browser tool for **AnomaPay on BNB Smart Chain (chainId 56)**. Choose a preset or enter 1 to 100,000 USDT and select a receive token from the live BSC catalog. Cutline reads live quotes and current BSC `ProtocolAdapter` state, builds the unsigned shielded swap bundle locally in your browser with Anoma's real WebAssembly ARM bindings, and shows the exact line between what stays public on BSC and what enters your shielded note.
 
-### Local v2.5 workflow
+## 1. Try live quotes in 30 seconds · v2.6
 
-The live link, video and captures below document the submitted v2 release. Run the local build for these additions.
+1. Open [Cutline](https://cutline.quiet-ledger-27a12e8884b5.workers.dev) in Chromium. Keep **SPYB**, enter **42.125** USDT and press **Set**. Custom amounts accept up to 18 decimal places.
+2. Open **Compare across sizes**. The highlighted row sits between 10 and 50 USDT, followed by 250. Compare the Fynd and Bebop wrap floors. Hover over a floor for the exact token amount and atomic units.
+3. Pick a floor, for example **42.125 · Bebop** when available. Cutline requests a fresh quote for that size and builds the unsigned ARM bundle in your browser. Check **Matches table** or the signed change against the selected floor, then compare the public **Permit2 approval** with the shielded **Wrap amount**. If the route disappears, the preview identifies any replacement.
+4. Open **All assets** and toggle **Dual-provider** to narrow the catalog by provider support. Turn it off and search for **AAPLB** to see a single-provider example. **Undo** restores the previous selection.
 
-- **Custom USDT** accepts up to 18 decimal places. Press **Set** or Enter to submit. The exact atomic amount is checked against the quote and passed to the local ARM build.
-- **All assets** searches symbols, names and contract addresses from `/configuration/all`. Each entry shows token decimals and providers shared with USDT. The four shortcuts keep their address pins. A listed provider may have no liquidity at a particular size. **Undo** restores the previous selection.
-- **Compare across sizes** requests 10, 50 and 250 USDT plus the active custom amount. Each amount goes to the quote service on demand. The two columns show verified quote floors in receive tokens. The higher floor leads by the absolute difference multiplied by a fresh USD price, before fees. Unavailable or expired routes show a dash. Without a recent price the token comparison remains available.
-- Select a size for a fresh quote and local ARM build. The table itself shows quotes only. A new quote can change before the preview finishes.
+### Reading the comparison
+
+Every size goes to the quote service when you open or refresh the table. Cutline ranks exact atomic floors before rounding. The lead in basis points is `(higher − lower) × 10,000 / lower`. The approximate dollar gap uses a recent token price before fees. A missing price leaves the token ranking intact. Quotes can change between the table and the preview.
+
+**Fynd only** indicates catalog coverage. For **No quote** or **Expired**, try **Refresh sizes**. Excluded quotes show the failed check. Search by symbol, name or contract address in **All assets**. A listed provider may have no liquidity at a particular size.
 
 ### Live deployment captures (`cutline.quiet-ledger-27a12e8884b5.workers.dev`)
 
@@ -27,9 +31,9 @@ The live link, video and captures below document the submitted v2 release. Run t
 |---|---|
 | ![Cutline v2 live Proof Inspector Tab 1](docs/evidence/03-inspector-1440.png) | ![Cutline v2 live Proof Inspector Tab 2](docs/evidence/04-receipt-1440.png) |
 
-## 1. Try it in 30 seconds
+### Run locally and inspect a preview
 
-Open the live URL above—or run a local production build—in any Chromium-based browser with no wallet, login, or extension:
+To serve the same workflow locally, run the following commands and open the preview URL in Chromium.
 
 ```bash
 npm ci
@@ -37,10 +41,8 @@ npm run build
 npm run preview
 ```
 
-1. Start on the default **`250 USDT to SPYB`** preview (`Fynd`). Read the shielded wrap amount (`minBuyAmount`) and the live comparison line against `Bebop`.
-2. Click **`Preview Bebop`** (zero additional network requests) and follow the **`Same amount`** hairline linking the public `Permit2 approval` to the shielded `Wrap amount`—even when the off-chain headline quote drops, the wrapped amount can rise.
-3. Switch the receive asset to **`AAPLB`** to inspect a single-provider route (`Fynd only for AAPLB`), then click **`Undo asset change`** to restore your previous pair and route.
-4. Expand **`Proof Inspector`**:
+When both routes are built, **Preview Bebop** or **Preview Fynd** switches between them without a network request. Open **Proof Inspector** to explore the preview.
+
    - **Tab 1 (`Unsigned ARM bundle`)**: inspect exact atomic `buyAmount` / `minBuyAmount` units, toggle between **`Fynd calls`** and **`Bebop calls`** inline, inspect the unified `CU1`/`CU2`/`CU3` stages and 3 forwarded calls inside `CU2`, local Permit2 placeholder deadline, verification limits, and copy a safe public summary.
    - **Tab 2 (`BSC receipt`)**: inspect live BSC `ProtocolAdapter` state (`commitmentCount`, tree depth, root, pause flags) or paste any 66-character `0x` BSC transaction hash (or click **`Use example`**) and click **`Check receipt`** to verify `ActionExecuted` / `TransactionExecuted` events against Anoma's Galileo v2 index.
 

@@ -183,6 +183,7 @@ export interface ReceiptInspectorState {
 }
 
 export interface CutlineState {
+  readonly tableFloor?: bigint | undefined;
   readonly generation: number;
   readonly intent: Intent;
   readonly phase: AppPhase;
@@ -952,6 +953,7 @@ export function startRefreshGeneration(
     ...state,
     generation: nextGen,
     phase: 'loading',
+    tableFloor: undefined,
     expiryReason: null,
     statusMessage: 'Reading BNB Chain',
     snapshot: createEmptySnapshot(nextGen, state.intent.asset, state.intent.preset),
@@ -998,6 +1000,7 @@ export function switchProvider(
   return {
     ...ticked,
     intent: nextIntent,
+    tableFloor: undefined,
     baselineProvider: currentProvider,
     undoHistory: {
       previousIntent: ticked.intent,
@@ -1027,6 +1030,7 @@ export function changeIntent(
   rawNext: unknown,
   wallNowMs: number,
   monoNowMs: number,
+  tableFloor?: bigint,
 ): { readonly ok: true; readonly state: CutlineState; readonly needsFetch: boolean } | { readonly ok: false; readonly code: string; readonly detail: string } {
   const checked = validateIntent(rawNext);
   if (!checked.ok) {
@@ -1034,8 +1038,8 @@ export function changeIntent(
   }
   const nextIntent = checked.intent;
 
-  // Same asset & preset -> purely local provider switch
-  if (nextIntent.asset === state.intent.asset && nextIntent.preset === state.intent.preset) {
+  // A table pick always requires a fresh quote and build, even at the current size.
+  if (tableFloor === undefined && nextIntent.asset === state.intent.asset && nextIntent.preset === state.intent.preset) {
     return {
       ok: true,
       state: switchProvider(state, nextIntent.preferredProvider, wallNowMs, monoNowMs),
@@ -1063,6 +1067,7 @@ export function changeIntent(
       ...state,
       generation: nextGen,
       intent: nextIntent,
+      tableFloor,
       phase: 'loading',
       expiryReason: null,
       statusMessage: 'Reading BNB Chain',
@@ -1147,6 +1152,7 @@ export function undoLastIntent(
           ...state,
           generation: nextGen,
           intent: previousIntent,
+          tableFloor: undefined,
           phase: nextPhase,
           expiryReason: null,
           statusMessage: '',
@@ -1176,6 +1182,7 @@ export function undoLastIntent(
       ...state,
       generation: nextGen,
       intent: previousIntent,
+      tableFloor: undefined,
       phase: 'loading',
       expiryReason: null,
       statusMessage: 'Refreshing restored pair\u2026',

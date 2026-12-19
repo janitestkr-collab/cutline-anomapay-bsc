@@ -1160,26 +1160,46 @@ async function main() {
     if (custom.pair !== '42.125 USDT to SPYB' || custom.wrapNum !== custom.approvalNum) {
       throw new Error('Custom preview did not build the selected pair');
     }
-    await cdp.send('Emulation.setDeviceMetricsOverride', {width: 360, height: 800, deviceScaleFactor: 1, mobile: true});
     const sizes = await evalJs(`(async () => {
       document.querySelector('#compare-sizes').click();
       const end = Date.now() + 12000;
       while (document.querySelector('#refresh-sizes').disabled && Date.now() < end)
         await new Promise(r => setTimeout(r, 100));
       const rows = [...document.querySelectorAll('#size-rows tr')].map(tr => [...tr.cells].map(td => td.textContent));
-      const sheet = document.querySelector('#ladder');
-      if (sheet.scrollWidth > sheet.clientWidth || document.documentElement.scrollWidth > innerWidth)
-        throw new Error('Mobile comparison overflow');
-      document.querySelector('#ladder').close();
       return rows;
     })()`);
-    if (sizes.map(r => r[0]).join() !== '10,50,250,42.125' || !sizes.some(r => r[1] !== '—' && r[2] !== '—')) {
+    if (sizes.map(r => r[0]).join() !== '10,42.125,50,250' || !sizes.some(r => r[3].includes(' bp '))) {
       const reason = await evalJs("document.querySelector('#size-status').textContent");
       throw new Error('Live size comparison missing: ' + JSON.stringify({ sizes, reason, consoleErrors, pageErrors, workerCspViolations }));
     }
+    for (const width of [1440, 1366, 390, 360]) {
+      await cdp.send('Emulation.setDeviceMetricsOverride', {width, height: 800, deviceScaleFactor: 1, mobile: width < 500});
+      await evalJs(`(() => {
+        const sheet = document.querySelector('#ladder');
+        if (sheet.scrollWidth > sheet.clientWidth || document.documentElement.scrollWidth > innerWidth)
+          throw new Error('Comparison overflow at ' + innerWidth);
+        for (const button of sheet.querySelectorAll('td button')) {
+          const range = document.createRange();
+          range.selectNodeContents(button);
+          if (range.getClientRects().length !== 1 || button.scrollWidth > button.clientWidth)
+            throw new Error('Floor wraps or clips at ' + innerWidth);
+        }
+      })()`);
+    }
+    await evalJs(`document.querySelector('#size-rows [aria-current] button[title^="Preview 42.125 · Bebop"]').click()`);
+    const picked = await waitForActiveState(evalJs);
+    const tableDelta = await evalJs("document.querySelector('#hero-notice').textContent");
+    if (picked.pair !== custom.pair || picked.provider !== 'Bebop' || picked.wrapNum !== picked.approvalNum ||
+        !tableDelta.includes('table')) throw new Error('Table selection lost: ' + JSON.stringify({ picked, tableDelta }));
     const catalogCount = await evalJs(`(() => {
       document.querySelector('#all-assets').click();
       const count = document.querySelectorAll('#asset-list button').length;
+      const dual = document.querySelector('#dual-provider');
+      dual.click();
+      const matches = [...document.querySelectorAll('#asset-list button')];
+      if (!matches.length || matches.length >= count || matches.some(b => !b.lastChild.textContent.includes(' + ')))
+        throw new Error('Dual-provider filter did not narrow catalog coverage');
+      dual.click();
       const picker = document.querySelector('#catalog');
       if (picker.scrollWidth > picker.clientWidth || document.documentElement.scrollWidth > innerWidth)
         throw new Error('Mobile catalog overflow');
@@ -1312,6 +1332,7 @@ async function main() {
         {
           ok: true,
           catalogCount, customPair: custom.pair, catalogPair: catalogPreview.pair, sizeRows: sizes.length,
+          tableProvider: picked.provider, tableDelta,
           initialState: initial.state,
           initialProvider: initial.provider,
           initialWrap: initial.wrapFigure,

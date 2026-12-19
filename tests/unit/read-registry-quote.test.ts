@@ -39,7 +39,7 @@ import {
 } from '../fixtures/synthetic.ts';
 
 import { parseUsdt } from '../../src/decision/units.ts';
-import { compareFloors, sizesFor, sizeRow } from '../../src/decision/ladder.ts';
+import { compareFloors, floorLabels, sizesFor, sizeRow } from '../../src/decision/ladder.ts';
 
 installOfflineWasmOnlyFetch();
 
@@ -70,12 +70,45 @@ it('catalog preserves symbol, address, decimals and the shared provider set', ()
   assert.ok(!projectBscConfiguration(raw, item.symbol, {...item, decimals: 18}).ok);
 });
 
-it('size comparison deduplicates equivalent amounts and removes expired floors', () => {
+it('table picks set size and route together and requote even for the same size', () => {
+  let state = createInitialState();
+  for (const preset of ['42.125', '42.125', 50] as const) {
+    const pick = changeIntent(state, { ...state.intent, preset, preferredProvider: 'bebop' }, 1000, 1000, 42n);
+    assert.ok(pick.ok && pick.needsFetch);
+    assert.equal(pick.state.generation, state.generation + 1);
+    assert.equal(pick.state.intent.preset, preset);
+    assert.equal(pick.state.intent.preferredProvider, 'bebop');
+    assert.equal(pick.state.tableFloor, 42n);
+    state = pick.state;
+  }
+});
+
+it('size rows distinguish catalog support, missing quotes and validation exclusions', () => {
+  const cfg = projectBscConfiguration(makeSyntheticConfigAll(), 'AAPLB');
+  assert.ok(cfg.ok);
+  const raw = makeSyntheticQuoteResponse({ asset: 'AAPLB', preset: 250, includeBebop: false });
+  const row = sizeRow(250, verifyQuoteBatchResponse(raw, cfg.config, 250, REF_RECEIVED_SEC));
+  assert.ok(row.fynd);
+  assert.equal(row.reasons?.bebop, 'Fynd only');
+  assert.equal(sizeRow(250).reasons?.bebop, 'No quote · Retry');
+  assert.equal(sizeRow(250, undefined, ['fynd']).reasons?.bebop, 'Fynd only');
+  const expired = sizeRow(250, verifyQuoteBatchResponse(raw, cfg.config, 250, REF_FYND_EXPIRY_SEC));
+  assert.equal(expired.reasons?.fynd, 'Expired');
+  assert.match(sizeRow(250, verifyQuoteBatchResponse({}, cfg.config, 250, 1)).reasons?.fynd ?? '', /schema invalid/);
+});
+
+it('size comparison sorts and deduplicates amounts, ranks exact floors in bp and removes expired floors', () => {
   assert.deepEqual(sizesFor('50.0'), [10, 50, 250]);
-  assert.deepEqual(sizesFor('50.1'), [10, 50, 250, '50.1']);
+  assert.deepEqual(sizesFor('50.1'), [10, 50, '50.1', 250]);
+  assert.deepEqual(sizesFor('49.999999999999999999'), [10, '49.999999999999999999', 50, 250]);
   const row = {size: '50.1', fynd: {amount: 1000000000n, expiry: 15}, bebop: {amount: 1500000000n, expiry: 12}};
-  assert.equal(compareFloors(row, 10, 9, 4).lead, 'Bebop ≈$2.00');
-  assert.equal(compareFloors(row, 12, 9, 4).lead, '—');
+  assert.equal(compareFloors(row, 10, 9, 4).lead, 'Bebop +5000.0 bp · ≈$2.00');
+  assert.equal(compareFloors(row, 12, 9, 4).lead, 'No comparison');
+  row.fynd.amount = row.bebop.amount + 1n;
+  const tiny = compareFloors(row, 10, 9, null);
+  assert.equal(tiny.lead, 'Fynd <0.1 bp · USD n/a');
+  const labels = floorLabels(tiny.fynd, tiny.bebop, 9);
+  assert.notEqual(labels.fynd, labels.bebop);
 });
 
 describe('Intent, Config Projection & Dual-Provider Quote Verification (T01–T23)', () => {
