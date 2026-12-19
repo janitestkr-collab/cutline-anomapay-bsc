@@ -176,7 +176,7 @@ export function formatTokenDisplay(
   }
 
   const approx = res.rounded ? '≈' : '';
-  return `${signPrefix}${approx}${res.numericText} ${symbol}`;
+  return `${approx}${signPrefix}${res.numericText} ${symbol}`;
 }
 
 export interface FormattedDelta {
@@ -239,7 +239,7 @@ export function formatComparisonDelta(
     sign,
     exactText,
     absDisplay: `${approx}${res.numericText} ${symbol}`,
-    signedDisplay: `${prefix}${approx}${res.numericText} ${symbol}`,
+    signedDisplay: `${approx}${prefix}${res.numericText} ${symbol}`,
     isTiny: false,
     differenceNote: null,
   };
@@ -424,11 +424,11 @@ export function formatUsdEquivalent(
 
   const signPrefix = sign < 0 ? '-' : signed ? '+' : '';
   if (cents === 0n) {
-    return `${signPrefix}≈<$0.01`;
+    return `≈${signPrefix}<$0.01`;
   }
 
   const dollars = cents / 100n;
   const remCents = (cents % 100n).toString().padStart(2, '0');
   const dollarsStr = dollars.toString().replace(/\B(?=(\d{3})+(?!\d))/g, ',');
-  return `${signPrefix}≈$${dollarsStr}.${remCents}`;
+  return `≈${signPrefix}$${dollarsStr}.${remCents}`;
 }

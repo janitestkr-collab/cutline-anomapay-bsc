@@ -193,6 +193,7 @@ export interface CutlineState {
   readonly baselineProvider: ProviderId | null;
   readonly undoHistory: UndoEntry | null;
   readonly undoNotice: string | null;
+  readonly pendingUndoRefreshNotice: boolean;
   readonly cooldowns: Readonly<Record<string, number>>;
   readonly retryAfterUntilMs: number | null;
   readonly wasmRetryUsed: boolean;
@@ -260,6 +261,7 @@ export function createInitialState(intent: Intent = DEFAULT_INTENT): CutlineStat
     baselineProvider: null,
     undoHistory: null,
     undoNotice: null,
+    pendingUndoRefreshNotice: false,
     cooldowns: {},
     retryAfterUntilMs: null,
     wasmRetryUsed: false,
@@ -566,6 +568,32 @@ function captureLastObserved(state: CutlineState): LastObservedSummary | null {
   };
 }
 
+function formatZeroQuoteStatusMessage(snapshot: CompareSnapshot): string {
+  const details: string[] = [];
+  for (const p of ['fynd', 'bebop'] as const) {
+    const st = snapshot.providerStatuses[p];
+    const name = p === 'bebop' ? 'Bebop' : 'Fynd';
+    if (st.status === 'rejected') {
+      const suffix = st.selector && !st.detail.includes(st.selector) ? ` (${st.selector})` : '';
+      details.push(`${name} returned ${st.detail}${suffix}`);
+    } else if (
+      st.status === 'unavailable' &&
+      st.code !== 'pending' &&
+      st.code !== 'quote_missing' &&
+      st.detail.trim().length > 0
+    ) {
+      details.push(`${name}: ${st.detail}`);
+    } else if (st.status === 'build_failed') {
+      details.push(`${name}: ${st.detail}`);
+    }
+  }
+  if (details.length > 0) {
+    const joined = details.join('; ').replace(/\.+$/, '');
+    return `${snapshot.asset} unavailable: ${joined}.`;
+  }
+  return `No verified quote available for ${snapshot.asset}.`;
+}
+
 function tryFinalizeCompare(
   state: CutlineState,
   nextSnapshot: CompareSnapshot,
@@ -583,6 +611,8 @@ function tryFinalizeCompare(
       expiryReason: null,
       statusMessage: reason,
       snapshot: nextSnapshot,
+      undoNotice: null,
+      pendingUndoRefreshNotice: false,
     };
   }
 
@@ -600,8 +630,10 @@ function tryFinalizeCompare(
       ...state,
       phase: 'unavailable',
       expiryReason: null,
-      statusMessage: `No verified quote available for ${nextSnapshot.asset}.`,
+      statusMessage: formatZeroQuoteStatusMessage(nextSnapshot),
       snapshot: nextSnapshot,
+      undoNotice: null,
+      pendingUndoRefreshNotice: false,
     };
   }
 
@@ -614,6 +646,8 @@ function tryFinalizeCompare(
         expiryReason: null,
         statusMessage: 'Check device time',
         snapshot: nextSnapshot,
+        undoNotice: null,
+        pendingUndoRefreshNotice: false,
       };
     }
     if (timing.status === 'expired') {
@@ -623,6 +657,8 @@ function tryFinalizeCompare(
         expiryReason: timing.reason,
         statusMessage: timing.reason === 'permit2_expired' ? 'Local preview deadline expired' : 'Quote expired',
         snapshot: nextSnapshot,
+        undoNotice: null,
+        pendingUndoRefreshNotice: false,
       };
     }
     if (timing.status === 'stale') {
@@ -632,6 +668,8 @@ function tryFinalizeCompare(
         expiryReason: 'block_stale',
         statusMessage: 'Block state stale',
         snapshot: nextSnapshot,
+        undoNotice: null,
+        pendingUndoRefreshNotice: false,
       };
     }
     return {
@@ -652,6 +690,8 @@ function tryFinalizeCompare(
       expiryReason: null,
       statusMessage: 'Local preview unavailable',
       snapshot: nextSnapshot,
+      undoNotice: null,
+      pendingUndoRefreshNotice: false,
     };
   }
 
@@ -663,6 +703,8 @@ function tryFinalizeCompare(
       expiryReason: null,
       statusMessage: 'Check device time',
       snapshot: nextSnapshot,
+      undoNotice: null,
+      pendingUndoRefreshNotice: false,
     };
   }
   if (timing.status === 'expired') {
@@ -672,6 +714,8 @@ function tryFinalizeCompare(
       expiryReason: timing.reason,
       statusMessage: timing.reason === 'permit2_expired' ? 'Local preview deadline expired' : 'Quote expired',
       snapshot: nextSnapshot,
+      undoNotice: null,
+      pendingUndoRefreshNotice: false,
       lastObserved: captureLastObserved({ ...state, snapshot: nextSnapshot }),
     };
   }
@@ -682,6 +726,8 @@ function tryFinalizeCompare(
       expiryReason: 'block_stale',
       statusMessage: 'Block state stale',
       snapshot: nextSnapshot,
+      undoNotice: null,
+      pendingUndoRefreshNotice: false,
       lastObserved: captureLastObserved({ ...state, snapshot: nextSnapshot }),
     };
   }
@@ -692,6 +738,8 @@ function tryFinalizeCompare(
       expiryReason: null,
       statusMessage: 'Refresh required',
       snapshot: nextSnapshot,
+      undoNotice: null,
+      pendingUndoRefreshNotice: false,
       lastObserved: captureLastObserved({ ...state, snapshot: nextSnapshot }),
     };
   }
@@ -708,6 +756,8 @@ function tryFinalizeCompare(
     expiryReason: null,
     statusMessage: '',
     snapshot: nextSnapshot,
+    undoNotice: state.pendingUndoRefreshNotice ? 'Quotes refreshed' : state.undoNotice,
+    pendingUndoRefreshNotice: false,
     lastObserved: {
       asset: nextSnapshot.asset,
       preset: nextSnapshot.preset,
@@ -847,6 +897,8 @@ export function applyCompareError(
       ...state.snapshot,
       ...(extra?.bsc ? { bsc: extra.bsc } : {}),
     },
+    undoNotice: null,
+    pendingUndoRefreshNotice: false,
     cooldowns: nextCooldowns,
     retryAfterUntilMs: retryUntil,
   };
@@ -875,6 +927,7 @@ export function startRefreshGeneration(
     statusMessage: 'Reading BNB Chain',
     snapshot: createEmptySnapshot(nextGen, state.intent.asset, state.intent.preset),
     undoNotice: null,
+    pendingUndoRefreshNotice: false,
     cooldowns: activeCooldowns,
     retryAfterUntilMs: activeRetry,
     wasmRetryUsed: options?.resetWasmRetry ? false : state.wasmRetryUsed,
@@ -923,6 +976,7 @@ export function switchProvider(
       baselineProvider: ticked.baselineProvider,
     },
     undoNotice: null,
+    pendingUndoRefreshNotice: false,
     lastObserved: {
       asset: ticked.snapshot.asset,
       preset: ticked.snapshot.preset,
@@ -991,6 +1045,7 @@ export function changeIntent(
         baselineProvider: state.baselineProvider,
       },
       undoNotice: null,
+      pendingUndoRefreshNotice: false,
       cooldowns: activeCooldowns,
       wasmRetryUsed: false,
     },
@@ -1009,6 +1064,38 @@ export function undoLastIntent(
   monoNowMs: number,
 ): { readonly state: CutlineState; readonly needsRefresh: boolean } {
   if (!state.undoHistory) {
+    if (
+      state.baselineProvider &&
+      state.baselineProvider !== state.intent.preferredProvider &&
+      state.phase === 'ready'
+    ) {
+      const timing = evaluateCompareTiming(state.snapshot, wallNowMs, monoNowMs);
+      const joined = getVerifiedJoinedProviders(state.snapshot);
+      if (timing.status === 'ok' && joined.includes(state.baselineProvider)) {
+        const targetProvider = state.baselineProvider;
+        const q = state.snapshot.quotes[targetProvider]!;
+        return {
+          needsRefresh: false,
+          state: {
+            ...state,
+            intent: { ...state.intent, preferredProvider: targetProvider },
+            baselineProvider: null,
+            undoHistory: null,
+            undoNotice: null,
+            pendingUndoRefreshNotice: false,
+            lastObserved: {
+              asset: state.snapshot.asset,
+              preset: state.snapshot.preset,
+              selectedProvider: targetProvider,
+              buyAmount: q.buyAmount,
+              minBuyAmount: q.minBuyAmount,
+              observedAtSec: q.receivedAtSec,
+              expirySec: q.expirySec,
+            },
+          },
+        };
+      }
+    }
     return { state, needsRefresh: false };
   }
 
@@ -1038,6 +1125,7 @@ export function undoLastIntent(
           baselineProvider,
           undoHistory: null,
           undoNotice: null,
+          pendingUndoRefreshNotice: false,
           lastObserved: {
             asset: savedSnapshot.asset,
             preset: savedSnapshot.preset,
@@ -1052,7 +1140,7 @@ export function undoLastIntent(
     }
   }
 
-  // Snapshot absent or expired/stale/locked -> restore selection ONLY and require fresh quote (T47)
+  // Snapshot absent or expired/stale/locked -> restore selection ONLY and request fresh quote (T47, U-P1-1)
   return {
     needsRefresh: true,
     state: {
@@ -1061,14 +1149,37 @@ export function undoLastIntent(
       intent: previousIntent,
       phase: 'loading',
       expiryReason: null,
-      statusMessage: 'Quotes refreshed',
+      statusMessage: 'Refreshing restored pair\u2026',
       snapshot: createEmptySnapshot(nextGen, previousIntent.asset, previousIntent.preset),
       baselineProvider: null,
       undoHistory: null,
-      undoNotice: 'Quotes refreshed',
+      undoNotice: null,
+      pendingUndoRefreshNotice: true,
       wasmRetryUsed: false,
     },
   };
+}
+
+export function hasUndoAction(state: CutlineState, view: DerivedCompareView): boolean {
+  if (state.undoHistory !== null) {
+    return true;
+  }
+  return (
+    view.mode === 'dual' &&
+    !view.switchLocked &&
+    state.baselineProvider !== null &&
+    state.baselineProvider !== view.activeProvider
+  );
+}
+
+export function getSingleProviderUndoLabel(currentIntent: Intent, previousIntent: Intent): string {
+  if (previousIntent.asset !== currentIntent.asset) {
+    return 'Undo asset change';
+  }
+  if (previousIntent.preset !== currentIntent.preset) {
+    return 'Undo amount change';
+  }
+  return 'Undo';
 }
 
 export function applyTimingTick(
@@ -1143,7 +1254,28 @@ export function applyTimingTick(
 }
 
 export function applyOfflineTransition(state: CutlineState): CutlineState {
-  if (state.phase === 'offline') {
+  const nextInspector: ReceiptInspectorState =
+    state.inspector.phase === 'checking'
+      ? {
+          ...state.inspector,
+          requestId: state.inspector.requestId + 1,
+          phase: 'done',
+          record: {
+            status: 'rpc_unavailable',
+            label: 'Offline — reconnect to check receipt.',
+            receipt: null,
+            galileoHealth: null,
+            matchedNullifiers: 0,
+            totalNullifiers: 0,
+            observedAtSec: Math.floor(Date.now() / 1000),
+            rpcEndpoint: null,
+            reason: 'offline',
+          },
+          validationError: null,
+        }
+      : state.inspector;
+
+  if (state.phase === 'offline' && nextInspector === state.inspector && !state.undoNotice && !state.pendingUndoRefreshNotice) {
     return state;
   }
   return {
@@ -1152,7 +1284,10 @@ export function applyOfflineTransition(state: CutlineState): CutlineState {
     phase: 'offline',
     expiryReason: null,
     statusMessage: 'Offline — reconnect to refresh',
+    undoNotice: null,
+    pendingUndoRefreshNotice: false,
     lastObserved: captureLastObserved(state),
+    inspector: nextInspector,
   };
 }
 
@@ -1409,6 +1544,14 @@ export function formatUtcTime(unixSec: number): string {
   return `${hh}:${mm}:${ss} UTC`;
 }
 
+export function formatUtcDateTime(unixSec: number): string {
+  const d = new Date(unixSec * 1000);
+  const yyyy = String(d.getUTCFullYear()).padStart(4, '0');
+  const mo = String(d.getUTCMonth() + 1).padStart(2, '0');
+  const dd = String(d.getUTCDate()).padStart(2, '0');
+  return `${yyyy}-${mo}-${dd} ${formatUtcTime(unixSec)}`;
+}
+
 /**
  * Explicit public summary copy string (§2.2, T59):
  * Contains ONLY sample status, observation time, pair, providers, exact atomic amounts,
@@ -1428,7 +1571,7 @@ export function buildPublicSummaryCopyText(
 
   if (snapshot.bsc) {
     lines.push(
-      `BSC block observed: ${snapshot.bsc.blockNumber} at ${formatUtcTime(snapshot.bsc.observedAtSec)}`,
+      `BSC block observed: ${snapshot.bsc.blockNumber} at ${formatUtcDateTime(snapshot.bsc.observedAtSec)}`,
     );
   }
 
@@ -1447,7 +1590,7 @@ export function buildPublicSummaryCopyText(
     if (!q || !b) continue;
     const name = p === 'bebop' ? 'Bebop' : 'Fynd';
     lines.push(
-      `${name}: quote=${formatUnitsExact(q.buyAmount)} ${q.buySymbol} (${q.buyAmount.toString()} atomic) | wrap/min=${formatUnitsExact(b.outputM)} ${q.buySymbol} (${b.outputM.toString()} atomic) | expires=${formatUtcTime(q.expirySec)} | scope=${q.verificationScope}`,
+      `${name}: quote=${formatUnitsExact(q.buyAmount)} ${q.buySymbol} (${q.buyAmount.toString()} atomic) | wrap/min=${formatUnitsExact(b.outputM)} ${q.buySymbol} (${b.outputM.toString()} atomic) | expires=${formatUtcDateTime(q.expirySec)} | scope=${q.verificationScope}`,
     );
   }
 

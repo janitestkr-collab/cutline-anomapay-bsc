@@ -18,6 +18,8 @@ import {
   createInitialState,
   deriveCompareView,
   getCommonMonoMs,
+  getSingleProviderUndoLabel,
+  hasUndoAction,
   resetStateForPageLifecycle,
   setInspectorInputText,
   startInspectorCheck,
@@ -27,7 +29,7 @@ import {
   type CutlineState,
   type DerivedCompareView,
 } from './decision/state.ts';
-import { formatTokenDisplay, formatUsdEquivalent } from './decision/units.ts';
+import { formatDistinctPair, formatTokenDisplay, formatUsdEquivalent } from './decision/units.ts';
 import {
   DEFAULT_INTENT,
   type AssetId,
@@ -130,24 +132,44 @@ function terminateAllWorkers(): void {
   terminateInspectorWorker();
 }
 
+function stripTrailingPeriod(text: string): string {
+  return text.endsWith('.') ? text.slice(0, -1) : text;
+}
+
 function buildReasonText(currentState: CutlineState, view: DerivedCompareView): string {
   if (view.mode === 'dual' && view.comparison) {
-    if (view.baselineLine && currentState.baselineProvider && view.activeBuild) {
+    if (view.baselineLine && currentState.baselineProvider && view.activeBuild && view.activeQuote) {
       const baseBuild = currentState.snapshot.builds[currentState.baselineProvider];
+      const baseQuote = currentState.snapshot.quotes[currentState.baselineProvider];
       const usdPrice = currentState.snapshot.price?.usdPrice ?? null;
+      const deltaFromBase = baseBuild ? view.activeBuild.outputM - baseBuild.outputM : 0n;
       const baseUsd =
-        baseBuild && usdPrice !== null
-          ? formatUsdEquivalent(view.activeBuild.outputM - baseBuild.outputM, usdPrice, { signed: true })
+        baseBuild && deltaFromBase !== 0n && usdPrice !== null
+          ? formatUsdEquivalent(deltaFromBase, usdPrice, { signed: true })
           : null;
       const usdPart = baseUsd ? ` (${baseUsd})` : '';
       if (view.comparison.rankingInverted) {
         const quoteDir = view.comparison.deltaQuote > 0n ? 'lower' : 'higher';
-        return `${view.baselineLine}, despite a ${quoteDir} quote.${usdPart}`;
+        let quotePairPart = '';
+        if (baseQuote) {
+          const qPair = formatDistinctPair(
+            view.activeQuote.buyAmount,
+            baseQuote.buyAmount,
+            currentState.intent.asset,
+          );
+          const activeQNum = qPair.aText.split(' ')[0] ?? qPair.aText;
+          const baseQNum = qPair.bText.split(' ')[0] ?? qPair.bText;
+          quotePairPart = ` (${activeQNum} vs ${baseQNum})`;
+        }
+        return `${view.baselineLine}${usdPart}, despite a ${quoteDir} quote${quotePairPart}.`;
       }
-      return `${view.baselineLine}.${usdPart}`;
+      return `${view.baselineLine}${usdPart}.`;
     }
-    const usdPart = view.deltaWrapUsdDisplay ? ` (${view.deltaWrapUsdDisplay})` : '';
-    return `${view.comparison.headlineReason}${usdPart}`;
+    const usdPart =
+      view.comparison.deltaWrap !== 0n && view.deltaWrapUsdDisplay
+        ? ` (${view.deltaWrapUsdDisplay})`
+        : '';
+    return `${stripTrailingPeriod(view.comparison.headlineReason)}${usdPart}.`;
   }
 
   if (view.mode === 'single') {
@@ -257,6 +279,12 @@ function renderUI(options?: { readonly animateSwitch?: boolean; readonly announc
     if (state.undoNotice) {
       heroEls.noticeEl.textContent = state.undoNotice;
       heroEls.noticeEl.hidden = false;
+    } else if (
+      state.pendingUndoRefreshNotice &&
+      (state.phase === 'loading' || state.phase === 'building_locally')
+    ) {
+      heroEls.noticeEl.textContent = 'Refreshing restored pair\u2026';
+      heroEls.noticeEl.hidden = false;
     } else {
       heroEls.noticeEl.textContent = '';
       heroEls.noticeEl.hidden = true;
@@ -295,7 +323,7 @@ function renderUI(options?: { readonly animateSwitch?: boolean; readonly announc
     // 5. Single primary lime CTA & quiet Undo button (hidden on initial load!)
     const cta = heroEls.primaryCtaBtn;
     const undoBtn = heroEls.undoBtn;
-    const hasUndo = state.undoHistory !== null;
+    const hasUndo = hasUndoAction(state, view);
 
     if (view.mode === 'dual' && view.otherProvider) {
       cta.textContent = `Preview ${providerName(view.otherProvider)}`;
@@ -303,8 +331,8 @@ function renderUI(options?: { readonly animateSwitch?: boolean; readonly announc
       cta.dataset['targetProvider'] = view.otherProvider;
       cta.disabled = view.switchLocked;
       undoBtn.hidden = !hasUndo;
-    } else if (view.mode === 'single' && hasUndo) {
-      cta.textContent = 'Undo asset change';
+    } else if (view.mode === 'single' && state.undoHistory !== null) {
+      cta.textContent = getSingleProviderUndoLabel(state.intent, state.undoHistory.previousIntent);
       cta.dataset['action'] = 'undo';
       delete cta.dataset['targetProvider'];
       cta.disabled = false;
@@ -316,7 +344,7 @@ function renderUI(options?: { readonly animateSwitch?: boolean; readonly announc
       cta.disabled = isNavigatorOffline();
       undoBtn.hidden = !hasUndo;
     } else if (state.phase === 'loading' || state.phase === 'building_locally') {
-      cta.textContent = state.phase === 'building_locally' ? 'Building locally...' : 'Reading BNB Chain...';
+      cta.textContent = state.phase === 'building_locally' ? 'Building locally\u2026' : 'Reading BNB Chain\u2026';
       cta.dataset['action'] = 'none';
       delete cta.dataset['targetProvider'];
       cta.disabled = true;
@@ -586,6 +614,33 @@ export function runUndo(): void {
 
 export function runInspectReceipt(txHashText: string): void {
   state = setInspectorInputText(state, txHashText);
+  if (isNavigatorOffline()) {
+    terminateInspectorWorker();
+    const nextReqId = state.inspector.requestId + 1;
+    state = {
+      ...state,
+      inspector: {
+        ...state.inspector,
+        requestId: nextReqId,
+        phase: 'done',
+        record: {
+          status: 'rpc_unavailable',
+          label: 'Offline — reconnect to check receipt.',
+          receipt: null,
+          galileoHealth: null,
+          matchedNullifiers: 0,
+          totalNullifiers: 0,
+          observedAtSec: Math.floor(Date.now() / 1000),
+          rpcEndpoint: null,
+          reason: 'offline',
+        },
+        validationError: null,
+      },
+    };
+    renderUI({ announce: 'Offline. Reconnect to check receipt.' });
+    return;
+  }
+
   const started = startInspectorCheck(state);
   state = started.state;
   renderUI();
@@ -851,7 +906,7 @@ function handleTick(): void {
     const next = applyOfflineTransition(state);
     if (next !== state) {
       clearGenerationTimeout();
-      terminateCompareWorkers();
+      terminateAllWorkers();
       state = next;
       renderUI({ announce: 'Offline.' });
     }
@@ -905,7 +960,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
 
     window.addEventListener('offline', () => {
       clearGenerationTimeout();
-      terminateCompareWorkers();
+      terminateAllWorkers();
       state = applyOfflineTransition(state);
       renderUI({ announce: 'Offline.' });
     });

@@ -250,7 +250,7 @@ export function verifyProtocolAdapterReceipt(params: {
       ok: false,
       status: 'outside_scope',
       code: 'outside_direct_adapter_scope',
-      detail: 'Outside direct adapter scope',
+      detail: `Outside direct adapter scope (Cutline verifies direct calls to BSC ProtocolAdapter ${PINS.protocolAdapterAddress.slice(0, 6)}\u2026${PINS.protocolAdapterAddress.slice(-4)}).`,
     };
   }
 

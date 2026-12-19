@@ -235,10 +235,14 @@ export function verifySwapEvmCalls(
   }
 
   const providerName = quote.provider === 'bebop' ? 'Bebop' : 'Fynd';
+  const routerVerificationNote =
+    quote.provider === 'bebop' && quote.hooksCount !== undefined
+      ? `${quote.verificationScope} (${quote.hooksCount} hook${quote.hooksCount === 1 ? '' : 's'}, unverified)`
+      : quote.verificationScope;
   const callsSummary: readonly [PublicCallSummary, PublicCallSummary, PublicCallSummary] = [
     {
       index: 0,
-      label: `USDT approve -> ${providerName} router`,
+      label: `USDT approve \u2192 ${providerName} router`,
       target: config.tokenA.address,
       selector: approveA.data.slice(0, 10).toLowerCase() as Hex,
       amountAtomic: amountA,
@@ -249,11 +253,11 @@ export function verifySwapEvmCalls(
       label: `${providerName} router call`,
       target: expectedRouter,
       selector: quote.selector,
-      verificationNote: quote.verificationScope,
+      verificationNote: routerVerificationNote,
     },
     {
       index: 2,
-      label: `${config.tokenB.symbol} approve -> Permit2`,
+      label: `${config.tokenB.symbol} approve \u2192 Permit2`,
       target: config.tokenB.address,
       selector: approveB.data.slice(0, 10).toLowerCase() as Hex,
       amountAtomic: amountB,
@@ -605,7 +609,7 @@ export function verifySwapParametersInvariants(params: {
         {
           id: 'CU2',
           title: 'Public trade',
-          detail: `3 bound calls: USDT approve -> ${providerName} (${quote.selector}) -> ${buySymbol} Permit2 approve (${outFormatted} ${buySymbol}, value 0).`,
+          detail: `3 bound calls: USDT approve \u2192 ${providerName} (${quote.selector}) \u2192 ${buySymbol} Permit2 approve (${outFormatted} ${buySymbol}, value 0).`,
         },
         {
           id: 'CU3',

@@ -1,10 +1,10 @@
 {
   "name": "cutline",
-  "version": "1.0.0",
+  "version": "2.0.0",
   "private": true,
   "type": "module",
   "license": "MIT",
-  "description": "Check a shielded AnomaPay swap on BNB Chain against a local target that stays in the browser tab.",
+  "description": "Shielded Swap X-Ray for AnomaPay on BNB Smart Chain: compare live routes and inspect what stays public before you sign.",
   "engines": {
     "node": ">=22.0.0"
   },

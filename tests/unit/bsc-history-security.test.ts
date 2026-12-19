@@ -563,6 +563,7 @@ describe('Wire Limits, BSC State, Dynamic Receipt + Galileo, Privacy & CSP (T52â
     const copy = buildPublicSummaryCopyText(st, wallMs + 1000, monoMs + 1000);
     assert.ok(copy.includes('Sample only'));
     assert.ok(copy.includes('250 USDT -> SPYB'));
+    assert.match(copy, /\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC/, 'Copy summary must include full YYYY-MM-DD HH:MM:SS UTC date');
     assert.ok(copy.includes(fyndQ.minBuyAmount.toString()));
     assert.ok(!copy.includes(PINS.exampleReceiptTxHash), 'Pasted receipt hash must NOT appear in copy summary');
     assert.ok(!copy.includes('quoteId'));
@@ -608,5 +609,31 @@ describe('Wire Limits, BSC State, Dynamic Receipt + Galileo, Privacy & CSP (T52â
       assert.ok(!/[A-Z]:\\Users\\/i.test(content), `${rel} must not leak local paths`);
       assert.ok(!/F:\\AutonomousWork/i.test(content), `${rel} must not leak workspace paths`);
     }
+  });
+
+  it('T68: network.worker posts build_swap_batch and closes armPort strictly BEFORE compare_read_ready', () => {
+    const workerSrc = readFileSync(resolve(REPO_ROOT, 'src/read/network.worker.ts'), 'utf8');
+    const portPostIdx = workerSrc.indexOf("type: 'build_swap_batch'");
+    const portCloseIdx = workerSrc.indexOf('armPort.close()', portPostIdx);
+    const readReadyIdx = workerSrc.indexOf("type: 'compare_read_ready'", workerSrc.indexOf('async function runCompareGeneration'));
+    assert.ok(portPostIdx > 0 && portCloseIdx > portPostIdx && readReadyIdx > portCloseIdx, 'armPort handoff must precede compare_read_ready');
+  });
+
+  it('T69: Outside-scope receipt names ProtocolAdapter and src/styles.css contains zero leaked Hallmark comments', () => {
+    const fix = makeSyntheticReceiptFixtures({ to: '0x000000000000000000000000000000000000cafe' });
+    const res = verifyProtocolAdapterReceipt({
+      requestedTxHash: PINS.exampleReceiptTxHash,
+      chainIdHex: '0x38',
+      receiptRaw: fix.receipt,
+      blockRaw: fix.block,
+    });
+    assert.equal(res.ok, false);
+    if (!res.ok) {
+      assert.equal(res.status, 'outside_scope');
+      assert.match(res.detail, /ProtocolAdapter/);
+    }
+
+    const css = readFileSync(resolve(REPO_ROOT, 'src/styles.css'), 'utf8');
+    assert.ok(!/\/\*\s*Hallmark/i.test(css), 'Public src/styles.css must not contain internal Hallmark comments');
   });
 });

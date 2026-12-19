@@ -118,8 +118,8 @@ export function formatOffchainExpiryText(
     const fyndSec = Math.max(0, Math.ceil(fyndT.quoteRemainingMs / 1000));
     const bebopSec = Math.max(0, Math.ceil(bebopT.quoteRemainingMs / 1000));
     const minQuoteSec = Math.min(fyndSec, bebopSec);
-    if (effSec < minQuoteSec) {
-      return `Fynd ${fyndSec}s, Bebop ${bebopSec}s (local ${effSec}s)`;
+    if (minQuoteSec - effSec >= 5) {
+      return `Fynd ${fyndSec}s, Bebop ${bebopSec}s (Permit2 ${effSec}s)`;
     }
     return `Fynd ${fyndSec}s, Bebop ${bebopSec}s`;
   }
@@ -128,8 +128,8 @@ export function formatOffchainExpiryText(
   if (singleProvider) {
     const qSec = Math.max(0, Math.ceil(per[singleProvider]!.quoteRemainingMs / 1000));
     const name = providerLabel(singleProvider);
-    if (effSec < qSec) {
-      return `${name} ${qSec}s (local ${effSec}s)`;
+    if (qSec - effSec >= 5) {
+      return `${name} ${qSec}s (Permit2 ${effSec}s)`;
     }
     return `Quote expires ${qSec}s`;
   }
@@ -197,9 +197,9 @@ export class SplitLedgerController {
       const pName = providerLabel(obs.selectedProvider);
       this.els.routerDesktop.textContent = `Router ${pName}`;
       this.els.routerMobile.textContent = pName;
-      this.els.approvalNum.textContent = '...';
+      this.els.approvalNum.textContent = '\u2026';
       this.els.approvalUnit.textContent = asset;
-      this.els.wrapNum.textContent = '...';
+      this.els.wrapNum.textContent = '\u2026';
       this.els.wrapUnit.textContent = asset;
       this.els.sameLabel.textContent = 'Same amount';
 
@@ -211,9 +211,9 @@ export class SplitLedgerController {
       const pName = providerLabel(state.intent.preferredProvider);
       this.els.routerDesktop.textContent = `Router ${pName}`;
       this.els.routerMobile.textContent = pName;
-      this.els.approvalNum.textContent = '...';
+      this.els.approvalNum.textContent = '\u2026';
       this.els.approvalUnit.textContent = asset;
-      this.els.wrapNum.textContent = '...';
+      this.els.wrapNum.textContent = '\u2026';
       this.els.wrapUnit.textContent = asset;
       this.els.sameLabel.textContent = 'Same amount';
       this.els.offchainQuoteLine.textContent =

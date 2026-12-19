@@ -10,6 +10,7 @@ import {
 import { PINS, projectBscConfiguration, verifyQuoteBatchResponse, verifyTokenPriceResponse } from '../../src/read/registry.ts';
 import {
   applyBuildBatchResult,
+  applyCompareError,
   applyCompareReadReady,
   applyOfflineTransition,
   applyOnlineTransition,
@@ -18,12 +19,19 @@ import {
   createInitialState,
   deriveCompareView,
   evaluateCompareTiming,
+  formatUtcDateTime,
+  getSingleProviderUndoLabel,
+  hasUndoAction,
   resetStateForPageLifecycle,
+  startInspectorCheck,
+  setInspectorInputText,
   startRefreshGeneration,
   switchProvider,
   undoLastIntent,
   type CutlineState,
 } from '../../src/decision/state.ts';
+import { formatOffchainExpiryText } from '../../src/ui/ledger.ts';
+import { formatReceiptHeading, selectInspectedBundleProvider } from '../../src/ui/trace.ts';
 import {
   REF_BEBOP_AMOUNT,
   REF_BEBOP_EXPIRY_SEC,
@@ -254,13 +262,13 @@ describe('Delta Math, Display Formatting, USD Prices, Switching, Undo & Timing (
     );
     assert.equal(check.ok, true);
 
-    // Exact atomic delta: 0.002914376471097943 * 732.71348514 = $2.13540... -> ≈$2.14
+    // Exact atomic delta: 0.002914376471097943 * 732.71348514 = $2.13540... -> ≈+$2.14
     const deltaUsd = formatUsdEquivalent(REF_EXPECTED_DELTA_WRAP, check.price.usdPrice, { signed: true });
-    assert.equal(deltaUsd, '+≈$2.14');
+    assert.equal(deltaUsd, '≈+$2.14');
 
     // Tiny negative atomic amount never renders "-$0.00"
     const tinyNegUsd = formatUsdEquivalent(-1n, check.price.usdPrice, { signed: true });
-    assert.equal(tinyNegUsd, '-≈<$0.01');
+    assert.equal(tinyNegUsd, '≈-<$0.01');
   });
 
   it('T45: Switching provider twice updates both quantities and baseline copy with ZERO new quote requests', () => {
@@ -277,7 +285,7 @@ describe('Delta Math, Display Formatting, USD Prices, Switching, Undo & Timing (
     const view1 = deriveCompareView(switched1, wallMs + 2_000, monoMs + 2_000);
     assert.equal(view1.activeProvider, 'bebop');
     assert.equal(view1.wrapDisplay, '≈0.340662 SPYB');
-    assert.equal(view1.baselineLine, '+≈0.002914 SPYB vs Fynd');
+    assert.equal(view1.baselineLine, '≈+0.002914 SPYB vs Fynd');
 
     // Switch 2: Bebop -> Fynd
     const switched2 = switchProvider(switched1, 'fynd', wallMs + 4_000, monoMs + 4_000);
@@ -287,7 +295,7 @@ describe('Delta Math, Display Formatting, USD Prices, Switching, Undo & Timing (
     const view2 = deriveCompareView(switched2, wallMs + 4_000, monoMs + 4_000);
     assert.equal(view2.activeProvider, 'fynd');
     assert.equal(view2.wrapDisplay, '≈0.337748 SPYB');
-    assert.equal(view2.baselineLine, '-≈0.002914 SPYB vs Bebop');
+    assert.equal(view2.baselineLine, '≈-0.002914 SPYB vs Bebop');
   });
 
   it('T46: Undo during in-flight AAPLB request restores SPYB+Bebop cleanly and drops late AAPLB response', () => {
@@ -360,9 +368,64 @@ describe('Delta Math, Display Formatting, USD Prices, Switching, Undo & Timing (
     assert.equal(undone.state.intent.asset, 'SPYB');
     assert.equal(undone.state.intent.preferredProvider, 'bebop');
     assert.equal(undone.state.phase, 'loading');
-    assert.equal(undone.state.undoNotice, 'Quotes refreshed');
+    assert.equal(undone.state.undoNotice, null, 'Must not show Quotes refreshed before refresh succeeds');
+    assert.equal(undone.state.pendingUndoRefreshNotice, true);
     assert.equal(Object.keys(undone.state.snapshot.quotes).length, 0);
     assert.equal(deriveCompareView(undone.state, wallMs + 90_000, monoMs + 90_000).mode, 'inactive');
+
+    // Finalizing with fresh quotes/builds promotes "Quotes refreshed"
+    const freshWall = wallMs + 91_000;
+    const freshMono = monoMs + 91_000;
+    const freshSec = Math.floor(freshWall / 1000);
+    const freshBsc = makeSyntheticPublicBsc({
+      observedAtSec: freshSec,
+      observedWallMs: freshWall,
+      observedMonoMs: freshMono,
+      blockTimestampSec: freshSec - 1,
+    });
+    const baseFreshQ = makeSyntheticPublicQuote('fynd', {
+      receivedAtSec: freshSec,
+      receivedWallMs: freshWall,
+      receivedMonoMs: freshMono,
+      expirySec: freshSec + 300,
+    });
+    const freshFyndQ = {
+      ...baseFreshQ,
+      binding: { ...baseFreshQ.binding, generation: undone.state.generation },
+    };
+    const freshFyndB = makeSyntheticPublicBuild(freshFyndQ, {
+      permit2DeadlineSec: freshSec + 60,
+      builtWallMs: freshWall,
+      builtMonoMs: freshMono,
+    });
+    let refreshed = applyCompareReadReady(
+      undone.state,
+      {
+        generation: undone.state.generation,
+        asset: 'SPYB',
+        preset: 250,
+        bsc: freshBsc,
+        price: null,
+        supportedProviders: ['fynd'],
+        providerStatuses: {
+          fynd: { status: 'verified' },
+          bebop: { status: 'unavailable', code: 'quote_missing', detail: 'One quote unavailable' },
+        },
+        unknownProviders: [],
+        quotes: { fynd: freshFyndQ },
+      },
+      freshWall,
+      freshMono,
+    );
+    refreshed = applyBuildBatchResult(
+      refreshed,
+      { generation: refreshed.generation, results: { fynd: { ok: true, summary: freshFyndB } } },
+      freshWall,
+      freshMono,
+    );
+    assert.equal(refreshed.phase, 'single_provider');
+    assert.equal(refreshed.undoNotice, 'Quotes refreshed');
+    assert.equal(refreshed.pendingUndoRefreshNotice, false);
   });
 
   it('T48: Initial TTL boundaries allow >=15s and enforce per-provider caps (Bebop <=120s, Fynd <=360s)', () => {
@@ -509,5 +572,181 @@ describe('Delta Math, Display Formatting, USD Prices, Switching, Undo & Timing (
     assert.equal(Object.keys(wiped.snapshot.quotes).length, 0);
     assert.equal(wiped.cooldowns['quote:SPYB:250'], wallMs + 30_000);
     assert.equal(wiped.phase, 'rate_limited');
+  });
+
+  it('T61: Expired-Undo failure or offline clears pendingUndoRefreshNotice and never displays stale Quotes refreshed', () => {
+    const wallMs = REF_RECEIVED_SEC * 1000;
+    const monoMs = 100_000;
+    const spybBebop = switchProvider(makeReadyDualState({ wallMs, monoMs }), 'bebop', wallMs + 1_000, monoMs + 1_000);
+    const moved = changeIntent(
+      spybBebop,
+      { asset: 'AAPLB', preset: 250, preferredProvider: 'bebop' },
+      wallMs + 2_000,
+      monoMs + 2_000,
+    );
+    assert.equal(moved.ok, true);
+    const undone = undoLastIntent(moved.state, wallMs + 90_000, monoMs + 90_000);
+    assert.equal(undone.state.pendingUndoRefreshNotice, true);
+    assert.equal(undone.state.undoNotice, null);
+
+    const errored = applyCompareError(undone.state, undone.state.generation, 'unavailable', 'Could not fetch live swap quotes.');
+    assert.equal(errored.undoNotice, null);
+    assert.equal(errored.pendingUndoRefreshNotice, false);
+
+    const offlined = applyOfflineTransition(undone.state);
+    assert.equal(offlined.undoNotice, null);
+    assert.equal(offlined.pendingUndoRefreshNotice, false);
+  });
+
+  it('T62: Dynamic single-provider Undo CTA label reflects asset vs preset change; baseline Undo stays synced after AAPLB Undo', () => {
+    assert.equal(
+      getSingleProviderUndoLabel(
+        { asset: 'AAPLB', preset: 250, preferredProvider: 'fynd' },
+        { asset: 'SPYB', preset: 250, preferredProvider: 'bebop' },
+      ),
+      'Undo asset change',
+    );
+    assert.equal(
+      getSingleProviderUndoLabel(
+        { asset: 'AAPLB', preset: 50, preferredProvider: 'fynd' },
+        { asset: 'AAPLB', preset: 250, preferredProvider: 'fynd' },
+      ),
+      'Undo amount change',
+    );
+    assert.equal(
+      getSingleProviderUndoLabel(
+        { asset: 'AAPLB', preset: 250, preferredProvider: 'fynd' },
+        { asset: 'AAPLB', preset: 250, preferredProvider: 'bebop' },
+      ),
+      'Undo',
+    );
+
+    const wallMs = REF_RECEIVED_SEC * 1000;
+    const monoMs = 100_000;
+    const spybFynd = makeReadyDualState({ wallMs, monoMs });
+    const spybBebop = switchProvider(spybFynd, 'bebop', wallMs + 1_000, monoMs + 1_000);
+    const moved = changeIntent(
+      spybBebop,
+      { asset: 'AAPLB', preset: 250, preferredProvider: 'bebop' },
+      wallMs + 2_000,
+      monoMs + 2_000,
+    );
+    assert.equal(moved.ok, true);
+    const backToBebop = undoLastIntent(moved.state, wallMs + 3_000, monoMs + 3_000);
+    const viewBebop = deriveCompareView(backToBebop.state, wallMs + 3_000, monoMs + 3_000);
+    assert.equal(backToBebop.state.baselineProvider, 'fynd');
+    assert.equal(hasUndoAction(backToBebop.state, viewBebop), true, 'Undo remains synced when baselineProvider is active');
+
+    // Second Undo restores initial Fynd cleanly and hides Undo again
+    const backToFynd = undoLastIntent(backToBebop.state, wallMs + 4_000, monoMs + 4_000);
+    const viewFynd = deriveCompareView(backToFynd.state, wallMs + 4_000, monoMs + 4_000);
+    assert.equal(backToFynd.state.intent.preferredProvider, 'fynd');
+    assert.equal(backToFynd.state.baselineProvider, null);
+    assert.equal(hasUndoAction(backToFynd.state, viewFynd), false);
+  });
+
+  it('T63: Zero-quote snapshot surfaces rejected provider detail & selector instead of generic fallback', () => {
+    const wallMs = REF_RECEIVED_SEC * 1000;
+    const monoMs = 100_000;
+    let st = createInitialState({ asset: 'AAPLB', preset: 250, preferredProvider: 'fynd' });
+    st = startRefreshGeneration(st, wallMs);
+    const res = applyCompareReadReady(
+      st,
+      {
+        generation: st.generation,
+        asset: 'AAPLB',
+        preset: 250,
+        bsc: makeSyntheticPublicBsc({ observedAtSec: REF_RECEIVED_SEC, observedWallMs: wallMs, observedMonoMs: monoMs }),
+        price: null,
+        supportedProviders: ['fynd'],
+        providerStatuses: {
+          fynd: { status: 'rejected', code: 'unknown_selector', detail: 'Unknown route format', selector: '0xdeadbeef' },
+          bebop: { status: 'unsupported_by_config', reason: 'Bebop is not configured for AAPLB' },
+        },
+        unknownProviders: [],
+        quotes: {},
+      },
+      wallMs,
+      monoMs,
+    );
+    assert.equal(res.phase, 'unavailable');
+    assert.match(res.statusMessage, /AAPLB unavailable: Fynd returned Unknown route format \(0xdeadbeef\)\./);
+  });
+
+  it('T64: Tab 1 Group 3 remains inspectable as Last observed on refresh_required/expired/stale while switching stays locked', () => {
+    const wallMs = REF_RECEIVED_SEC * 1000;
+    const monoMs = 100_000;
+    const ready = makeReadyDualState({ wallMs, monoMs, fyndPermit2OffsetSec: 40, bebopPermit2OffsetSec: 60 });
+
+    // Inline toggle selects Bebop calls while hero remains on Fynd
+    const liveView = deriveCompareView(ready, wallMs + 2_000, monoMs + 2_000);
+    const toggled = selectInspectedBundleProvider(ready, liveView, 'bebop');
+    assert.equal(toggled.provider, 'bebop');
+    assert.equal(toggled.isLastObserved, false);
+
+    // At +36s -> refresh_required (switchLocked=true), Group 3 stays visible as Last observed
+    const refReq = applyTimingTick(ready, wallMs + 36_000, monoMs + 36_000);
+    const refReqView = deriveCompareView(refReq, wallMs + 36_000, monoMs + 36_000);
+    assert.equal(refReq.phase, 'refresh_required');
+    assert.equal(refReqView.switchLocked, true);
+    const inspectedRefReq = selectInspectedBundleProvider(refReq, refReqView, null);
+    assert.equal(inspectedRefReq.provider, 'fynd');
+    assert.equal(inspectedRefReq.isLastObserved, true);
+
+    // At +45s -> expired, Group 3 STILL visible as Last observed
+    const expired = applyTimingTick(ready, wallMs + 45_000, monoMs + 45_000);
+    const expiredView = deriveCompareView(expired, wallMs + 45_000, monoMs + 45_000);
+    assert.equal(expired.phase, 'expired');
+    assert.equal(expiredView.switchLocked, true);
+    const inspectedExp = selectInspectedBundleProvider(expired, expiredView, 'bebop');
+    assert.equal(inspectedExp.provider, 'bebop');
+    assert.equal(inspectedExp.isLastObserved, true);
+  });
+
+  it('T65: Off-chain expiry suppresses Permit2 timer on <5s skew and shows (Permit2 Ns) when >=5s below quote TTL', () => {
+    const wallMs = REF_RECEIVED_SEC * 1000;
+    const monoMs = 100_000;
+    // Bebop quote 60s, Permit2 58s (2s skew < 5s) -> suppress (Permit2 ...)
+    const smallSkew = makeReadyDualState({ wallMs, monoMs, fyndPermit2OffsetSec: 58, bebopPermit2OffsetSec: 58 });
+    const txtSmall = formatOffchainExpiryText(smallSkew, wallMs + 2_000, monoMs + 2_000);
+    assert.equal(txtSmall, 'Fynd 298s, Bebop 58s');
+    assert.ok(!txtSmall.includes('local'));
+    assert.ok(!txtSmall.includes('Permit2'));
+
+    // Bebop quote 60s, Permit2 45s (15s skew >= 5s) -> show (Permit2 43s)
+    const bigSkew = makeReadyDualState({ wallMs, monoMs, fyndPermit2OffsetSec: 45, bebopPermit2OffsetSec: 45 });
+    const txtBig = formatOffchainExpiryText(bigSkew, wallMs + 2_000, monoMs + 2_000);
+    assert.equal(txtBig, 'Fynd 298s, Bebop 58s (Permit2 43s)');
+  });
+
+  it('T66: formatUtcDateTime includes YYYY-MM-DD, receipt heading shows 429 retryAfterSec, and offline aborts active Tab 2 check', () => {
+    assert.equal(formatUtcDateTime(REF_RECEIVED_SEC), '2026-12-19 06:15:30 UTC');
+
+    assert.equal(
+      formatReceiptHeading({
+        status: 'index_unavailable',
+        label: 'Index unavailable',
+        receipt: null,
+        galileoHealth: null,
+        matchedNullifiers: 0,
+        totalNullifiers: 0,
+        observedAtSec: REF_RECEIVED_SEC,
+        rpcEndpoint: null,
+        retryAfterSec: 12,
+      }),
+      'Index unavailable (rate limited; retry in 12s)',
+    );
+
+    let st = createInitialState();
+    st = setInspectorInputText(st, PINS.exampleReceiptTxHash);
+    const started = startInspectorCheck(st);
+    assert.equal(started.shouldFetch, true);
+    assert.equal(started.state.inspector.phase, 'checking');
+
+    const offlined = applyOfflineTransition(started.state);
+    assert.equal(offlined.phase, 'offline');
+    assert.equal(offlined.inspector.phase, 'done');
+    assert.equal(offlined.inspector.record?.reason, 'offline');
+    assert.equal(offlined.inspector.requestId, started.requestId + 1);
   });
 });

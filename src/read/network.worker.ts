@@ -415,6 +415,18 @@ if (isWorkerContext) {
         return;
       }
 
+      if (armPort) {
+        if (portItems.length > 0) {
+          armPort.postMessage({
+            type: 'build_swap_batch',
+            generation,
+            config: projected.config,
+            items: portItems,
+          });
+        }
+        armPort.close();
+      }
+
       post({
         type: 'compare_read_ready',
         generation,
@@ -428,18 +440,6 @@ if (isWorkerContext) {
         quotes: publicQuotes,
         cooldowns: wire.exportCooldowns(),
       });
-
-      if (armPort) {
-        if (portItems.length > 0) {
-          armPort.postMessage({
-            type: 'build_swap_batch',
-            generation,
-            config: projected.config,
-            items: portItems,
-          });
-        }
-        armPort.close();
-      }
     } finally {
       clearTimeout(genTimer);
     }

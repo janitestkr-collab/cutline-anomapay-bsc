@@ -621,4 +621,15 @@ describe('Real ARM WASM Build, Invariants & Port Isolation (T29–T44)', () => {
     assert.equal(badSt.phase, 'local_preview_unavailable');
     assert.equal(deriveCompareView(badSt, wallMs, monoMs).mode, 'inactive');
   });
+
+  it('T67: Bebop Call 2 verificationNote includes unverified hook count and CU2 labels use typographic arrow', async () => {
+    const { config, bebopQuote } = getVerifiedDualConfigAndQuotes();
+    const built = await buildSampleSwapLocally({ config, quote: bebopQuote, seed: TEST_SEED_B });
+    assert.equal(built.ok, true);
+    const calls = built.artifacts.summary.callsSummary;
+    assert.match(calls[0].label, /USDT approve → Bebop router/);
+    assert.match(calls[1].verificationNote, /\(1 hook, unverified\)/);
+    assert.match(calls[2].label, /SPYB approve → Permit2/);
+    assert.match(built.artifacts.summary.steps[1].detail, /→/);
+  });
 });

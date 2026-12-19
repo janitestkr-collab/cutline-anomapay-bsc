@@ -17,8 +17,7 @@
       <div class="topbar-inner">
         <span class="wordmark">Cutline</span>
         <span class="scope-tag" id="topbar-scope">
-          <span class="scope-tag-desktop">Preview only · No wallet or broadcast</span>
-          <span class="scope-tag-mobile">Unsigned preview</span>
+          AnomaPay BSC · <span class="scope-tag-desktop">Unsigned preview</span><span class="scope-tag-mobile">Unsigned</span>
         </span>
       </div>
     </header>
@@ -48,22 +47,26 @@
         </div>
 
         <div class="verdict-block">
-          <p class="route-meta">
-            <span id="hero-provider" class="route-provider">Fynd</span>
-            <span id="hero-pair" class="route-pair">250 USDT to SPYB</span>
-            <span id="hero-notice" class="route-notice" hidden></span>
-          </p>
+          <div class="verdict-main">
+            <p class="route-meta">
+              <span class="route-prefix">Shielded wrap via</span>
+              <span id="hero-provider" class="route-provider">Fynd</span>
+              <span class="route-sep" aria-hidden="true">&middot;</span>
+              <span id="hero-pair" class="route-pair">250 USDT to SPYB</span>
+              <span id="hero-notice" class="route-notice" hidden></span>
+            </p>
 
-          <p id="wrap-figure" class="wrap-figure" data-state="loading">Reading BNB Chain</p>
+            <p id="wrap-figure" class="wrap-figure" data-state="loading">Reading BNB Chain</p>
 
-          <p id="last-observed-line" class="last-observed-line" hidden></p>
+            <p id="last-observed-line" class="last-observed-line" hidden></p>
 
-          <p class="reason-row">
-            <span id="delta-reason" class="delta-reason">Checking live quotes and building locally in your browser.</span>
-            <button id="undo-btn" type="button" class="text-action" hidden>Undo</button>
-          </p>
+            <p class="reason-row">
+              <span id="delta-reason" class="delta-reason">Checking live quotes and building locally in your browser.</span>
+            </p>
+          </div>
 
           <div class="cta-row">
+            <button id="undo-btn" type="button" class="text-action" hidden>Undo</button>
             <button id="primary-cta" type="button" class="primary-cta" disabled>
               Reading BNB Chain
             </button>

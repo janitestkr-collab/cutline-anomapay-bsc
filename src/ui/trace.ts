@@ -1,10 +1,11 @@
 /**
  * Keyboard-accessible two-tab Proof Inspector for Cutline v2 (§2.3, §3–§4, T54–T60).
- * Strictly safe DOM APIs (textContent only, zero innerHTML) and zero per-second DOM rebuilds.
+ * Strictly safe DOM APIs (textContent only, zero innerHTML, zero inline styles) and zero per-second DOM rebuilds.
  */
 
 import {
   evaluateCompareTiming,
+  formatUtcDateTime,
   formatUtcTime,
   type CutlineState,
   type DerivedCompareView,
@@ -40,7 +41,54 @@ export function formatReceiptStatusLabel(record: ReceiptInspectionRecord | null)
   if (!record) {
     return 'Paste a BSC transaction hash to check.';
   }
+  return formatReceiptHeading(record);
+}
+
+export function formatReceiptHeading(record: ReceiptInspectionRecord): string {
+  if (record.retryAfterSec !== undefined && record.retryAfterSec > 0) {
+    return `${record.label} (rate limited; retry in ${record.retryAfterSec}s)`;
+  }
   return record.label;
+}
+
+/**
+ * Choose which provider's CU1/CU2/CU3 stages & calls to inspect in Tab 1 Group 3.
+ * Preserves forensic evidence on refresh_required / expired / stale (badged Last observed)
+ * while keeping hero route switching locked (U-P0-1, U-P2-1).
+ */
+export function selectInspectedBundleProvider(
+  state: CutlineState,
+  view: DerivedCompareView,
+  userOverride: ProviderId | null,
+): { readonly provider: ProviderId | null; readonly isLastObserved: boolean } {
+  const available = (['fynd', 'bebop'] as const).filter(
+    (p) => Boolean(state.snapshot.builds[p] && state.snapshot.quotes[p]),
+  );
+  if (available.length === 0) {
+    return { provider: null, isLastObserved: false };
+  }
+  if (view.mode !== 'inactive' && view.activeProvider) {
+    if (userOverride && available.includes(userOverride)) {
+      return { provider: userOverride, isLastObserved: false };
+    }
+    return { provider: view.activeProvider, isLastObserved: false };
+  }
+
+  const isLastObservedPhase =
+    state.phase === 'refresh_required' ||
+    state.phase === 'expired' ||
+    state.phase === 'stale';
+  if (!isLastObservedPhase) {
+    return { provider: null, isLastObserved: false };
+  }
+
+  if (userOverride && available.includes(userOverride)) {
+    return { provider: userOverride, isLastObserved: true };
+  }
+  if (available.includes(state.intent.preferredProvider)) {
+    return { provider: state.intent.preferredProvider, isLastObserved: true };
+  }
+  return { provider: available[0]!, isLastObserved: true };
 }
 
 function el<K extends keyof HTMLElementTagNameMap>(
@@ -55,26 +103,31 @@ function el<K extends keyof HTMLElementTagNameMap>(
 }
 
 function createExpandableHex(fullHex: string, labelForButton: string): HTMLElement {
-  const wrap = el('span');
-  const code = el('span', 'mono-value', shortenHex(fullHex));
-  wrap.appendChild(code);
-
-  if (fullHex.length > 12) {
-    let expanded = false;
-    const btn = el('button', 'hex-toggle', 'Expand');
-    btn.type = 'button';
-    btn.setAttribute('aria-expanded', 'false');
-    btn.setAttribute('aria-label', `Expand full ${labelForButton}`);
-    btn.addEventListener('click', () => {
-      expanded = !expanded;
-      code.textContent = expanded ? fullHex : shortenHex(fullHex);
-      btn.textContent = expanded ? 'Collapse' : 'Expand';
-      btn.setAttribute('aria-expanded', expanded ? 'true' : 'false');
-      btn.setAttribute('aria-label', `${expanded ? 'Collapse' : 'Expand'} full ${labelForButton}`);
-    });
-    wrap.appendChild(btn);
+  if (fullHex.length <= 12) {
+    return el('span', 'mono-value', fullHex);
   }
-  return wrap;
+
+  let expanded = false;
+  const btn = el('button', 'hex-chip');
+  btn.type = 'button';
+  btn.setAttribute('aria-expanded', 'false');
+  btn.setAttribute('aria-label', `Expand full ${labelForButton}`);
+
+  const code = el('span', 'mono-value', shortenHex(fullHex));
+  const cue = el('span', 'hex-chip-cue', 'Expand');
+  cue.setAttribute('aria-hidden', 'true');
+  btn.appendChild(code);
+  btn.appendChild(cue);
+
+  btn.addEventListener('click', () => {
+    expanded = !expanded;
+    code.textContent = expanded ? fullHex : shortenHex(fullHex);
+    cue.textContent = expanded ? 'Collapse' : 'Expand';
+    btn.setAttribute('aria-expanded', expanded ? 'true' : 'false');
+    btn.setAttribute('aria-label', `${expanded ? 'Collapse' : 'Expand'} full ${labelForButton}`);
+  });
+
+  return btn;
 }
 
 function appendDlRow(dl: HTMLDListElement, term: string, value: string | Node): void {
@@ -147,19 +200,27 @@ export class ProofInspectorController {
   private receiptErrorEl: HTMLElement;
   private receiptResultContainer: HTMLElement;
 
-  // Track last rendered signatures to avoid redundant rebuilds
+  // Track last rendered signatures and Tab 1 inspected route toggle
   private lastBundleKey = '';
   private lastBscKey = '';
   private lastReceiptKey = '';
+  private inspectedBundleProvider: ProviderId | null = null;
+  private lastHeroSyncKey = '';
+  private latestRender: {
+    state: CutlineState;
+    view: DerivedCompareView;
+    wallNowMs: number;
+    monoNowMs: number;
+  } | null = null;
 
   constructor(els: ProofInspectorElements, cbs: ProofInspectorCallbacks) {
     this.els = els;
     this.cbs = cbs;
 
-    // Build static Tab 2 scaffold once
+    // Build static Tab 2 scaffold once (strict h1 -> h2 -> h3 hierarchy)
     this.bscStateContainer = el('div', 'inspector-group');
     const lookupGroup = el('div', 'inspector-group');
-    lookupGroup.appendChild(el('h3', 'inspector-heading', 'Independent BSC receipt check'));
+    lookupGroup.appendChild(el('h2', 'inspector-heading', 'Independent BSC receipt check'));
 
     const form = el('form', 'receipt-form');
     form.setAttribute('novalidate', '');
@@ -182,7 +243,7 @@ export class ProofInspectorController {
     this.receiptInput.type = 'text';
     this.receiptInput.autocomplete = 'off';
     this.receiptInput.spellcheck = false;
-    this.receiptInput.placeholder = '0x... (66-character BSC transaction hash)';
+    this.receiptInput.placeholder = '0x\u2026 (66-character BSC transaction hash)';
     this.receiptInput.setAttribute('aria-describedby', 'receipt-disclosure-note receipt-error-msg');
     inputRow.appendChild(this.receiptInput);
 
@@ -284,6 +345,20 @@ export class ProofInspectorController {
     wallNowMs: number,
     monoNowMs: number,
   ): void {
+    this.latestRender = { state, view, wallNowMs, monoNowMs };
+
+    // Sync inline Group 3 provider whenever generation or active hero provider changes
+    if (view.mode !== 'inactive' && view.activeProvider) {
+      const heroSyncKey = `${state.generation}|${view.activeProvider}`;
+      if (heroSyncKey !== this.lastHeroSyncKey) {
+        this.lastHeroSyncKey = heroSyncKey;
+        this.inspectedBundleProvider = view.activeProvider;
+      }
+    } else if (state.phase === 'loading') {
+      this.lastHeroSyncKey = '';
+      this.inspectedBundleProvider = null;
+    }
+
     // 1. Disclosure open/closed & tab selection state
     this.els.toggleBtn.setAttribute('aria-expanded', state.inspectorOpen ? 'true' : 'false');
     this.els.panel.hidden = !state.inspectorOpen;
@@ -297,6 +372,7 @@ export class ProofInspectorController {
     this.els.panelReceipt.hidden = isBundle;
 
     // 2. Tab 1: Unsigned ARM bundle (only rebuild when underlying snapshot/phase/provider changes)
+    const inspected = selectInspectedBundleProvider(state, view, this.inspectedBundleProvider);
     const bundleKey = [
       state.generation,
       state.phase,
@@ -304,6 +380,8 @@ export class ProofInspectorController {
       state.intent.preset,
       state.intent.preferredProvider,
       view.activeProvider ?? 'none',
+      inspected.provider ?? 'none',
+      inspected.isLastObserved ? 'lo1' : 'lo0',
       state.snapshot.readReceived ? 'r1' : 'r0',
       state.snapshot.buildReceived ? 'b1' : 'b0',
       state.snapshot.bsc?.blockNumber ?? '0',
@@ -335,7 +413,7 @@ export class ProofInspectorController {
 
     const isChecking = state.inspector.phase === 'checking';
     this.receiptCheckBtn.disabled = isChecking || state.phase === 'offline';
-    this.receiptCheckBtn.textContent = isChecking ? 'Checking receipt...' : 'Check receipt';
+    this.receiptCheckBtn.textContent = isChecking ? 'Checking receipt\u2026' : 'Check receipt';
     this.receiptUseExampleBtn.disabled = isChecking;
 
     if (state.inspector.validationError) {
@@ -354,6 +432,7 @@ export class ProofInspectorController {
       state.inspector.record?.status ?? 'none',
       state.inspector.record?.label ?? '',
       state.inspector.record?.matchedNullifiers ?? 0,
+      state.inspector.record?.retryAfterSec ?? '',
     ].join('|');
 
     if (receiptKey !== this.lastReceiptKey) {
@@ -381,18 +460,16 @@ export class ProofInspectorController {
     this.bundleExpiryDd = null;
     this.copyFeedbackEl = null;
 
-    // Group 1: Local build overview
+    // Group 1: Local build overview (pruned: Scope & Pair already shown in topbar/hero/footer)
     const overviewGroup = el('div', 'inspector-group');
-    overviewGroup.appendChild(el('h3', 'inspector-heading', 'Local browser build'));
+    overviewGroup.appendChild(el('h2', 'inspector-heading', 'Local browser build'));
     const ovDl = el('dl', 'inspector-dl');
     appendDlRow(ovDl, 'Execution', 'Local WASM (@anomaorg/arm-bindings) in isolated worker');
-    appendDlRow(ovDl, 'Scope', 'Unsigned sample balance, fees excluded, no wallet or broadcast');
-    appendDlRow(ovDl, 'Pair', `${state.intent.preset} USDT to ${state.intent.asset} (BSC chainId 56)`);
     if (state.snapshot.bsc) {
       appendDlRow(
         ovDl,
         'BSC observed',
-        `Block ${state.snapshot.bsc.blockNumber.toLocaleString('en-US')} at ${formatUtcTime(state.snapshot.bsc.observedAtSec)}`,
+        `Block ${state.snapshot.bsc.blockNumber.toLocaleString('en-US')} at ${formatUtcDateTime(state.snapshot.bsc.observedAtSec)}`,
       );
     }
     const expirySpan = el('span', undefined, formatBundleExpiryStatus(state, wallNowMs, monoNowMs));
@@ -401,14 +478,21 @@ export class ProofInspectorController {
     overviewGroup.appendChild(ovDl);
     this.els.panelBundle.appendChild(overviewGroup);
 
-    // Group 2: Provider quotes & exact atomic figures
+    // Group 2: Provider quotes & exact atomic figures (mobile-stackable via data-label)
     const quotesGroup = el('div', 'inspector-group');
-    quotesGroup.appendChild(el('h3', 'inspector-heading', 'Observed routes (exact units)'));
+    quotesGroup.appendChild(el('h2', 'inspector-heading', 'Observed routes (exact units)'));
     const tableWrap = el('div', 'inspector-table-wrap');
     const table = el('table', 'inspector-table');
     const thead = el('thead');
     const hRow = el('tr');
-    for (const heading of ['Route', 'Off-chain quote (buyAmount)', 'Wrap / Permit2 (minBuyAmount)', 'Expires (UTC)', 'Verification scope']) {
+    const headers = [
+      'Route',
+      'Off-chain quote (buyAmount)',
+      'Wrap / Permit2 (minBuyAmount)',
+      'Expires (UTC)',
+      'Verification scope',
+    ] as const;
+    for (const heading of headers) {
       const th = el('th', undefined, heading);
       th.scope = 'col';
       hRow.appendChild(th);
@@ -421,7 +505,9 @@ export class ProofInspectorController {
       const tr = el('tr');
       const name = p === 'bebop' ? 'Bebop' : 'Fynd';
       const isSelected = view.activeProvider === p;
-      tr.appendChild(el('td', undefined, isSelected ? `${name} (previewed)` : name));
+      const routeTd = el('td', undefined, isSelected ? `${name} (previewed)` : name);
+      routeTd.dataset['label'] = 'Route';
+      tr.appendChild(routeTd);
 
       const q: PublicProviderQuoteSummary | undefined = state.snapshot.quotes[p];
       const b: PublicBuildSummary | undefined = state.snapshot.builds[p];
@@ -429,27 +515,41 @@ export class ProofInspectorController {
 
       if (q && b) {
         const buyCell = el('td');
+        buyCell.dataset['label'] = 'Off-chain quote';
         buyCell.appendChild(el('div', undefined, `${formatUnitsExact(q.buyAmount)} ${q.buySymbol}`));
         buyCell.appendChild(el('div', 'mono-value', `${q.buyAmount.toString()} atomic`));
         tr.appendChild(buyCell);
 
         const minCell = el('td');
+        minCell.dataset['label'] = 'Wrap / Permit2';
         minCell.appendChild(el('div', undefined, `${formatUnitsExact(b.outputM)} ${q.buySymbol}`));
         minCell.appendChild(el('div', 'mono-value', `${b.outputM.toString()} atomic`));
         tr.appendChild(minCell);
 
-        tr.appendChild(el('td', undefined, formatUtcTime(q.expirySec)));
+        const expCell = el('td', undefined, formatUtcTime(q.expirySec));
+        expCell.dataset['label'] = 'Expires (UTC)';
+        tr.appendChild(expCell);
 
         const scopeText =
           q.provider === 'bebop' && q.hooksCount !== undefined
             ? `${q.verificationScope} (${q.hooksCount} hook${q.hooksCount === 1 ? '' : 's'}, unverified)`
             : q.verificationScope;
-        tr.appendChild(el('td', undefined, scopeText));
+        const scopeCell = el('td', undefined, scopeText);
+        scopeCell.dataset['label'] = 'Verification scope';
+        tr.appendChild(scopeCell);
       } else {
-        tr.appendChild(el('td', undefined, 'Unavailable'));
-        tr.appendChild(el('td', undefined, 'Unavailable'));
-        tr.appendChild(el('td', undefined, 'Not active'));
-        tr.appendChild(el('td', undefined, formatProviderStatusSummary(status)));
+        const c1 = el('td', undefined, 'Unavailable');
+        c1.dataset['label'] = 'Off-chain quote';
+        const c2 = el('td', undefined, 'Unavailable');
+        c2.dataset['label'] = 'Wrap / Permit2';
+        const c3 = el('td', undefined, 'Not active');
+        c3.dataset['label'] = 'Expires (UTC)';
+        const c4 = el('td', undefined, formatProviderStatusSummary(status));
+        c4.dataset['label'] = 'Verification scope';
+        tr.appendChild(c1);
+        tr.appendChild(c2);
+        tr.appendChild(c3);
+        tr.appendChild(c4);
       }
       tbody.appendChild(tr);
     }
@@ -458,65 +558,121 @@ export class ProofInspectorController {
     quotesGroup.appendChild(tableWrap);
     this.els.panelBundle.appendChild(quotesGroup);
 
-    // Group 3: Active route 3 stages + CU2 3 forwarded calls + invariants
-    const activeBuild = view.activeBuild ?? (view.activeProvider ? state.snapshot.builds[view.activeProvider] : undefined);
-    const activeQuote = view.activeQuote ?? (view.activeProvider ? state.snapshot.quotes[view.activeProvider] : undefined);
+    // Group 3: Unified 3-stage CU1/CU2/CU3 + forwarded calls (preserved on refresh_required/expired/stale, U-P0-1)
+    const inspected = selectInspectedBundleProvider(state, view, this.inspectedBundleProvider);
+    const inspectedProvider = inspected.provider;
+    const activeBuild = inspectedProvider ? state.snapshot.builds[inspectedProvider] : undefined;
+    const activeQuote = inspectedProvider ? state.snapshot.quotes[inspectedProvider] : undefined;
 
-    if (activeBuild && activeQuote) {
+    if (inspectedProvider && activeBuild && activeQuote) {
       const stagesGroup = el('div', 'inspector-group');
+      stagesGroup.id = 'inspector-bundle-stages';
       const activeName = activeBuild.provider === 'bebop' ? 'Bebop' : 'Fynd';
-      stagesGroup.appendChild(el('h3', 'inspector-heading', `${activeName} stages and forwarded calls`));
 
-      const stageList = el('ol', 'inspector-list');
-      for (const step of activeBuild.steps) {
-        stageList.appendChild(el('li', undefined, `${step.id} ${step.title}: ${step.detail}`));
+      const headBar = el('div', 'inspector-group-head');
+      const headingText = inspected.isLastObserved
+        ? `${activeName} stages and calls \u00b7 Last observed`
+        : `${activeName} stages and calls`;
+      headBar.appendChild(el('h2', 'inspector-heading', headingText));
+
+      const hasBothBuilds = Boolean(
+        state.snapshot.builds.fynd &&
+          state.snapshot.quotes.fynd &&
+          state.snapshot.builds.bebop &&
+          state.snapshot.quotes.bebop,
+      );
+      if (hasBothBuilds) {
+        const seg = el('div', 'inspector-seg');
+        seg.setAttribute('role', 'group');
+        seg.setAttribute('aria-label', 'Inspect route calls');
+        for (const p of ['fynd', 'bebop'] as const) {
+          const btn = el('button', 'inspector-seg-btn', p === 'fynd' ? 'Fynd calls' : 'Bebop calls');
+          btn.type = 'button';
+          btn.dataset['inspectProvider'] = p;
+          const isActive = inspectedProvider === p;
+          btn.setAttribute('aria-pressed', isActive ? 'true' : 'false');
+          btn.addEventListener('click', () => {
+            if (this.inspectedBundleProvider === p) return;
+            this.inspectedBundleProvider = p;
+            this.lastBundleKey = '';
+            if (this.latestRender) {
+              this.rebuildBundlePanel(
+                this.latestRender.state,
+                this.latestRender.view,
+                this.latestRender.wallNowMs,
+                this.latestRender.monoNowMs,
+              );
+            }
+          });
+          seg.appendChild(btn);
+        }
+        headBar.appendChild(seg);
       }
-      stagesGroup.appendChild(stageList);
 
-      const callsHeading = el('h4', 'inspector-heading', 'CU2 calls forwarded via GenericCallForwarder');
-      callsHeading.style.marginTop = 'var(--space-md)';
-      callsHeading.style.fontSize = '16px';
-      stagesGroup.appendChild(callsHeading);
+      stagesGroup.appendChild(headBar);
 
-      const callsDl = el('dl', 'inspector-dl');
+      if (inspected.isLastObserved) {
+        stagesGroup.appendChild(
+          el(
+            'p',
+            'inspector-note',
+            'Last observed snapshot (route switching locked). Refresh quotes to inspect live values.',
+          ),
+        );
+      }
+
+      const unifiedDl = el('dl', 'inspector-dl');
+      const [cu1, , cu3] = activeBuild.steps;
+      appendDlRow(unifiedDl, `${cu1.id} ${cu1.title}`, cu1.detail);
+
+      // Unified CU2: 3 verified calls forwarded via GenericCallForwarder (zero duplicate call listing)
+      const cu2Frag = el('div', 'cu2-calls-wrap');
+      cu2Frag.appendChild(
+        el('div', 'cu2-calls-lead', '3 calls forwarded via GenericCallForwarder (value 0):'),
+      );
+      const callsList = el('ol', 'cu2-calls-list');
       for (const call of activeBuild.callsSummary) {
-        const valFrag = el('div');
-        const line1 = el('div');
-        line1.appendChild(el('span', undefined, 'Target '));
-        line1.appendChild(createExpandableHex(call.target, `call ${call.index + 1} target`));
-        valFrag.appendChild(line1);
+        const li = el('li', 'cu2-call-item');
+        const topLine = el('div', 'cu2-call-line');
+        topLine.appendChild(el('span', 'cu2-call-title', `${call.index + 1}. ${call.label} \u00b7 Target `));
+        topLine.appendChild(createExpandableHex(call.target, `call ${call.index + 1} target`));
+        li.appendChild(topLine);
 
         const amtPart =
           call.amountAtomic !== undefined
             ? `, amount ${call.amountAtomic.toString()} atomic`
             : '';
-        valFrag.appendChild(
-          el('div', undefined, `Selector ${call.selector}${amtPart}. ${call.verificationNote}`),
+        li.appendChild(
+          el('div', 'cu2-call-detail', `Selector ${call.selector}${amtPart}. ${call.verificationNote}`),
         );
-        appendDlRow(callsDl, `Call ${call.index + 1} (${call.label})`, valFrag);
+        callsList.appendChild(li);
       }
+      cu2Frag.appendChild(callsList);
+      appendDlRow(unifiedDl, 'CU2 Public trade', cu2Frag);
+
+      appendDlRow(unifiedDl, `${cu3.id} ${cu3.title}`, cu3.detail);
       appendDlRow(
-        callsDl,
+        unifiedDl,
         'Calls digest',
         createExpandableHex(activeBuild.binding.callDigest, 'calls digest'),
       );
       appendDlRow(
-        callsDl,
+        unifiedDl,
         'Local Permit2 deadline',
-        `${formatUtcTime(activeBuild.permit2DeadlineSec)} (placeholder 65-byte signature, empty sender authorization)`,
+        `${formatUtcDateTime(activeBuild.permit2DeadlineSec)} (placeholder 65-byte signature, empty sender authorization)`,
       );
       appendDlRow(
-        callsDl,
+        unifiedDl,
         'Invariants verified',
         `Exact atomic match: Permit2 approval = CU3 consumed = CU3 created = minBuyAmount (${activeBuild.consumedCount} consumed, ${activeBuild.createdCount} created, ${activeBuild.callCount} calls).`,
       );
-      stagesGroup.appendChild(callsDl);
+      stagesGroup.appendChild(unifiedDl);
       this.els.panelBundle.appendChild(stagesGroup);
     }
 
-    // Group 4: Privacy & unverified scope + explicit Copy public summary
+    // Group 4: Privacy & unverified scope + Copy public summary (Refresh quotes only when inactive)
     const boundaryGroup = el('div', 'inspector-group');
-    boundaryGroup.appendChild(el('h3', 'inspector-heading', 'What stays visible and what is unverified'));
+    boundaryGroup.appendChild(el('h2', 'inspector-heading', 'What stays visible and what is unverified'));
     boundaryGroup.appendChild(
       el(
         'p',
@@ -545,14 +701,17 @@ export class ProofInspectorController {
     });
     actions.appendChild(copyBtn);
 
-    const refreshBtn = el('button', 'secondary-btn', 'Refresh quotes');
-    refreshBtn.id = 'inspector-refresh-btn';
-    refreshBtn.type = 'button';
-    refreshBtn.disabled = state.phase === 'loading' || state.phase === 'building_locally' || state.phase === 'offline';
-    refreshBtn.addEventListener('click', () => {
-      this.cbs.onRefreshQuotes();
-    });
-    actions.appendChild(refreshBtn);
+    if (view.mode === 'inactive') {
+      const refreshBtn = el('button', 'secondary-btn', 'Refresh quotes');
+      refreshBtn.id = 'inspector-refresh-btn';
+      refreshBtn.type = 'button';
+      refreshBtn.disabled =
+        state.phase === 'loading' || state.phase === 'building_locally' || state.phase === 'offline';
+      refreshBtn.addEventListener('click', () => {
+        this.cbs.onRefreshQuotes();
+      });
+      actions.appendChild(refreshBtn);
+    }
     actions.appendChild(feedback);
 
     boundaryGroup.appendChild(actions);
@@ -562,7 +721,7 @@ export class ProofInspectorController {
   private rebuildBscStateSection(state: CutlineState): void {
     this.bscStateContainer.textContent = '';
     this.bscStateContainer.appendChild(
-      el('h3', 'inspector-heading', 'BNB Smart Chain ProtocolAdapter state'),
+      el('h2', 'inspector-heading', 'BNB Smart Chain ProtocolAdapter state'),
     );
 
     const dl = el('dl', 'inspector-dl');
@@ -578,7 +737,7 @@ export class ProofInspectorController {
     appendDlRow(
       dl,
       'Observed block',
-      `${bsc.blockNumber.toLocaleString('en-US')} at ${formatUtcTime(bsc.blockTimestampSec)}`,
+      `${bsc.blockNumber.toLocaleString('en-US')} at ${formatUtcDateTime(bsc.blockTimestampSec)}`,
     );
     appendDlRow(dl, 'RPC host', bsc.rpcEndpoint);
 
@@ -612,7 +771,7 @@ export class ProofInspectorController {
 
     if (phase === 'checking') {
       this.receiptResultContainer.appendChild(
-        el('p', 'inspector-note', 'Reading BSC receipt and checking Galileo v2 index...'),
+        el('p', 'inspector-note', 'Reading BSC receipt and checking Galileo v2 index\u2026'),
       );
       return;
     }
@@ -622,11 +781,10 @@ export class ProofInspectorController {
       return;
     }
 
-    this.receiptResultContainer.appendChild(el('h4', 'inspector-heading', record.label));
+    this.receiptResultContainer.appendChild(el('h3', 'inspector-subheading', formatReceiptHeading(record)));
 
     const dl = el('dl', 'inspector-dl');
-    appendDlRow(dl, 'Lookup result', record.label);
-    appendDlRow(dl, 'Checked at', formatUtcTime(record.observedAtSec));
+    appendDlRow(dl, 'Checked at', formatUtcDateTime(record.observedAtSec));
     if (record.rpcEndpoint) {
       appendDlRow(dl, 'RPC source', record.rpcEndpoint);
     }
@@ -637,7 +795,7 @@ export class ProofInspectorController {
       appendDlRow(
         dl,
         'Block',
-        `${r.blockNumber.toLocaleString('en-US')} at ${formatUtcTime(r.blockTimestampSec)}`,
+        `${r.blockNumber.toLocaleString('en-US')} at ${formatUtcDateTime(r.blockTimestampSec)}`,
       );
       appendDlRow(dl, 'ActionExecuted events', String(r.actionCount));
 

@@ -492,16 +492,24 @@ async function main() {
 
     await saveShot(cdp, '01-desktop-1440-initial.png');
 
-    // 2. Zero-network switch (Fynd -> Bebop) + <500ms latency + zero tick DOM rebuilds / aria-live spam (L03, L08, T60)
+    // 2. Zero-network switch (Fynd -> Bebop) + <500ms latency + 0px CLS + zero tick DOM rebuilds / aria-live spam (L03, L08, T60)
     let switchLatencyMs = null;
+    let switchClsPx = null;
     let switchedSnap = null;
     if (initial.state === 'dual') {
+      const ledgerTopBefore = await evalJs(`Math.round(document.getElementById('ledger-section').getBoundingClientRect().top)`);
       recordingSwitchRequests = true;
       const t0 = Date.now();
       await evalJs(`document.getElementById('primary-cta').click()`);
       switchedSnap = await waitForActiveState(evalJs, 3_000);
       switchLatencyMs = Date.now() - t0;
       recordingSwitchRequests = false;
+      const ledgerTopAfter = await evalJs(`Math.round(document.getElementById('ledger-section').getBoundingClientRect().top)`);
+      switchClsPx = Math.abs(ledgerTopAfter - ledgerTopBefore);
+
+      if (switchClsPx > 0) {
+        throw new Error(`Expected 0px vertical CLS on route switch, got ${switchClsPx}px (${ledgerTopBefore} -> ${ledgerTopAfter})`);
+      }
 
       if (switchRequests.length !== 0) {
         throw new Error(`Expected 0 outbound requests on route switch, got ${switchRequests.length}: ${JSON.stringify(switchRequests)}`);
@@ -579,9 +587,15 @@ async function main() {
       const panel = document.getElementById('inspector-panel');
       const bundle = document.getElementById('panel-bundle');
       const text = bundle?.textContent || '';
+      const chips = [...bundle.querySelectorAll('.hex-chip')];
+      const minChipH = chips.length ? Math.min(...chips.map((c) => Math.round(c.getBoundingClientRect().height))) : 0;
+      const h2Count = bundle.querySelectorAll('h2').length;
+      const inlineStyled = bundle.querySelectorAll('[style]').length;
+      const segBtns = [...bundle.querySelectorAll('.inspector-seg-btn')];
       return {
         open: !panel.hidden,
         expanded: document.getElementById('inspector-toggle')?.getAttribute('aria-expanded'),
+        undoHidden: Boolean(document.getElementById('undo-btn')?.hidden),
         hasWasm: text.includes('Local WASM'),
         hasCu1: text.includes('CU1'),
         hasCu2: text.includes('CU2'),
@@ -589,23 +603,55 @@ async function main() {
         hasPermit2: text.includes('Permit2'),
         hasCopyBtn: Boolean(document.getElementById('copy-summary-btn')),
         hasRawTxLeak: text.includes('quoteId') || text.includes('txData'),
+        minChipH,
+        h2Count,
+        inlineStyled,
+        segBtnCount: segBtns.length,
+        hasDateStamp: /\\d{4}-\\d{2}-\\d{2} \\d{2}:\\d{2}:\\d{2} UTC/.test(text),
       };
     })()`);
     if (
       !tab1Check.open ||
       tab1Check.expanded !== 'true' ||
+      tab1Check.undoHidden ||
       !tab1Check.hasWasm ||
       !tab1Check.hasCu1 ||
       !tab1Check.hasCu2 ||
       !tab1Check.hasCu3 ||
       !tab1Check.hasPermit2 ||
       !tab1Check.hasCopyBtn ||
-      tab1Check.hasRawTxLeak
+      tab1Check.hasRawTxLeak ||
+      tab1Check.minChipH < 44 ||
+      tab1Check.h2Count < 3 ||
+      tab1Check.inlineStyled > 0 ||
+      !tab1Check.hasDateStamp
     ) {
       throw new Error(`Proof Inspector Tab 1 check failed: ${JSON.stringify(tab1Check)}`);
     }
 
     await saveShot(cdp, '04-desktop-1440-inspector-bundle.png', { full: true });
+
+    // Verify inline Fynd calls / Bebop calls toggle switches inspected calls without changing hero
+    if (tab1Check.segBtnCount === 2) {
+      const toggleTest = await evalJs(`(() => {
+        const heroBefore = document.getElementById('hero-provider')?.textContent?.trim() || '';
+        const fyndBtn = document.querySelector('.inspector-seg-btn[data-inspect-provider="fynd"]');
+        const bebopBtn = document.querySelector('.inspector-seg-btn[data-inspect-provider="bebop"]');
+        fyndBtn.click();
+        const headingAfterFynd = document.querySelector('#inspector-bundle-stages h2')?.textContent?.trim() || '';
+        bebopBtn.click();
+        const headingAfterBebop = document.querySelector('#inspector-bundle-stages h2')?.textContent?.trim() || '';
+        const heroAfter = document.getElementById('hero-provider')?.textContent?.trim() || '';
+        return { heroBefore, heroAfter, headingAfterFynd, headingAfterBebop };
+      })()`);
+      if (
+        toggleTest.heroBefore !== toggleTest.heroAfter ||
+        !toggleTest.headingAfterFynd.includes('Fynd') ||
+        !toggleTest.headingAfterBebop.includes('Bebop')
+      ) {
+        throw new Error(`Inline Group 3 calls toggle failed: ${JSON.stringify(toggleTest)}`);
+      }
+    }
 
     // Keyboard ArrowRight from Tab 1 -> Tab 2
     await evalJs(`document.getElementById('tab-bundle').focus()`);
@@ -684,6 +730,12 @@ async function main() {
     if (!receiptCheck.text.includes('0xf0d4') || !receiptCheck.text.includes('0x9343')) {
       throw new Error(`Expected separate nullifier 0xf0d4 and commitment 0x9343 rows: ${receiptCheck.text}`);
     }
+    if (!/\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC/.test(receiptCheck.text)) {
+      throw new Error(`Expected full YYYY-MM-DD HH:MM:SS UTC date in Tab 2 receipt: ${receiptCheck.text}`);
+    }
+    if (receiptCheck.text.includes('Lookup result')) {
+      throw new Error(`Redundant Lookup result row should be pruned from Tab 2: ${receiptCheck.text}`);
+    }
 
     await saveShot(cdp, '05-desktop-1440-inspector-receipt.png', { full: true });
 
@@ -746,20 +798,27 @@ async function main() {
             minTargetH = Math.min(minTargetH, r.height);
           }
         }
-        const headDisplay = getComputedStyle(document.querySelector('.ledger-head-row')).display;
+        const headEl = document.querySelector('.ledger-head-row');
+        const headDisplay = getComputedStyle(headEl).display;
+        const headText = headEl?.textContent || '';
+        const headVisible = headDisplay !== 'none' && headEl.getBoundingClientRect().height > 0;
         const row1Pub = document.querySelectorAll('.ledger-pair-row')[0].querySelector('.ledger-cell-public').getBoundingClientRect();
         const row1Sh = document.querySelectorAll('.ledger-pair-row')[0].querySelector('.ledger-cell-shielded').getBoundingClientRect();
         const appNumRect = document.getElementById('ledger-approval-num').getBoundingClientRect();
         const wrapNumRect = document.getElementById('ledger-wrap-num').getBoundingClientRect();
+        const scopeFooterRect = document.querySelector('.scope-footer').getBoundingClientRect();
         const scopePs = document.querySelectorAll('.scope-footer p').length;
         return {
           scrollW: document.documentElement.scrollWidth,
           innerW: window.innerWidth,
           overflowPx: Math.max(0, document.documentElement.scrollWidth - window.innerWidth),
           scrollH: document.documentElement.scrollHeight,
+          scopeBottomPx: Math.round(scopeFooterRect.bottom),
           minTargetW: Math.round(minTargetW),
           minTargetH: Math.round(minTargetH),
           headDisplay,
+          headVisible,
+          hasContractNames: headText.includes('GenericCallForwarder') && headText.includes('ProtocolAdapter'),
           stackedVertically: row1Pub.bottom <= row1Sh.top + 4,
           amountTopDeltaPx: Math.round(Math.abs(appNumRect.top - wrapNumRect.top)),
           scopePs,
@@ -774,10 +833,13 @@ async function main() {
       if (metrics.minTargetH < 44 || metrics.minTargetW < 44) {
         throw new Error(`Touch target <44px at ${vp.width}x${vp.height}: min=${metrics.minTargetW}x${metrics.minTargetH}`);
       }
-      if (vp.expectVertical && (!metrics.stackedVertically || metrics.headDisplay !== 'none')) {
-        throw new Error(`200% zoom did not stack ledger rows vertically per item: ${JSON.stringify(metrics)}`);
+      if (vp.width === 1366 && vp.height === 768 && metrics.scrollH > 768) {
+        throw new Error(`1366x768 Scope footer overflowed fold: scrollH=${metrics.scrollH} > 768`);
       }
-      if (!vp.expectVertical && metrics.headDisplay === 'none') {
+      if (vp.expectVertical && (!metrics.stackedVertically || !metrics.headVisible || !metrics.hasContractNames)) {
+        throw new Error(`200% zoom must stack rows vertically while keeping GenericCallForwarder/ProtocolAdapter visible: ${JSON.stringify(metrics)}`);
+      }
+      if (!vp.expectVertical && !metrics.headVisible) {
         throw new Error(`Unexpected hidden ledger header at ${vp.width}x${vp.height}`);
       }
       if (!vp.expectVertical && metrics.amountTopDeltaPx > 2) {
@@ -857,16 +919,24 @@ async function main() {
 
     await evalJs(`(() => { Date.now = () => window.__origDateNow() + 65000; })()`);
     await new Promise((r) => setTimeout(r, 1300));
-    const expiredCheck = await evalJs(`(() => ({
-      figure: document.getElementById('wrap-figure')?.textContent?.trim() || '',
-      lastObservedHidden: Boolean(document.getElementById('last-observed-line')?.hidden),
-      lastObservedText: document.getElementById('last-observed-line')?.textContent?.trim() || '',
-    }))()`);
+    const expiredCheck = await evalJs(`(() => {
+      if (document.getElementById('inspector-panel')?.hidden) {
+        document.getElementById('inspector-toggle')?.click();
+      }
+      const stages = document.getElementById('inspector-bundle-stages');
+      return {
+        figure: document.getElementById('wrap-figure')?.textContent?.trim() || '',
+        lastObservedHidden: Boolean(document.getElementById('last-observed-line')?.hidden),
+        lastObservedText: document.getElementById('last-observed-line')?.textContent?.trim() || '',
+        group3Visible: Boolean(stages && stages.textContent?.includes('Last observed') && stages.textContent?.includes('CU2')),
+      };
+    })()`);
     if (
       (!expiredCheck.figure.includes('expired') && !expiredCheck.figure.includes('stale')) ||
-      expiredCheck.lastObservedHidden
+      expiredCheck.lastObservedHidden ||
+      !expiredCheck.group3Visible
     ) {
-      throw new Error(`Watchdog did not enter expired/stale with Last observed: ${JSON.stringify(expiredCheck)}`);
+      throw new Error(`Watchdog did not enter expired/stale with Last observed & Tab 1 Group 3 preserved: ${JSON.stringify(expiredCheck)}`);
     }
 
     await evalJs(`(() => { Date.now = window.__origDateNow; })()`);
@@ -918,6 +988,7 @@ async function main() {
           switchedProvider: switchedSnap?.provider ?? null,
           switchedWrap: switchedSnap?.wrapFigure ?? null,
           switchLatencyMs,
+          switchClsPx,
           aaplbState: aaplbSnap.state,
           receiptStatus: 'Galileo matched 1/1',
           wasmResponses: validWasm.length,
