@@ -568,8 +568,8 @@ export class ProofInspectorController {
       'Expires (UTC)',
       'Verification scope',
     ] as const;
-    for (const heading of headers) {
-      const th = el('th', undefined, heading);
+    for (const [index, heading] of headers.entries()) {
+      const th = el('th', index === 1 || index === 2 ? 'quantity' : undefined, heading);
       th.scope = 'col';
       hRow.appendChild(th);
     }
@@ -586,13 +586,13 @@ export class ProofInspectorController {
 
       if (row.verified) {
         const { quote: q, build: b } = row;
-        const buyCell = el('td');
+        const buyCell = el('td', 'quantity');
         buyCell.dataset['label'] = 'Off-chain quote';
         buyCell.appendChild(el('div', undefined, `${formatUnitsExact(q.buyAmount, state.intent.token?.decimals)} ${q.buySymbol}`));
         buyCell.appendChild(el('div', 'mono-value', `${q.buyAmount.toString()} atomic`));
         tr.appendChild(buyCell);
 
-        const minCell = el('td');
+        const minCell = el('td', 'quantity');
         minCell.dataset['label'] = 'Wrap / Permit2';
         minCell.appendChild(el('div', undefined, `${formatUnitsExact(b.outputM, state.intent.token?.decimals)} ${q.buySymbol}`));
         minCell.appendChild(el('div', 'mono-value', `${b.outputM.toString()} atomic`));

@@ -58,10 +58,15 @@ export function mountTradeControls(
       const label = document.createElement('span');
       label.textContent = a.symbol;
       const meta = document.createElement('small');
-      meta.textContent = a.name + ' · ' + a.decimals + ' decimals · ' + a.address.slice(0, 6) + '…' + a.address.slice(-4);
+      meta.textContent = a.name + ' · ' + a.decimals + ' decimals ';
+      const address = document.createElement('span');
+      address.className = 'asset-address';
+      address.textContent = a.address.slice(0, 6) + '…' + a.address.slice(-4);
+      meta.append(address);
       button.title = a.address;
       label.append(meta);
       const badge = document.createElement('span');
+      badge.className = a.providers.length === 2 ? 'badge dual' : 'badge';
       badge.textContent = a.providers.map(p => p === 'fynd' ? 'Fynd' : 'Bebop').join(' + ');
       button.append(label, badge);
       button.onclick = () => {
@@ -131,7 +136,10 @@ export function mountTradeControls(
           for (const [id, cell] of [['fynd', f], ['bebop', b]] as const) {
             const floor = row[id];
             if (!floor || floor.expiry <= now) {
-              cell.textContent = floor ? 'Expired' : row.reasons?.[id] ?? 'No quote · Retry';
+              const unavailable = document.createElement('span');
+              unavailable.className = 'badge missing';
+              unavailable.textContent = floor ? 'Expired' : row.reasons?.[id] ?? 'No quote · Retry';
+              cell.replaceChildren(unavailable);
               continue;
             }
             if (cell.firstElementChild) continue;
@@ -149,7 +157,12 @@ export function mountTradeControls(
             };
             cell.append(pick);
           }
-          lead.textContent = result.lead;
+          const advantage = document.createElement('span');
+          const split = result.lead.indexOf(' ');
+          const hasLead = result.fynd !== null && result.bebop !== null && result.fynd !== result.bebop;
+          advantage.className = hasLead ? 'badge advantage' : 'badge';
+          advantage.textContent = hasLead ? result.lead.slice(split + 1) : result.lead;
+          lead.replaceChildren(hasLead ? result.lead.slice(0, split + 1) : '', advantage);
           for (const floor of [row.fynd, row.bebop]) {
             if (floor && floor.expiry > now) next = Math.min(next, floor.expiry);
           }

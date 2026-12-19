@@ -2,7 +2,7 @@
  * Split Boundary Ledger controller for Cutline v2 (§3–§4, Stage 2.5 Carryover #1–#3).
  * Updates the two-column Public on BSC vs Shielded in AnomaPay ledger rows,
  * detached off-chain quote + live expiry countdown (textContent-only ticks),
- * and restrained 60fps compositor-only motion (240ms transform link trace + 160ms opacity delta).
+ * and restrained 60fps compositor-only motion (190ms transform link trace + 160ms opacity delta).
  */
 
 import {
@@ -397,7 +397,7 @@ export class SplitLedgerController {
 
   /**
    * Restrained 60fps compositor-only route-switch trace:
-   * - 240ms transform: scaleX along the Same amount bridge
+   * - 190ms transform: scaleX along the Same amount bridge
    * - 160ms opacity transition on changed figures
    * Skipped cleanly under prefers-reduced-motion: reduce.
    */
@@ -435,7 +435,7 @@ export class SplitLedgerController {
       this.pulseTimerId = window.setTimeout(() => {
         this.els.amountRow.classList.remove('trace-active');
         this.pulseTimerId = null;
-      }, 260);
+      }, 210);
       this.flashTimerId = window.setTimeout(() => {
         for (const el of targets) {
           el.classList.remove('figure-flash');

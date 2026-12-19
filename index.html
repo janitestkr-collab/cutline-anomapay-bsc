@@ -15,9 +15,9 @@
   <body>
     <header class="topbar">
       <div class="topbar-inner">
-        <span class="wordmark">Cutline</span>
+        <span class="wordmark"><svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="5" width="20" height="14" rx="2"/><path d="M12 5v16m4-16v14"/><circle cx="16" cy="5" r="1.75" fill="currentColor"/></svg>Cutline</span>
         <span class="scope-tag" id="topbar-scope">
-          AnomaPay BSC · <span class="scope-tag-desktop">Unsigned preview</span><span class="scope-tag-mobile">Unsigned</span>
+          AnomaPay BSC <span class="scope-tag-desktop">Unsigned preview</span><span class="scope-tag-mobile">Unsigned</span>
         </span>
       </div>
     </header>
@@ -39,7 +39,7 @@
             <span class="strip-unit" aria-hidden="true">USDT</span>
           </fieldset>
 
-          <span class="strip-divider" aria-hidden="true"></span>
+          <span class="strip-divider"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 12h16m-6-6 6 6-6 6"/></svg></span>
 
           <fieldset class="radio-group" id="asset-group">
             <legend class="sr-only">Receive asset</legend>
@@ -49,27 +49,37 @@
             <label class="radio-opt"><input type="radio" name="asset" value="AAPLB" class="sr-only" /><span>AAPLB</span></label>
           </fieldset>
           <button type="button" id="all-assets" aria-haspopup="dialog">All assets</button>
-          <button type="button" id="compare-sizes" aria-haspopup="dialog">Compare across sizes</button>
+          <button type="button" id="compare-sizes" aria-haspopup="dialog"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 6h16M4 12h16M4 18h16M9 4v16"/></svg>Compare across sizes</button>
         </div>
 
         <dialog class="trade-sheet" id="catalog" aria-labelledby="catalog-title">
-          <header><h2 id="catalog-title">Receive asset</h2><button type="button">Close</button></header>
-          <input type="search" id="asset-filter" placeholder="Find by symbol, name or address" aria-label="Search assets" autofocus />
-          <label class="coverage"><input id="dual-provider" type="checkbox" /> Dual-provider</label>
+          <header><h2 id="catalog-title">Receive asset</h2><button type="button" aria-label="Close"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 6 12 12M6 18 18 6"/></svg></button></header>
+          <div class="search-field"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="10" cy="10" r="7"/><path d="m15 15 6 6"/></svg>
+            <input type="search" id="asset-filter" placeholder="Find by symbol, name or address" aria-label="Search assets" autofocus />
+          </div>
+          <div class="catalog-tools">
+            <p id="catalog-count" role="status"></p>
+            <div class="coverage">
+              <input id="dual-provider" class="sr-only" type="checkbox" aria-label="Dual-provider" />
+              <label for="dual-provider">All</label>
+              <label for="dual-provider">Dual-provider</label>
+            </div>
+          </div>
           <small>Catalog support only. Live quotes depend on size and liquidity.</small>
-          <p id="catalog-count" role="status"></p>
           <div id="asset-list"></div>
         </dialog>
         <dialog class="trade-sheet" id="ladder" aria-labelledby="ladder-title">
-          <header><h2 id="ladder-title">Compare across sizes</h2><button type="button">Close</button></header>
-          <p id="size-status" role="status"></p>
+          <header><h2 id="ladder-title">Compare across sizes</h2><button type="button" aria-label="Close"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 6 12 12M6 18 18 6"/></svg></button></header>
+          <div class="size-tools">
+            <p id="size-status" role="status"></p>
+            <button type="button" id="refresh-sizes"><svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 10a8 8 0 1 0-2 8M20 4v6h-6"/></svg>Refresh sizes</button>
+          </div>
           <table>
             <thead><tr><th>USDT</th><th>Fynd</th><th>Bebop</th><th>Higher floor</th></tr></thead>
             <tbody id="size-rows"></tbody>
           </table>
           <p>Pick a floor to refresh that size and route and build a local preview. Both amounts are public on BSC.</p>
           <p>The lead compares exact floors in basis points (bp) over the lower floor. USD estimates use a recent price, before fees.</p>
-          <button type="button" id="refresh-sizes">Refresh sizes</button>
         </dialog>
 
         <div class="verdict-block">
@@ -103,13 +113,13 @@
       <section id="ledger-section" class="ledger-section" aria-label="Split boundary ledger">
         <div class="ledger-head-row">
           <div class="ledger-col-head ledger-col-public">
-            <span class="ledger-col-title">Public on BSC</span>
+            <span class="ledger-col-title"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3-7 10-7 10 7 10 7-3 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/></svg>Public on BSC</span>
             <span class="ledger-col-sep" aria-hidden="true">&middot;</span>
             <span class="ledger-col-sub">GenericCallForwarder</span>
           </div>
           <div class="ledger-gutter" aria-hidden="true"></div>
           <div class="ledger-col-head ledger-col-shielded">
-            <span class="ledger-col-title">Shielded in AnomaPay</span>
+            <span class="ledger-col-title"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 5v2"/></svg>Shielded in AnomaPay</span>
             <span class="ledger-col-sep" aria-hidden="true">&middot;</span>
             <span class="ledger-col-sub">ProtocolAdapter</span>
           </div>
@@ -198,7 +208,7 @@
           aria-expanded="false"
           aria-controls="inspector-panel"
         >
-          <span class="inspector-toggle-label">Proof Inspector</span>
+          <span class="inspector-toggle-label"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2 4 5v6c0 5 4 9 8 11 4-2 8-6 8-11V5z"/><path d="m9 12 2 2 4-4"/></svg>Proof Inspector</span>
           <svg class="inspector-chevron" viewBox="0 0 16 16" width="16" height="16" fill="none" aria-hidden="true">
             <path d="M6 3.5L10.5 8L6 12.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
           </svg>
