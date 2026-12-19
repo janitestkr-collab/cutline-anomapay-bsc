@@ -1,476 +1,513 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  MAX_U128,
-  compareTarget,
-  computeRulerScale,
-  formatUnitsExact,
-  parseTargetInput,
-  valueToSvgX,
+  computeRouteComparison,
+  formatComparisonDelta,
+  formatDistinctPair,
+  formatTokenDisplay,
+  formatUsdEquivalent,
 } from '../../src/decision/units.ts';
+import { PINS, projectBscConfiguration, verifyQuoteBatchResponse, verifyTokenPriceResponse } from '../../src/read/registry.ts';
 import {
-  applyBscAndQuote,
-  applyBuildSuccess,
+  applyBuildBatchResult,
+  applyCompareReadReady,
   applyOfflineTransition,
   applyOnlineTransition,
   applyTimingTick,
-  beginTargetDrag,
+  changeIntent,
   createInitialState,
-  deriveDecisionView,
-  editTargetText,
-  endTargetDrag,
-  formatMetaLine,
-  formatUtcTime,
-  resetTargetToSample,
-  setTargetAtomic,
-  startNewGeneration,
-  undoTarget,
-  type PublicBscSummary,
-  type PublicBuildSummary,
-  type PublicQuoteSummary,
+  deriveCompareView,
+  evaluateCompareTiming,
+  resetStateForPageLifecycle,
+  startRefreshGeneration,
+  switchProvider,
+  undoLastIntent,
+  type CutlineState,
 } from '../../src/decision/state.ts';
 import {
-  Q1_BEBOP_AMOUNT,
-  Q1_EXPIRY_SEC,
-  Q1_RECEIVED_SEC,
-  Q2_BEBOP_AMOUNT,
-  Q2_EXPIRY_SEC,
-  Q2_RECEIVED_SEC,
+  REF_BEBOP_AMOUNT,
+  REF_BEBOP_EXPIRY_SEC,
+  REF_EXPECTED_DELTA_QUOTE,
+  REF_EXPECTED_DELTA_WRAP,
+  REF_FYND_BUY,
+  REF_FYND_EXPIRY_SEC,
+  REF_FYND_MIN,
+  REF_RECEIVED_SEC,
   installOfflineWasmOnlyFetch,
-  makeSyntheticBinding,
+  makeSyntheticConfigAll,
+  makeSyntheticPublicBsc,
+  makeSyntheticPublicBuild,
+  makeSyntheticPublicQuote,
+  makeSyntheticQuoteResponse,
 } from '../fixtures/synthetic.ts';
-import { PINS } from '../../src/read/registry.ts';
 
 installOfflineWasmOnlyFetch();
 
-function makeBuildSummary(
-  outputM: bigint,
-  generation: number = 1,
-  expirySec: number = Q1_EXPIRY_SEC,
-): PublicBuildSummary {
-  return {
-    outputM,
-    consumedCount: 3,
-    createdCount: 2,
-    ownedPersistentBCount: 1,
-    callCount: 3,
-    checksPassed: true,
-    binding: makeSyntheticBinding({ generation, minBuyAmount: outputM, expirySec }),
-    feesExcluded: true,
-    sampleOnly: true,
-    noOrderSent: true,
-    steps: [
-      { id: 'CU1', title: 'Unwrap', detail: '10 USDT unwrap' },
-      { id: 'CU2', title: 'Public trade', detail: '3 bound calls' },
-      { id: 'CU3', title: 'Wrap', detail: '1 owned output' },
-    ],
-  };
-}
+function makeReadyDualState(options?: {
+  readonly wallMs?: number;
+  readonly monoMs?: number;
+  readonly fyndPermit2OffsetSec?: number;
+  readonly bebopPermit2OffsetSec?: number;
+  readonly bscBlockTsSec?: number;
+}): CutlineState {
+  const wallMs = options?.wallMs ?? REF_RECEIVED_SEC * 1000;
+  const monoMs = options?.monoMs ?? 100_000;
 
-function makeBscSummary(tsSec: number, wallMs: number, monoMs: number): PublicBscSummary {
-  return {
-    blockNumber: 139_908_258,
-    blockHash: '0x7b164e01e31253fe660a0cf21dd4f67c9d052f79b641f6efa4470132b7378858',
-    blockTimestampSec: tsSec,
-    commitmentCount: 11_416n,
-    latestCommitmentTreeRoot: '0x4520a790be0388cf49e9b0e1c6e7050effc3c6cbd87ebbea373683897c7bc27a',
-    paused: false,
-    codeSizes: { protocolAdapter: 100, forwarder: 100, genericCallForwarder: 3829 },
-    observedAtSec: tsSec + 1,
+  let st = createInitialState({ asset: 'SPYB', preset: 250, preferredProvider: 'fynd' });
+  st = startRefreshGeneration(st, wallMs);
+
+  const bsc = makeSyntheticPublicBsc({
+    observedAtSec: REF_RECEIVED_SEC,
     observedWallMs: wallMs,
     observedMonoMs: monoMs,
-  };
-}
+    blockTimestampSec: options?.bscBlockTsSec ?? REF_RECEIVED_SEC - 1,
+  });
 
-function makeQuoteSummary(
-  amount: bigint,
-  receivedSec: number,
-  expirySec: number,
-  wallMs: number,
-  monoMs: number,
-  generation: number = 1,
-): PublicQuoteSummary {
-  return {
-    route: 'spyb',
-    pairLabel: '10 USDT → SPYB',
-    sellSymbol: 'USDT',
-    buySymbol: 'SPYB',
-    sellAmount: PINS.fixedSellAmount,
-    buyAmount: amount,
-    minBuyAmount: amount,
-    provider: 'bebop',
-    receivedAtSec: receivedSec,
-    expirySec,
+  const fyndQ = makeSyntheticPublicQuote('fynd', {
+    receivedAtSec: REF_RECEIVED_SEC,
     receivedWallMs: wallMs,
     receivedMonoMs: monoMs,
-    transportMode: 'direct',
-    hooksCount: 1,
-    binding: makeSyntheticBinding({ generation, minBuyAmount: amount, expirySec }),
-    fyndReference: null,
-  };
+    expirySec: REF_FYND_EXPIRY_SEC,
+  });
+  const bebopQ = makeSyntheticPublicQuote('bebop', {
+    receivedAtSec: REF_RECEIVED_SEC,
+    receivedWallMs: wallMs,
+    receivedMonoMs: monoMs,
+    expirySec: REF_BEBOP_EXPIRY_SEC,
+  });
+
+  const fyndB = makeSyntheticPublicBuild(fyndQ, {
+    permit2DeadlineSec: REF_RECEIVED_SEC + (options?.fyndPermit2OffsetSec ?? 60),
+    builtWallMs: wallMs,
+    builtMonoMs: monoMs,
+  });
+  const bebopB = makeSyntheticPublicBuild(bebopQ, {
+    permit2DeadlineSec: REF_RECEIVED_SEC + (options?.bebopPermit2OffsetSec ?? 60),
+    builtWallMs: wallMs,
+    builtMonoMs: monoMs,
+  });
+
+  st = applyCompareReadReady(
+    st,
+    {
+      generation: st.generation,
+      asset: 'SPYB',
+      preset: 250,
+      bsc,
+      price: null,
+      supportedProviders: ['fynd', 'bebop'],
+      providerStatuses: {
+        fynd: { status: 'verified' },
+        bebop: { status: 'verified' },
+      },
+      unknownProviders: [],
+      quotes: { fynd: fyndQ, bebop: bebopQ },
+    },
+    wallMs,
+    monoMs,
+  );
+  st = applyBuildBatchResult(
+    st,
+    {
+      generation: st.generation,
+      results: {
+        fynd: { ok: true, summary: fyndB },
+        bebop: { ok: true, summary: bebopB },
+      },
+    },
+    wallMs,
+    monoMs,
+  );
+  return st;
 }
 
-describe('Decision units, scale & state (T01–T11)', () => {
-  it('T01: Q1 with T=0.01393 reports Below target, short 6475927769082 atomic units', () => {
-    const parsed = parseTargetInput('0.01393');
-    assert.equal(parsed.kind, 'valid');
-    const cmp = compareTarget(Q1_BEBOP_AMOUNT, parsed.value);
-    assert.equal(cmp.verdict, 'below');
-    assert.equal(cmp.headline, 'Below target');
-    assert.equal(cmp.absDelta, 6_475_927_769_082n);
-    assert.equal(cmp.exactDeltaText, '0.000006475927769082');
+describe('Delta Math, Display Formatting, USD Prices, Switching, Undo & Timing (T24–T28, T45–T51)', () => {
+  it('T24: 06:15:30 atomic reference table yields exact BigInt Δwrap=+2914376471097943 and Δquote=-497216415175709', () => {
+    const cmp = computeRouteComparison({
+      selectedProvider: 'fynd',
+      otherProvider: 'bebop',
+      selected: { buyAmount: REF_FYND_BUY, minBuyAmount: REF_FYND_MIN },
+      other: { buyAmount: REF_BEBOP_AMOUNT, minBuyAmount: REF_BEBOP_AMOUNT },
+      symbol: 'SPYB',
+    });
+
+    assert.equal(cmp.deltaWrap, REF_EXPECTED_DELTA_WRAP);
+    assert.equal(cmp.deltaQuote, REF_EXPECTED_DELTA_QUOTE);
+    assert.equal(cmp.rankingInverted, true);
+    assert.equal(cmp.otherWrapRelation, 'higher');
+    assert.equal(cmp.otherQuoteRelation, 'lower');
+    assert.match(cmp.headlineReason, /Bebop wraps ≈0\.002914 SPYB more, despite a lower quote\./);
   });
 
-  it('T02: Q1 with T=0.01390 reports Above target, spare 23524072230918 atomic units', () => {
-    const parsed = parseTargetInput('0.01390');
-    assert.equal(parsed.kind, 'valid');
-    const cmp = compareTarget(Q1_BEBOP_AMOUNT, parsed.value);
-    assert.equal(cmp.verdict, 'above');
-    assert.equal(cmp.headline, 'Above target');
-    assert.equal(cmp.absDelta, 23_524_072_230_918n);
-    assert.equal(cmp.exactDeltaText, '0.000023524072230918');
+  it('T25: Reverse ranking, exact tie, and non-inverted higher-both cases match signs and sentences', () => {
+    // Reverse ranking (selected=bebop, other=fynd -> fynd wraps less despite higher quote)
+    const rev = computeRouteComparison({
+      selectedProvider: 'bebop',
+      otherProvider: 'fynd',
+      selected: { buyAmount: REF_BEBOP_AMOUNT, minBuyAmount: REF_BEBOP_AMOUNT },
+      other: { buyAmount: REF_FYND_BUY, minBuyAmount: REF_FYND_MIN },
+      symbol: 'SPYB',
+    });
+    assert.equal(rev.deltaWrap, -REF_EXPECTED_DELTA_WRAP);
+    assert.equal(rev.deltaQuote, -REF_EXPECTED_DELTA_QUOTE);
+    assert.equal(rev.rankingInverted, true);
+    assert.match(rev.headlineReason, /Bebop wraps ≈0\.002914 SPYB more, despite a lower quote\./);
+
+    // Exact tie
+    const tie = computeRouteComparison({
+      selectedProvider: 'fynd',
+      otherProvider: 'bebop',
+      selected: { buyAmount: REF_BEBOP_AMOUNT, minBuyAmount: REF_BEBOP_AMOUNT },
+      other: { buyAmount: REF_BEBOP_AMOUNT, minBuyAmount: REF_BEBOP_AMOUNT },
+      symbol: 'SPYB',
+    });
+    assert.equal(tie.deltaWrap, 0n);
+    assert.equal(tie.deltaQuote, 0n);
+    assert.equal(tie.rankingInverted, false);
+    assert.match(tie.headlineReason, /Same wrap amount/);
+
+    // Both higher (no inversion)
+    const bothHigher = computeRouteComparison({
+      selectedProvider: 'fynd',
+      otherProvider: 'bebop',
+      selected: { buyAmount: 100n * 10n ** 16n, minBuyAmount: 99n * 10n ** 16n },
+      other: { buyAmount: 102n * 10n ** 16n, minBuyAmount: 101n * 10n ** 16n },
+      symbol: 'SPYB',
+    });
+    assert.equal(bothHigher.rankingInverted, false);
+    assert.equal(bothHigher.otherWrapRelation, 'higher');
+    assert.equal(bothHigher.otherQuoteRelation, 'higher');
+    assert.doesNotMatch(bothHigher.headlineReason, /despite/);
   });
 
-  it('T03: T=M reports Exact match with zero delta and no negative zero', () => {
-    const cmp = compareTarget(Q1_BEBOP_AMOUNT, Q1_BEBOP_AMOUNT);
-    assert.equal(cmp.verdict, 'exact');
-    assert.equal(cmp.headline, 'Exact match');
-    assert.equal(cmp.absDelta, 0n);
-    assert.equal(cmp.signedDelta, 0n);
-    assert.equal(cmp.exactDeltaText, '0');
-    assert.equal(formatUnitsExact(0n), '0');
+  it('T26: 1 atomic unit difference and tiny negative never distort to 0 or -0 and preserve unit & direction', () => {
+    const posTiny = formatComparisonDelta(1n, 'SPYB');
+    assert.equal(posTiny.sign, 1);
+    assert.equal(posTiny.isTiny, true);
+    assert.equal(posTiny.signedDisplay, '+<0.00000001 SPYB');
+    assert.equal(posTiny.differenceNote, 'Difference <0.00000001 SPYB');
+
+    const negTiny = formatComparisonDelta(-1n, 'SPYB');
+    assert.equal(negTiny.sign, -1);
+    assert.equal(negTiny.isTiny, true);
+    assert.equal(negTiny.signedDisplay, '-<0.00000001 SPYB');
+    assert.ok(!negTiny.signedDisplay.includes('-0'));
+
+    const negZeroCheck = formatTokenDisplay(-1n, 'SPYB');
+    assert.equal(negZeroCheck, '-<0.00000001 SPYB');
+    assert.ok(!negZeroCheck.includes('-0 '));
+
+    // Rounded collision at 6 decimals escalates precision up to 8 decimals
+    const pair = formatDistinctPair(340_000_000_000_000_000n, 340_000_020_000_000_000n, 'SPYB');
+    assert.notEqual(pair.aText, pair.bText);
+    assert.equal(pair.decimalsUsed, 8);
   });
 
-  it('T04: T=M+1 atomic unit fails comparison without rounding away', () => {
-    const cmp = compareTarget(Q1_BEBOP_AMOUNT, Q1_BEBOP_AMOUNT + 1n);
-    assert.equal(cmp.verdict, 'below');
-    assert.equal(cmp.absDelta, 1n);
-    assert.equal(cmp.exactDeltaText, '0.000000000000000001');
-  });
+  it('T27: Stale price (>5m), wrong token, 0 price, or future timestamp hides USD while keeping SPYB intact', () => {
+    const nowSec = REF_RECEIVED_SEC;
+    const staleIso = new Date((nowSec - 301) * 1000).toISOString();
+    const futureIso = new Date((nowSec + 10) * 1000).toISOString();
+    const freshIso = new Date((nowSec - 30) * 1000).toISOString();
 
-  it('T05: T=M-1 atomic unit shows 1 atomic unit spare', () => {
-    const cmp = compareTarget(Q1_BEBOP_AMOUNT, Q1_BEBOP_AMOUNT - 1n);
-    assert.equal(cmp.verdict, 'above');
-    assert.equal(cmp.absDelta, 1n);
-    assert.equal(cmp.exactDeltaText, '0.000000000000000001');
-  });
-
-  it('T06: Keeping T=0.013922 across refresh Q1 -> Q2 flips from +1524072230918 to -382010412217 without moving T', () => {
-    const t1Wall = Q1_RECEIVED_SEC * 1000;
-    let st = startNewGeneration(createInitialState('spyb'), 'spyb');
-    st = applyBscAndQuote(
-      st,
-      st.generation,
-      makeBscSummary(Q1_RECEIVED_SEC - 1, t1Wall, 1000),
-      makeQuoteSummary(Q1_BEBOP_AMOUNT, Q1_RECEIVED_SEC, Q1_EXPIRY_SEC, t1Wall, 1000),
-      t1Wall,
-      1000,
+    assert.equal(
+      verifyTokenPriceResponse(
+        { prices: [{ network: 'bsc', address: PINS.spybAddress, usdPrice: 732.7, lastUpdatedAt: staleIso }] },
+        'SPYB',
+        nowSec,
+      ).ok,
+      false,
     );
-    st = applyBuildSuccess(st, st.generation, makeBuildSummary(Q1_BEBOP_AMOUNT), t1Wall, 1000);
-    st = editTargetText(st, '0.013922');
-
-    const v1 = deriveDecisionView(st);
-    assert.equal(v1.comparable, true);
-    assert.equal(v1.comparison?.verdict, 'above');
-    assert.equal(v1.comparison?.signedDelta, 1_524_072_230_918n);
-
-    // Refresh to Q2 on same pair
-    const t2Wall = Q2_RECEIVED_SEC * 1000;
-    st = startNewGeneration(st, 'spyb');
-    st = applyBscAndQuote(
-      st,
-      st.generation,
-      makeBscSummary(Q2_RECEIVED_SEC - 1, t2Wall, 2000),
-      makeQuoteSummary(Q2_BEBOP_AMOUNT, Q2_RECEIVED_SEC, Q2_EXPIRY_SEC, t2Wall, 2000, st.generation),
-      t2Wall,
-      2000,
+    assert.equal(
+      verifyTokenPriceResponse(
+        { prices: [{ network: 'bsc', address: PINS.wbnbAddress, usdPrice: 453.7, lastUpdatedAt: freshIso }] },
+        'SPYB',
+        nowSec,
+      ).ok,
+      false,
     );
-    st = applyBuildSuccess(st, st.generation, makeBuildSummary(Q2_BEBOP_AMOUNT, st.generation, Q2_EXPIRY_SEC), t2Wall, 2000);
-
-    assert.equal(st.target.targetAtomic, 13_922_000_000_000_000n);
-    assert.equal(st.target.isSampleTarget, false);
-    const v2 = deriveDecisionView(st);
-    assert.equal(v2.comparable, true);
-    assert.equal(v2.comparison?.verdict, 'below');
-    assert.equal(v2.comparison?.signedDelta, -382_010_412_217n);
-
-    // P1-1: 0.01380 -> Reset -> Escape -> Refresh quote must keep 0.01380 and Your target (isSampleTarget=false)
-    st = editTargetText(st, '0.01380');
-    assert.equal(st.target.isSampleTarget, false);
-    st = resetTargetToSample(st);
-    assert.equal(st.target.isSampleTarget, true);
-    assert.equal(st.target.previousValidTarget, 13_800_000_000_000_000n);
-    assert.equal(st.target.previousValidIsSample, false);
-
-    st = undoTarget(st);
-    assert.equal(st.target.targetAtomic, 13_800_000_000_000_000n);
-    assert.equal(st.target.isSampleTarget, false);
-    assert.equal(st.target.inputStatus, 'valid');
-    assert.equal(deriveDecisionView(st).comparison?.verdict, 'above');
-
-    const newM = 13_892_224_842_145_023n;
-    const t3Wall = (Q2_RECEIVED_SEC + 60) * 1000;
-    const t3Exp = Q2_RECEIVED_SEC + 120;
-    st = startNewGeneration(st, 'spyb', { wallNowMs: t3Wall });
-    st = applyBscAndQuote(
-      st,
-      st.generation,
-      makeBscSummary(Q2_RECEIVED_SEC + 59, t3Wall, 3000),
-      makeQuoteSummary(newM, Q2_RECEIVED_SEC + 60, t3Exp, t3Wall, 3000, st.generation),
-      t3Wall,
-      3000,
+    assert.equal(
+      verifyTokenPriceResponse(
+        { prices: [{ network: 'bsc', address: PINS.spybAddress, usdPrice: 0, lastUpdatedAt: freshIso }] },
+        'SPYB',
+        nowSec,
+      ).ok,
+      false,
     );
-    st = applyBuildSuccess(st, st.generation, makeBuildSummary(newM, st.generation, t3Exp), t3Wall, 3000);
-    assert.equal(st.target.targetAtomic, 13_800_000_000_000_000n);
-    assert.equal(st.target.isSampleTarget, false);
-    assert.equal(st.target.inputStatus, 'valid');
-    assert.equal(deriveDecisionView(st).comparison?.verdict, 'above');
+    assert.equal(
+      verifyTokenPriceResponse(
+        { prices: [{ network: 'bsc', address: PINS.spybAddress, usdPrice: 732.7, lastUpdatedAt: futureIso }] },
+        'SPYB',
+        nowSec,
+      ).ok,
+      false,
+    );
+    assert.equal(formatUsdEquivalent(REF_BEBOP_AMOUNT, 0), null);
   });
 
-  it('T07: Exact formatting preserves 10 USDT and 18-decimal SPYB with zero Number round-trip', () => {
-    assert.equal(formatUnitsExact(10_000_000_000_000_000_000n), '10');
-    assert.equal(formatUnitsExact(13_923_524_072_230_918n), '0.013923524072230918');
-    // Beyond Number.MAX_SAFE_INTEGER precision check
-    const huge = 123_456_789_012_345_678_901_234_567_891n;
-    assert.equal(formatUnitsExact(huge), '123456789012.345678901234567891');
+  it('T28: Valid USD price applies once directly to atomic difference without pre-rounding distortion', () => {
+    const nowSec = REF_RECEIVED_SEC;
+    const freshIso = new Date((nowSec - 15) * 1000).toISOString();
+    const check = verifyTokenPriceResponse(
+      { prices: [{ network: 'bsc', address: PINS.spybAddress, usdPrice: 732.71348514, lastUpdatedAt: freshIso }] },
+      'SPYB',
+      nowSec,
+    );
+    assert.equal(check.ok, true);
+
+    // Exact atomic delta: 0.002914376471097943 * 732.71348514 = $2.13540... -> ≈$2.14
+    const deltaUsd = formatUsdEquivalent(REF_EXPECTED_DELTA_WRAP, check.price.usdPrice, { signed: true });
+    assert.equal(deltaUsd, '+≈$2.14');
+
+    // Tiny negative atomic amount never renders "-$0.00"
+    const tinyNegUsd = formatUsdEquivalent(-1n, check.price.usdPrice, { signed: true });
+    assert.equal(tinyNegUsd, '-≈<$0.01');
   });
 
-  it('T08: Distinguishes editing states (empty, trailing dot) from invalid inputs (0, negative, exponent, comma, space)', () => {
-    assert.equal(parseTargetInput('').kind, 'editing');
-    assert.equal(parseTargetInput('0.').kind, 'editing');
-    assert.equal(parseTargetInput('1.').kind, 'editing');
+  it('T45: Switching provider twice updates both quantities and baseline copy with ZERO new quote requests', () => {
+    const wallMs = REF_RECEIVED_SEC * 1000;
+    const monoMs = 100_000;
+    const initial = makeReadyDualState({ wallMs, monoMs });
+    const genBefore = initial.generation;
 
-    for (const bad of ['0', '0.0000', '-0.01', '1e-2', '1,000', ' 0.0139', '0.0139 ', '.5', '+0.01']) {
-      const res = parseTargetInput(bad);
-      assert.equal(res.kind, 'invalid', `Expected invalid for "${bad}"`);
+    // Switch 1: Fynd -> Bebop
+    const switched1 = switchProvider(initial, 'bebop', wallMs + 2_000, monoMs + 2_000);
+    assert.equal(switched1.generation, genBefore, 'Zero new quote generation on local switch');
+    assert.equal(switched1.intent.preferredProvider, 'bebop');
+    assert.equal(switched1.baselineProvider, 'fynd');
+    const view1 = deriveCompareView(switched1, wallMs + 2_000, monoMs + 2_000);
+    assert.equal(view1.activeProvider, 'bebop');
+    assert.equal(view1.wrapDisplay, '≈0.340662 SPYB');
+    assert.equal(view1.baselineLine, '+≈0.002914 SPYB vs Fynd');
+
+    // Switch 2: Bebop -> Fynd
+    const switched2 = switchProvider(switched1, 'fynd', wallMs + 4_000, monoMs + 4_000);
+    assert.equal(switched2.generation, genBefore, 'Still zero new quote generation');
+    assert.equal(switched2.intent.preferredProvider, 'fynd');
+    assert.equal(switched2.baselineProvider, 'bebop');
+    const view2 = deriveCompareView(switched2, wallMs + 4_000, monoMs + 4_000);
+    assert.equal(view2.activeProvider, 'fynd');
+    assert.equal(view2.wrapDisplay, '≈0.337748 SPYB');
+    assert.equal(view2.baselineLine, '-≈0.002914 SPYB vs Bebop');
+  });
+
+  it('T46: Undo during in-flight AAPLB request restores SPYB+Bebop cleanly and drops late AAPLB response', () => {
+    const wallMs = REF_RECEIVED_SEC * 1000;
+    const monoMs = 100_000;
+    const spybFynd = makeReadyDualState({ wallMs, monoMs });
+    const spybBebop = switchProvider(spybFynd, 'bebop', wallMs + 1_000, monoMs + 1_000);
+
+    // Move to AAPLB (in-flight generation G_aaplb)
+    const moved = changeIntent(
+      spybBebop,
+      { asset: 'AAPLB', preset: 250, preferredProvider: 'bebop' },
+      wallMs + 2_000,
+      monoMs + 2_000,
+    );
+    assert.equal(moved.ok, true);
+    const aaplbGen = moved.state.generation;
+    assert.equal(moved.state.phase, 'loading');
+
+    // Immediately Undo before AAPLB returns
+    const undone = undoLastIntent(moved.state, wallMs + 3_000, monoMs + 3_000);
+    assert.equal(undone.needsRefresh, false);
+    assert.equal(undone.state.intent.asset, 'SPYB');
+    assert.equal(undone.state.intent.preferredProvider, 'bebop');
+    assert.equal(undone.state.phase, 'ready');
+    assert.equal(undone.state.undoHistory, null);
+
+    // Late AAPLB read_ready arrives for cancelled aaplbGen -> MUST be ignored without polluting state
+    const afterLate = applyCompareReadReady(
+      undone.state,
+      {
+        generation: aaplbGen,
+        asset: 'AAPLB',
+        preset: 250,
+        bsc: makeSyntheticPublicBsc(),
+        price: null,
+        supportedProviders: ['fynd'],
+        providerStatuses: {
+          fynd: { status: 'verified' },
+          bebop: { status: 'unsupported_by_config', reason: 'Fynd only for AAPLB' },
+        },
+        unknownProviders: [],
+        quotes: { fynd: makeSyntheticPublicQuote('fynd', { asset: 'AAPLB' }) },
+      },
+      wallMs + 4_000,
+      monoMs + 4_000,
+    );
+    assert.equal(afterLate.intent.asset, 'SPYB');
+    assert.equal(afterLate.intent.preferredProvider, 'bebop');
+    assert.equal(afterLate.snapshot.asset, 'SPYB');
+    assert.equal(afterLate.phase, 'ready');
+  });
+
+  it('T47: Undo after saved snapshot expired restores ONLY selection with no stale comparison', () => {
+    const wallMs = REF_RECEIVED_SEC * 1000;
+    const monoMs = 100_000;
+    const spybBebop = switchProvider(makeReadyDualState({ wallMs, monoMs }), 'bebop', wallMs + 1_000, monoMs + 1_000);
+
+    const moved = changeIntent(
+      spybBebop,
+      { asset: 'AAPLB', preset: 250, preferredProvider: 'bebop' },
+      wallMs + 2_000,
+      monoMs + 2_000,
+    );
+    assert.equal(moved.ok, true);
+
+    // Advance 90 seconds so saved SPYB snapshot (60s Bebop / 60s Permit2) has expired
+    const undone = undoLastIntent(moved.state, wallMs + 90_000, monoMs + 90_000);
+    assert.equal(undone.needsRefresh, true);
+    assert.equal(undone.state.intent.asset, 'SPYB');
+    assert.equal(undone.state.intent.preferredProvider, 'bebop');
+    assert.equal(undone.state.phase, 'loading');
+    assert.equal(undone.state.undoNotice, 'Quotes refreshed');
+    assert.equal(Object.keys(undone.state.snapshot.quotes).length, 0);
+    assert.equal(deriveCompareView(undone.state, wallMs + 90_000, monoMs + 90_000).mode, 'inactive');
+  });
+
+  it('T48: Initial TTL boundaries allow >=15s and enforce per-provider caps (Bebop <=120s, Fynd <=360s)', () => {
+    const cfgRes = projectBscConfiguration(makeSyntheticConfigAll(), 'SPYB');
+    assert.equal(cfgRes.ok, true);
+
+    // 14s rejected, 15s accepted
+    const r14 = verifyQuoteBatchResponse(
+      makeSyntheticQuoteResponse({ bebopExpirySec: REF_RECEIVED_SEC + 14, fyndExpirySec: REF_RECEIVED_SEC + 14 }),
+      cfgRes.config,
+      250,
+      REF_RECEIVED_SEC,
+    );
+    assert.equal(r14.ok, true);
+    assert.equal(r14.providers.bebop.status, 'rejected');
+    assert.equal(r14.providers.fynd.status, 'rejected');
+
+    const r15 = verifyQuoteBatchResponse(
+      makeSyntheticQuoteResponse({ bebopExpirySec: REF_RECEIVED_SEC + 15, fyndExpirySec: REF_RECEIVED_SEC + 15 }),
+      cfgRes.config,
+      250,
+      REF_RECEIVED_SEC,
+    );
+    assert.equal(r15.ok, true);
+    assert.equal(r15.providers.bebop.status, 'verified');
+    assert.equal(r15.providers.fynd.status, 'verified');
+
+    // Bebop 120s ok, 121s rejected
+    const rB120 = verifyQuoteBatchResponse(
+      makeSyntheticQuoteResponse({ includeFynd: false, bebopExpirySec: REF_RECEIVED_SEC + 120 }),
+      cfgRes.config,
+      250,
+      REF_RECEIVED_SEC,
+    );
+    assert.equal(rB120.ok, true);
+    assert.equal(rB120.providers.bebop.status, 'verified');
+
+    const rB121 = verifyQuoteBatchResponse(
+      makeSyntheticQuoteResponse({ includeFynd: false, bebopExpirySec: REF_RECEIVED_SEC + 121 }),
+      cfgRes.config,
+      250,
+      REF_RECEIVED_SEC,
+    );
+    assert.equal(rB121.ok, true);
+    assert.equal(rB121.providers.bebop.status, 'rejected');
+
+    // Fynd 300s & 360s ok, 361s rejected
+    for (const okSec of [300, 360]) {
+      const rF = verifyQuoteBatchResponse(
+        makeSyntheticQuoteResponse({ includeBebop: false, fyndExpirySec: REF_RECEIVED_SEC + okSec }),
+        cfgRes.config,
+        250,
+        REF_RECEIVED_SEC,
+      );
+      assert.equal(rF.ok, true);
+      assert.equal(rF.providers.fynd.status, 'verified');
     }
-  });
-
-  it('T09: Rejects 19-decimal inputs and u128 max + 1 without truncation', () => {
-    const nineteen = parseTargetInput('0.0000000000000000001');
-    assert.equal(nineteen.kind, 'invalid');
-    assert.equal(nineteen.reason, 'precision');
-
-    const overMaxStr = formatUnitsExact(MAX_U128 + 1n);
-    const overMax = parseTargetInput(overMaxStr);
-    assert.equal(overMax.kind, 'invalid');
-    assert.equal(overMax.reason, 'overflow');
-  });
-
-  it('T10: Q1 default ruler scale has Q=10^13, C=0.01392, default T=0.01393, x(M)≈762.3', () => {
-    const scale = computeRulerScale(Q1_BEBOP_AMOUNT);
-    assert.equal(scale.rulerEnabled, true);
-    assert.equal(scale.baseStepQ, 10n ** 13n);
-    assert.equal(scale.centerC, 13_920_000_000_000_000n);
-    assert.equal(scale.defaultSampleTarget, 13_930_000_000_000_000n);
-    assert.equal(scale.min, 13_880_000_000_000_000n);
-    assert.equal(scale.max, 13_960_000_000_000_000n);
-
-    const xM = valueToSvgX(Q1_BEBOP_AMOUNT, scale.min, scale.max, 240, 1200);
-    const xC = valueToSvgX(scale.centerC, scale.min, scale.max, 240, 1200);
-    const xTA = valueToSvgX(13_930_000_000_000_000n, scale.min, scale.max, 240, 1200);
-    const xTB = valueToSvgX(13_900_000_000_000_000n, scale.min, scale.max, 240, 1200);
-    assert.ok(Math.abs(xM - 762.2889) < 0.05, `Expected x(M)≈762.3, got ${xM}`);
-    assert.equal(xC, 720);
-    assert.equal(xTA, 840);
-    assert.equal(xTB, 480);
-  });
-
-  it('T11: Out-of-range T expands symmetrically without value loss; Undo restores prior; Reset restores sample; 0 network calls', () => {
-    const wall = Q1_RECEIVED_SEC * 1000;
-    let st = startNewGeneration(createInitialState('spyb'), 'spyb');
-    st = applyBscAndQuote(
-      st,
-      st.generation,
-      makeBscSummary(Q1_RECEIVED_SEC - 1, wall, 1000),
-      makeQuoteSummary(Q1_BEBOP_AMOUNT, Q1_RECEIVED_SEC, Q1_EXPIRY_SEC, wall, 1000),
-      wall,
-      1000,
+    const rF361 = verifyQuoteBatchResponse(
+      makeSyntheticQuoteResponse({ includeBebop: false, fyndExpirySec: REF_RECEIVED_SEC + 361 }),
+      cfgRes.config,
+      250,
+      REF_RECEIVED_SEC,
     );
-    st = applyBuildSuccess(st, st.generation, makeBuildSummary(Q1_BEBOP_AMOUNT), wall, 1000);
-
-    // Out-of-range valid target 0.01450 (distance 58*Q > 4*Q -> expands symmetrically)
-    st = editTargetText(st, '0.01450');
-    const view = deriveDecisionView(st);
-    assert.equal(view.comparable, true);
-    assert.equal(st.target.targetAtomic, 14_500_000_000_000_000n);
-    assert.ok(view.scale!.expansionMultiplier > 1n);
-    assert.ok(st.target.targetAtomic! <= view.scale!.max);
-    assert.equal(view.scale!.centerC - view.scale!.min, view.scale!.max - view.scale!.centerC);
-
-    // Undo restores previous valid target (sample 0.01393) and sample flag atomically
-    st = undoTarget(st);
-    assert.equal(st.target.targetAtomic, 13_930_000_000_000_000n);
-    assert.equal(st.target.isSampleTarget, true);
-    assert.equal(st.target.inputStatus, 'sample');
-
-    // Drag from sample -> undo restores sample flag atomically
-    st = beginTargetDrag(st);
-    st = setTargetAtomic(st, 13_900_000_000_000_000n, { duringDrag: true, tickFracDigits: 5 });
-    st = endTargetDrag(st);
-    assert.equal(st.target.isSampleTarget, false);
-    st = undoTarget(st);
-    assert.equal(st.target.targetAtomic, 13_930_000_000_000_000n);
-    assert.equal(st.target.isSampleTarget, true);
-
-    // Edit to 0.01380 -> Reset -> Escape restores BOTH 0.01380 and isSampleTarget=false (P1-1)
-    st = editTargetText(st, '0.01380');
-    assert.equal(st.target.isSampleTarget, false);
-    st = resetTargetToSample(st);
-    assert.equal(st.target.targetAtomic, 13_930_000_000_000_000n);
-    assert.equal(st.target.isSampleTarget, true);
-    st = undoTarget(st);
-    assert.equal(st.target.targetAtomic, 13_800_000_000_000_000n);
-    assert.equal(st.target.isSampleTarget, false);
-    assert.equal(st.target.inputStatus, 'valid');
-    assert.equal(deriveDecisionView(st).comparison?.verdict, 'above');
-
-    // Second Escape toggles back to sample target with isSampleTarget=true
-    st = undoTarget(st);
-    assert.equal(st.target.targetAtomic, 13_930_000_000_000_000n);
-    assert.equal(st.target.isSampleTarget, true);
-    assert.equal(st.target.inputStatus, 'sample');
-
-    // P0-1 regression: pasting 0.01389 then 0.01399 then Escape keeps inputText, targetAtomic, and verdict sign strictly aligned
-    st = editTargetText(st, '0.01389');
-    st = editTargetText(st, '0.01399');
-    assert.equal(st.target.inputText, '0.01399');
-    assert.equal(deriveDecisionView(st).comparison?.verdict, 'below');
-    st = undoTarget(st);
-    assert.equal(st.target.inputText, '0.01389');
-    assert.equal(st.target.targetAtomic, 13_890_000_000_000_000n);
-    assert.equal(deriveDecisionView(st).comparison?.verdict, 'above');
-
-    // Escape during invalid edit cancels back to active valid target without mismatch
-    st = editTargetText(st, 'abc');
-    assert.equal(st.target.inputStatus, 'invalid');
-    st = undoTarget(st);
-    assert.equal(st.target.inputText, '0.01389');
-    assert.equal(st.target.inputStatus, 'valid');
-    assert.equal(deriveDecisionView(st).comparison?.verdict, 'above');
+    assert.equal(rF361.ok, true);
+    assert.equal(rF361.providers.fynd.status, 'rejected');
   });
 
-  it('P0-2 lifecycle: offline immediately clears verdict and online requires manual refresh without resurrecting stale verdict', () => {
-    const wall = Q1_RECEIVED_SEC * 1000;
-    let st = startNewGeneration(createInitialState('spyb'), 'spyb');
-    st = applyBscAndQuote(
-      st,
-      st.generation,
-      makeBscSummary(Q1_RECEIVED_SEC - 1, wall, 1000),
-      makeQuoteSummary(Q1_BEBOP_AMOUNT, Q1_RECEIVED_SEC, Q1_EXPIRY_SEC, wall, 1000, st.generation),
-      wall,
-      1000,
-    );
-    st = applyBuildSuccess(st, st.generation, makeBuildSummary(Q1_BEBOP_AMOUNT, st.generation), wall, 1000);
-    assert.equal(deriveDecisionView(st).comparable, true);
+  it('T49: Remaining <=5s locks switching (refresh_required), <=0s expires, and earlier local Permit2 deadline caps Fynd 300s quote', () => {
+    const wallMs = REF_RECEIVED_SEC * 1000;
+    const monoMs = 100_000;
+    // Set Permit2 deadline to 40s while Fynd quote expires in 300s and Bebop in 60s
+    const st = makeReadyDualState({ wallMs, monoMs, fyndPermit2OffsetSec: 40, bebopPermit2OffsetSec: 60 });
 
-    st = applyOfflineTransition(st);
-    assert.equal(st.phase, 'offline');
-    assert.equal(st.snapshot.build, null);
-    assert.equal(deriveDecisionView(st).comparable, false);
+    // At +35s -> 5s left on Fynd Permit2 deadline -> refresh_required & switch locked!
+    const at5s = applyTimingTick(st, wallMs + 35_000, monoMs + 35_000);
+    assert.equal(at5s.phase, 'refresh_required');
+    const attemptSwitch = switchProvider(st, 'bebop', wallMs + 35_000, monoMs + 35_000);
+    assert.equal(attemptSwitch.phase, 'refresh_required');
+    assert.equal(attemptSwitch.intent.preferredProvider, 'fynd', 'Switching locked at <=5s remaining');
 
-    st = applyOnlineTransition(st);
-    assert.equal(st.phase, 'refresh_required');
-    assert.equal(st.snapshot.build, null);
-    assert.equal(deriveDecisionView(st).comparable, false);
+    // At +40s -> 0s left on Fynd local Permit2 deadline (even though Fynd quote still has 260s left!)
+    const at0s = applyTimingTick(st, wallMs + 40_000, monoMs + 40_000);
+    assert.equal(at0s.phase, 'expired');
+    assert.equal(at0s.expiryReason, 'permit2_expired');
   });
 
-  it('P2-1: formatMetaLine shows Expired only when remainingMs <= 0 and never prematurely on refresh_required or reconnect', () => {
-    const wall = Q1_RECEIVED_SEC * 1000;
-    const mono = 1000;
-    let st = startNewGeneration(createInitialState('spyb'), 'spyb', { wallNowMs: wall });
-    st = applyBscAndQuote(
-      st,
-      st.generation,
-      makeBscSummary(Q1_RECEIVED_SEC - 1, wall, mono),
-      makeQuoteSummary(Q1_BEBOP_AMOUNT, Q1_RECEIVED_SEC, Q1_EXPIRY_SEC, wall, mono, st.generation),
-      wall,
-      mono,
-    );
-    st = applyBuildSuccess(st, st.generation, makeBuildSummary(Q1_BEBOP_AMOUNT, st.generation), wall, mono);
+  it('T50: Backward wall-clock jump never extends TTL; >15s block skew triggers check_device_time; 60s block triggers stale', () => {
+    const wallMs = REF_RECEIVED_SEC * 1000;
+    const monoMs = 100_000;
+    const st = makeReadyDualState({ wallMs, monoMs, fyndPermit2OffsetSec: 120, bebopPermit2OffsetSec: 120 });
 
-    const expiryUtc = formatUtcTime(Q1_EXPIRY_SEC);
+    // Wall clock jumps BACKWARDS by 120s, while monotonic clock advances 56s (4s left on Bebop 60s TTL)
+    const afterJump = evaluateCompareTiming(st.snapshot, wallMs - 120_000, monoMs + 56_000);
+    assert.equal(afterJump.status, 'refresh_required', 'Backward wall clock must never extend TTL');
 
-    // Comparable (remaining 30s)
-    const metaActive = formatMetaLine(st, wall + 30_000, mono + 30_000);
-    assert.ok(metaActive.includes(`Expires ${expiryUtc}`), metaActive);
-    assert.equal(metaActive.includes('Expired'), false, metaActive);
+    // Block observed >= 60s ago triggers stale (with longer quotes/permit2 so block staleness wins)
+    const longSt = makeReadyDualState({ wallMs, monoMs, fyndPermit2OffsetSec: 120, bebopPermit2OffsetSec: 120 });
+    // Extend bebop expiry in snapshot to 100s to isolate 60s block staleness
+    const longBebop = makeSyntheticPublicQuote('bebop', {
+      receivedAtSec: REF_RECEIVED_SEC,
+      receivedWallMs: wallMs,
+      receivedMonoMs: monoMs,
+      expirySec: REF_RECEIVED_SEC + 100,
+    });
+    const longSnap = {
+      ...longSt.snapshot,
+      quotes: { ...longSt.snapshot.quotes, bebop: longBebop },
+      builds: { ...longSt.snapshot.builds, bebop: makeSyntheticPublicBuild(longBebop, { permit2DeadlineSec: REF_RECEIVED_SEC + 120, builtWallMs: wallMs, builtMonoMs: monoMs }) },
+    };
+    const at60s = evaluateCompareTiming(longSnap, wallMs + 60_000, monoMs + 60_000);
+    assert.equal(at60s.status, 'stale');
+    if (at60s.status === 'stale') {
+      assert.equal(at60s.reason, 'block_stale');
+    }
 
-    // refresh_required at +56.5s (3.5s remaining > 0) -> MUST show Expires, NEVER Expired
-    const stRefresh = applyTimingTick(st, wall + 56_500, mono + 56_500);
-    assert.equal(stRefresh.phase, 'refresh_required');
-    const metaRefresh = formatMetaLine(stRefresh, wall + 56_500, mono + 56_500);
-    assert.ok(metaRefresh.includes(`Expires ${expiryUtc}`), metaRefresh);
-    assert.equal(metaRefresh.includes('Expired'), false, metaRefresh);
-
-    // Post-reconnect while quote still has 30s remaining -> honest reconnect label + Expires, NEVER Expired
-    const stReconnected = applyOnlineTransition(applyOfflineTransition(st));
-    assert.equal(stReconnected.phase, 'refresh_required');
-    const metaReconnected = formatMetaLine(stReconnected, wall + 30_000, mono + 30_000);
-    assert.ok(metaReconnected.includes('Reconnected'), metaReconnected);
-    assert.ok(metaReconnected.includes(`Expires ${expiryUtc}`), metaReconnected);
-    assert.equal(metaReconnected.includes('Expired'), false, metaReconnected);
-
-    // Actually expired at +60s (remainingMs <= 0) -> shows Expired HH:MM:SS UTC
-    const stExpired = applyTimingTick(stRefresh, wall + 60_000, mono + 60_000);
-    assert.equal(stExpired.phase, 'quote_expired');
-    const metaExpired = formatMetaLine(stExpired, wall + 60_000, mono + 60_000);
-    assert.ok(metaExpired.includes(`Expired ${expiryUtc}`), metaExpired);
+    // 16s skew between device wall clock and block timestamp triggers check_device_time
+    const skewed = makeReadyDualState({ wallMs, monoMs, bscBlockTsSec: REF_RECEIVED_SEC - 16 });
+    assert.equal(skewed.phase, 'check_device_time');
   });
 
-  it('R3 P2-1: 90s quote with stale H at +70s blocks comparison with consistent stale-block heading/meta, then switches both to Quote expired / Expired at +90s and +91s', () => {
-    const wall = Q1_RECEIVED_SEC * 1000;
-    const mono = 1_000;
-    const expiry90Sec = Q1_RECEIVED_SEC + 90;
-    const expiryUtc = formatUtcTime(expiry90Sec);
-    const bscUtc = formatUtcTime(Q1_RECEIVED_SEC);
+  it('T51: Offline clears comparison, online does not auto-restore, and pagehide/BFCache wipes state while preserving 429 cooldowns', () => {
+    const wallMs = REF_RECEIVED_SEC * 1000;
+    const monoMs = 100_000;
+    const ready = makeReadyDualState({ wallMs, monoMs });
+    const withCooldown: CutlineState = {
+      ...ready,
+      cooldowns: { 'quote:SPYB:250': wallMs + 30_000 },
+      retryAfterUntilMs: wallMs + 30_000,
+      inspector: { ...ready.inspector, inputText: PINS.exampleReceiptTxHash },
+    };
 
-    let st = startNewGeneration(createInitialState('spyb'), 'spyb', { wallNowMs: wall });
-    st = applyBscAndQuote(
-      st,
-      st.generation,
-      makeBscSummary(Q1_RECEIVED_SEC - 1, wall, mono),
-      makeQuoteSummary(Q1_BEBOP_AMOUNT, Q1_RECEIVED_SEC, expiry90Sec, wall, mono, st.generation),
-      wall,
-      mono,
-    );
-    st = applyBuildSuccess(st, st.generation, makeBuildSummary(Q1_BEBOP_AMOUNT, st.generation, expiry90Sec), wall, mono);
-    assert.equal(st.phase, 'comparable');
-    assert.equal(deriveDecisionView(st).comparable, true);
+    const off = applyOfflineTransition(withCooldown);
+    assert.equal(off.phase, 'offline');
+    assert.equal(deriveCompareView(off, wallMs + 1000, monoMs + 1000).mode, 'inactive');
 
-    // At +70s: H age > 60s, quote remaining is 20s > 0 -> phase stays quote_expired (T31) with reason 'block_stale'
-    const st70 = applyTimingTick(st, wall + 70_000, mono + 70_000);
-    assert.equal(st70.phase, 'quote_expired');
-    assert.equal(st70.expiryReason, 'block_stale');
-    assert.equal(st70.statusMessage, 'Block state stale');
-    assert.equal(st70.statusMessage.includes('Quote expired'), false);
-    assert.equal(deriveDecisionView(st70).comparable, false);
-    const meta70 = formatMetaLine(st70, wall + 70_000, mono + 70_000);
-    assert.ok(meta70.includes(`Block checked ${bscUtc} (stale)`), meta70);
-    assert.ok(meta70.includes(`Expires ${expiryUtc}`), meta70);
-    assert.equal(meta70.includes('Expired'), false, meta70);
+    const backOn = applyOnlineTransition(off);
+    assert.equal(backOn.phase, 'refresh_required');
+    assert.equal(deriveCompareView(backOn, wallMs + 2000, monoMs + 2000).mode, 'inactive');
 
-    // Backward wall-clock jump never resurrects comparable or refresh_required once block_stale
-    const stBackJump = applyTimingTick(st70, wall - 10_000, mono + 71_000);
-    assert.equal(stBackJump.phase, 'quote_expired');
-    assert.equal(stBackJump.expiryReason, 'block_stale');
-    assert.equal(deriveDecisionView(stBackJump).comparable, false);
-
-    // At +90s and +91s: watchdog transitions BOTH heading and meta to Quote expired / Expired
-    const st90 = applyTimingTick(st70, wall + 90_000, mono + 90_000);
-    assert.equal(st90.phase, 'quote_expired');
-    assert.equal(st90.expiryReason, 'quote');
-    assert.equal(st90.statusMessage, 'Quote expired');
-    const meta90 = formatMetaLine(st90, wall + 90_000, mono + 90_000);
-    assert.ok(meta90.includes(`Expired ${expiryUtc}`), meta90);
-    assert.equal(meta90.includes('Expires '), false, meta90);
-
-    const st91 = applyTimingTick(st70, wall + 91_000, mono + 91_000);
-    assert.equal(st91.phase, 'quote_expired');
-    assert.equal(st91.expiryReason, 'quote');
-    assert.equal(st91.statusMessage, 'Quote expired');
-    const meta91 = formatMetaLine(st91, wall + 91_000, mono + 91_000);
-    assert.ok(meta91.includes(`Expired ${expiryUtc}`), meta91);
-    assert.equal(meta91.includes('Expires '), false, meta91);
+    const wiped = resetStateForPageLifecycle(withCooldown, wallMs + 5_000);
+    assert.equal(wiped.undoHistory, null);
+    assert.equal(wiped.lastObserved, null);
+    assert.equal(wiped.inspector.inputText, '');
+    assert.equal(Object.keys(wiped.snapshot.quotes).length, 0);
+    assert.equal(wiped.cooldowns['quote:SPYB:250'], wallMs + 30_000);
+    assert.equal(wiped.phase, 'rate_limited');
   });
 });

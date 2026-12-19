@@ -23,8 +23,18 @@ import {
 import { fromBase64, fromHex, toBase64, toHex } from '@anomaorg/anoma-app-sdk/primitives';
 import { decodeFunctionData, type Address, type Hex } from 'viem';
 import { ERC20_APPROVE_ABI } from '../read/abi.ts';
-import { PINS, addressesMatch, type ProjectedBscConfig, type VerifiedBebopQuote } from '../read/registry.ts';
-import type { PublicBuildSummary, QuoteBuildBinding } from '../decision/state.ts';
+import {
+  PINS,
+  addressesMatch,
+  type ProjectedBscConfig,
+  type VerifiedProviderQuote,
+} from '../read/registry.ts';
+import {
+  getCommonMonoMs,
+  type PublicBuildSummary,
+  type PublicCallSummary,
+  type QuoteBuildBinding,
+} from '../decision/state.ts';
 import { formatUnitsExact } from '../decision/units.ts';
 
 function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
@@ -67,13 +77,21 @@ function hasExactWitnessVariant(witnessData: Record<string, unknown>, expectedKe
 
 /**
  * Verify that CU3's permit2Data matches the exact SDK ERC-1271 forwarder placeholder:
- * positive integer deadline, strict 32-byte base64 nonce, and 65-byte base64 dummy signature
- * (64 zero bytes + trailing v=27, never empty and never a live user signature).
+ * positive integer deadline (and remaining time > 0 when nowSec provided), strict 32-byte base64 nonce,
+ * and 65-byte base64 dummy signature (64 zero bytes + trailing v=27). (T39)
  */
-export function verifySdkPlaceholderPermit2(permit2: Permit2Data | undefined): boolean {
+export function verifySdkPlaceholderPermit2(
+  permit2: Permit2Data | undefined,
+  options?: { readonly nowSec?: number },
+): boolean {
   if (!permit2) return false;
   if (typeof permit2.deadline !== 'number' || !Number.isSafeInteger(permit2.deadline) || permit2.deadline <= 0) {
     return false;
+  }
+  if (options?.nowSec !== undefined) {
+    if (permit2.deadline <= options.nowSec) {
+      return false;
+    }
   }
   if (typeof permit2.nonce !== 'string' || typeof permit2.signature !== 'string') {
     return false;
@@ -99,9 +117,9 @@ export type InvariantResult<T = true> =
   | { readonly ok: false; readonly code: string; readonly detail: string };
 
 /**
- * Strict pre-selection gate on AppResource[] (T35).
- * SDK's getResourcesForToken only checks token address, so Cutline verifies chainId, network,
- * forwarder, non-ephemeral, positive quantity, v2 logicRef, and uniqueness before selection.
+ * Strict pre-selection gate on AppResource[] (T32).
+ * Verifies chainId, network, tokenA, forwarder F, non-ephemeral, positive quantity,
+ * BSC v2 transfer logicRef, and uniqueness before resource selection.
  */
 export function validateSampleAppResources(
   resources: readonly AppResource[],
@@ -142,14 +160,22 @@ export function validateSampleAppResources(
   return { ok: true, value: [...resources] };
 }
 
+export function getPinnedRouterForProvider(provider: 'bebop' | 'fynd'): `0x${string}` {
+  return provider === 'bebop' ? PINS.bebopRouterAddress : PINS.fyndRouterAddress;
+}
+
 /**
- * Decode and verify the 3 EvmCall entries for CU2 (T38).
+ * Decode and verify the 3 EvmCall entries for CU2 across both Bebop and Fynd (§2.2, §3, T35–T37).
  */
 export function verifySwapEvmCalls(
   calls: readonly EvmCall[],
   config: ProjectedBscConfig,
-  quote: VerifiedBebopQuote,
-): InvariantResult<{ readonly approveSellAmount: bigint; readonly approveMinBuyAmount: bigint }> {
+  quote: VerifiedProviderQuote,
+): InvariantResult<{
+  readonly approveSellAmount: bigint;
+  readonly approveMinBuyAmount: bigint;
+  readonly callsSummary: readonly [PublicCallSummary, PublicCallSummary, PublicCallSummary];
+}> {
   if (calls.length !== 3) {
     return { ok: false, code: 'call_count_mismatch', detail: 'Expected exactly 3 swap EVM calls.' };
   }
@@ -160,8 +186,17 @@ export function verifySwapEvmCalls(
     }
   }
 
+  const expectedRouter = getPinnedRouterForProvider(quote.provider);
+  if (
+    !addressesMatch(quote.approvalTarget, expectedRouter) ||
+    !addressesMatch(quote.txTo, expectedRouter)
+  ) {
+    return { ok: false, code: 'router_pin_mismatch', detail: 'Quote router or approvalTarget does not match provider pin.' };
+  }
+
   const [approveA, routerCall, approveB] = calls as [EvmCall, EvmCall, EvmCall];
 
+  // Call 0: tokenA.approve(expectedRouter, sellAmount) (T35)
   if (!addressesMatch(approveA.to, config.tokenA.address)) {
     return { ok: false, code: 'call0_target_mismatch', detail: 'First call must target token A.' };
   }
@@ -172,17 +207,19 @@ export function verifySwapEvmCalls(
     return { ok: false, code: 'call0_decode_failed', detail: 'First call is not ERC-20 approve.' };
   }
   const [spenderA, amountA] = decodedA.args;
-  if (!addressesMatch(spenderA, PINS.bebopRouterAddress) || amountA !== quote.sellAmount) {
+  if (!addressesMatch(spenderA, expectedRouter) || amountA !== quote.sellAmount) {
     return { ok: false, code: 'call0_args_mismatch', detail: 'Token A approve spender or sellAmount mismatch.' };
   }
 
-  if (!addressesMatch(routerCall.to, PINS.bebopRouterAddress)) {
-    return { ok: false, code: 'call1_target_mismatch', detail: 'Second call must target pinned BebopRouter.' };
+  // Call 1: routerCall to expectedRouter with exact preserved bytes & value 0 (T36)
+  if (!addressesMatch(routerCall.to, expectedRouter)) {
+    return { ok: false, code: 'call1_target_mismatch', detail: 'Second call must target pinned provider router.' };
   }
   if (routerCall.data.toLowerCase() !== quote.txData.toLowerCase()) {
     return { ok: false, code: 'call1_data_mismatch', detail: 'Router call calldata differs from verified quote.' };
   }
 
+  // Call 2: tokenB.approve(Permit2, minBuyAmount) (T37)
   if (!addressesMatch(approveB.to, config.tokenB.address)) {
     return { ok: false, code: 'call2_target_mismatch', detail: 'Third call must target token B.' };
   }
@@ -197,17 +234,51 @@ export function verifySwapEvmCalls(
     return { ok: false, code: 'output_mismatch', detail: 'Token B Permit2 approve amount or spender mismatch.' };
   }
 
-  return { ok: true, value: { approveSellAmount: amountA, approveMinBuyAmount: amountB } };
+  const providerName = quote.provider === 'bebop' ? 'Bebop' : 'Fynd';
+  const callsSummary: readonly [PublicCallSummary, PublicCallSummary, PublicCallSummary] = [
+    {
+      index: 0,
+      label: `USDT approve -> ${providerName} router`,
+      target: config.tokenA.address,
+      selector: approveA.data.slice(0, 10).toLowerCase() as Hex,
+      amountAtomic: amountA,
+      verificationNote: 'ERC-20 approve decoded and matched to sell amount and pinned router.',
+    },
+    {
+      index: 1,
+      label: `${providerName} router call`,
+      target: expectedRouter,
+      selector: quote.selector,
+      verificationNote: quote.verificationScope,
+    },
+    {
+      index: 2,
+      label: `${config.tokenB.symbol} approve -> Permit2`,
+      target: config.tokenB.address,
+      selector: approveB.data.slice(0, 10).toLowerCase() as Hex,
+      amountAtomic: amountB,
+      verificationNote: 'ERC-20 approve decoded and matched to Permit2 and quote minBuyAmount.',
+    },
+  ];
+
+  return {
+    ok: true,
+    value: {
+      approveSellAmount: amountA,
+      approveMinBuyAmount: amountB,
+      callsSummary,
+    },
+  };
 }
 
 /**
- * Verify CU2 GenericCallEphemeral digest bindings (labelRef, valueRef) and base64 call witness fidelity (T39, T40).
+ * Verify CU2 GenericCallEphemeral digest bindings (labelRef, valueRef) and base64 call witness fidelity (T38).
  */
 export function verifyGenericCallResourceBinding(
   genericConsumed: ConsumedResource,
   expectedCalls: readonly EvmCall[],
   forwarderAddress: Address,
-): InvariantResult {
+): InvariantResult<{ readonly callDigestHex: Hex }> {
   const { resource, witnessData } = genericConsumed;
   if (!resource.isEphemeral || resource.quantity !== 0n) {
     return { ok: false, code: 'generic_call_shape_invalid', detail: 'Generic call resource must be ephemeral with quantity 0.' };
@@ -219,12 +290,12 @@ export function verifyGenericCallResourceBinding(
     return { ok: false, code: 'generic_call_ref_encoding', detail: 'Generic call labelRef or valueRef is not valid base64.' };
   }
 
-  const expectedLabelBytes = calculateGenericCallLabelRef(forwarderAddress).toBytes();
-  const expectedValueBytes = calculateGenericCallValueRef([...expectedCalls]).toBytes();
-  if (!bytesEqual(actualLabelBytes, expectedLabelBytes)) {
+  const expectedLabelDigest = calculateGenericCallLabelRef(forwarderAddress);
+  const expectedValueDigest = calculateGenericCallValueRef([...expectedCalls]);
+  if (!bytesEqual(actualLabelBytes, expectedLabelDigest.toBytes())) {
     return { ok: false, code: 'generic_call_label_mismatch', detail: 'Generic call labelRef does not bind forwarder G.' };
   }
-  if (!bytesEqual(actualValueBytes, expectedValueBytes)) {
+  if (!bytesEqual(actualValueBytes, expectedValueDigest.toBytes())) {
     return { ok: false, code: 'generic_call_value_mismatch', detail: 'Generic call valueRef does not bind exact EVM calls.' };
   }
 
@@ -252,28 +323,39 @@ export function verifyGenericCallResourceBinding(
     }
   }
 
-  return { ok: true, value: true };
+  return {
+    ok: true,
+    value: {
+      callDigestHex: `0x${expectedValueDigest.toHex().toLowerCase()}` as Hex,
+    },
+  };
 }
 
 /**
- * Full 5-resource, 3-call, nonce-derivation, conservation, and owned-output invariant check (§2.5, T41–T45).
+ * Full 15+ invariant verification on an unsigned ARM swap build (§2.2, §3, T34–T42).
+ * Enforces: output === CU3 consumed === CU3 created === Permit2 approval === quote.minBuyAmount.
  */
 export function verifySwapParametersInvariants(params: {
   readonly parameters: Parameters;
   readonly calls: readonly EvmCall[];
   readonly config: ProjectedBscConfig;
-  readonly quote: VerifiedBebopQuote;
+  readonly quote: VerifiedProviderQuote;
   readonly keyring: UserKeyring;
   readonly binding?: QuoteBuildBinding;
+  readonly nowWallMs?: number;
+  readonly nowMonoMs?: number;
 }): InvariantResult<PublicBuildSummary> {
   const { parameters, calls, config, quote, keyring } = params;
+  const builtWallMs = params.nowWallMs ?? Date.now();
+  const builtMonoMs = params.nowMonoMs ?? getCommonMonoMs();
+  const nowSec = Math.floor(builtWallMs / 1000);
 
   const callsCheck = verifySwapEvmCalls(calls, config, quote);
   if (!callsCheck.ok) {
     return callsCheck;
   }
 
-  // Exact single-action 5-resource sequence: consumed, created, consumed, consumed, created (T41, T42)
+  // Exact single-action 5-resource sequence: consumed, created, consumed, consumed, created (T34)
   const items = parameters.resources;
   if (items.length !== 5) {
     return { ok: false, code: 'resource_count_mismatch', detail: `Expected 5 action resources, got ${items.length}.` };
@@ -301,7 +383,7 @@ export function verifySwapParametersInvariants(params: {
     return { ok: false, code: 'partition_count_mismatch', detail: 'Expected 3 consumed and 2 created resources.' };
   }
 
-  // Independently derive expected cryptographic references for all 5 resources (§2.5, P1-1)
+  // Independently derive expected cryptographic references for all 5 resources
   const transferLogicBytes = fromHex(`0x${config.transferLogicVerifyingKey}` as Hex);
   const genericCallLogicBytes = fromHex(`0x${config.genericCallLogicVerifyingKey}` as Hex);
   const labelRefABytes = calculateLabelRef(config.forwarderAddress, config.tokenA.address).toBytes();
@@ -322,7 +404,7 @@ export function verifySwapParametersInvariants(params: {
   const zeroNkB64 = zeroNk.toBase64();
   const zeroNkcB64 = zeroNk.commit().toBase64();
 
-  // CU1 ①: A persistent consumed (unsigned sample: senderAuthorizationSignature === '')
+  // CU1 ①: A persistent consumed (unsigned sample: senderAuthorizationSignature === '', T40)
   const cu1Consumed = r0.consumed;
   const cu1ConsumedWitness = cu1Consumed.witnessData.TokenTransferPersistent;
   if (
@@ -366,7 +448,7 @@ export function verifySwapParametersInvariants(params: {
     return { ok: false, code: 'cu1_created_invalid', detail: 'CU1 ephemeral unwrap A resource or cryptographic ref mismatch.' };
   }
 
-  // CU2 ③: GenericCallEphemeral consumed (quantity 0, genericCall logicRef, labelRef = hash(G), valueRef = hash(calls))
+  // CU2 ③: GenericCallEphemeral consumed (quantity 0, genericCall logicRef, labelRef = hash(G), valueRef = hash(calls), T38)
   const cu2Consumed = r2.consumed;
   if (
     !hasExactWitnessVariant(cu2Consumed.witnessData as Record<string, unknown>, 'GenericCallEphemeral') ||
@@ -381,7 +463,13 @@ export function verifySwapParametersInvariants(params: {
     return gcCheck;
   }
 
-  // CU3 ④: B ephemeral wrap consumed (senderWalletAddress = G, verified SDK ERC-1271 placeholder permit2Data)
+  // Verify independent SDK callDigest matches network.worker binding digest (T44)
+  const computedCallDigest = gcCheck.value.callDigestHex;
+  if (params.binding && params.binding.callDigest.toLowerCase() !== computedCallDigest.toLowerCase()) {
+    return { ok: false, code: 'binding_call_digest_mismatch', detail: 'Independent ARM callDigest disagrees with bound digest.' };
+  }
+
+  // CU3 ④: B ephemeral wrap consumed (senderWalletAddress = G, verified SDK ERC-1271 placeholder permit2Data, T39)
   const cu3Consumed = r3.consumed;
   const cu3ConsumedWitness = cu3Consumed.witnessData.TokenTransferEphemeralWrap;
   if (
@@ -395,7 +483,7 @@ export function verifySwapParametersInvariants(params: {
     cu3Consumed.resource.nkCommitment !== ownerNkcB64 ||
     !addressesMatch(cu3ConsumedWitness.senderWalletAddress, config.genericCallForwarderAddress) ||
     !addressesMatch(cu3ConsumedWitness.tokenContractAddress, config.tokenB.address) ||
-    !verifySdkPlaceholderPermit2(cu3ConsumedWitness.permit2Data)
+    !verifySdkPlaceholderPermit2(cu3ConsumedWitness.permit2Data, { nowSec })
   ) {
     return { ok: false, code: 'cu3_consumed_invalid', detail: 'CU3 ephemeral wrap B resource, refs, or placeholder Permit2 invalid.' };
   }
@@ -403,7 +491,9 @@ export function verifySwapParametersInvariants(params: {
     return { ok: false, code: 'output_mismatch', detail: 'CU3 wrap consumed quantity disagrees with quote minBuyAmount.' };
   }
 
-  // CU3 ⑤: B persistent created, owned by temporary keyring keys, verified logicRef/labelRef/valueRef/nkCommitment
+  const permit2DeadlineSec = cu3ConsumedWitness.permit2Data!.deadline;
+
+  // CU3 ⑤: B persistent created, owned by temporary keyring keys, verified refs (T41)
   const cu3Created = r4.created;
   const cu3CreatedWitness = cu3Created.witnessData.TokenTransferPersistent;
   if (
@@ -423,14 +513,14 @@ export function verifySwapParametersInvariants(params: {
     return { ok: false, code: 'output_mismatch', detail: 'CU3 persistent B output token, cryptographic refs, or owner keys mismatch.' };
   }
 
-  // Owned created filter check (§2.5 step 7, T44)
+  // Owned created filter check (T41)
   const ownedCreated = getOwnedCreatedResources(created, keyring.encryptionKeyPair.publicKey);
   if (ownedCreated.length !== 1 || ownedCreated[0] !== cu3Created) {
     return { ok: false, code: 'output_mismatch', detail: 'Expected exactly one owned persistent B output resource.' };
   }
 
   const outputM = cu3Created.resource.quantity;
-  // Core equality: quote.minBuyAmount === call[2].approveAmount === ④.quantity === ⑤.quantity
+  // Core 5-way equality: output = CU3 consumed = CU3 created = Permit2 approval = minBuyAmount
   if (
     outputM !== quote.minBuyAmount ||
     outputM !== callsCheck.value.approveMinBuyAmount ||
@@ -440,15 +530,14 @@ export function verifySwapParametersInvariants(params: {
   }
 
   // Token conservation check (A sum and B sum independently)
-  const tokenAConsumedSum = cu1Consumed.resource.quantity;
-  const tokenACreatedSum = cu1Created.resource.quantity;
-  const tokenBConsumedSum = cu3Consumed.resource.quantity;
-  const tokenBCreatedSum = cu3Created.resource.quantity;
-  if (tokenAConsumedSum !== tokenACreatedSum || tokenBConsumedSum !== tokenBCreatedSum) {
+  if (
+    cu1Consumed.resource.quantity !== cu1Created.resource.quantity ||
+    cu3Consumed.resource.quantity !== cu3Created.resource.quantity
+  ) {
     return { ok: false, code: 'conservation_mismatch', detail: 'Token A or B consumed/created sums do not balance.' };
   }
 
-  // Nonce derivation check for every created resource using created index 0, 1 (T43)
+  // Nonce derivation check for every created resource using created index 0, 1 (T42)
   let consumedNullifiers: Digest[];
   try {
     consumedNullifiers = consumed.map((c) => {
@@ -471,21 +560,32 @@ export function verifySwapParametersInvariants(params: {
   const sellFormatted = formatUnitsExact(quote.sellAmount);
   const outFormatted = formatUnitsExact(outputM);
   const buySymbol = config.tokenB.symbol;
+  const providerName = quote.provider === 'bebop' ? 'Bebop' : 'Fynd';
 
   const binding: QuoteBuildBinding = params.binding ?? {
     generation: 1,
     chainId: config.chainId,
-    route: quote.route,
+    asset: quote.asset,
+    provider: quote.provider,
     sellAmount: quote.sellAmount,
+    buyAmount: quote.buyAmount,
     minBuyAmount: quote.minBuyAmount,
     expirySec: quote.expirySec,
-    bindingToken: 'local-direct',
+    router: quote.txTo,
+    selector: quote.selector,
+    callDigest: computedCallDigest,
+    bindingToken: 'local-direct-binding-token',
   };
 
   return {
     ok: true,
     value: {
+      provider: quote.provider,
+      asset: quote.asset,
       outputM,
+      permit2DeadlineSec,
+      builtWallMs,
+      builtMonoMs,
       consumedCount: consumed.length,
       createdCount: created.length,
       ownedPersistentBCount: ownedCreated.length,
@@ -495,21 +595,22 @@ export function verifySwapParametersInvariants(params: {
       feesExcluded: true,
       sampleOnly: true,
       noOrderSent: true,
+      callsSummary: callsCheck.value.callsSummary,
       steps: [
         {
           id: 'CU1',
           title: 'Unwrap',
-          detail: `${sellFormatted} USDT leaves the sample balance to the generic-call forwarder (unsigned preview).`,
+          detail: `${sellFormatted} USDT leaves the sample note to the generic-call forwarder (unsigned preview).`,
         },
         {
           id: 'CU2',
           title: 'Public trade',
-          detail: `3 bound calls: USDT approve → BebopRouter swap → ${buySymbol} Permit2 approve (${outFormatted} ${buySymbol}, value 0).`,
+          detail: `3 bound calls: USDT approve -> ${providerName} (${quote.selector}) -> ${buySymbol} Permit2 approve (${outFormatted} ${buySymbol}, value 0).`,
         },
         {
           id: 'CU3',
           title: 'Wrap',
-          detail: `${outFormatted} ${buySymbol} re-wraps into 1 owned persistent shielded resource (SDK ERC-1271 placeholder, not approved).`,
+          detail: `${outFormatted} ${buySymbol} re-wraps into 1 owned persistent shielded note (SDK ERC-1271 placeholder, unsigned).`,
         },
       ],
     },

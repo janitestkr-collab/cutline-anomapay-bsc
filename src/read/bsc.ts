@@ -34,8 +34,10 @@ export interface BscLiveState {
   readonly blockHash: Hex;
   readonly blockTimestampSec: number;
   readonly commitmentCount: bigint;
+  readonly commitmentTreeDepth: number | null;
   readonly latestCommitmentTreeRoot: Hex;
   readonly paused: boolean;
+  readonly riscZeroVerifierPaused: boolean;
   readonly codeSizes: {
     readonly protocolAdapter: number;
     readonly forwarder: number;
@@ -64,11 +66,13 @@ export function parseHexQuantityToNumber(hex: string): number | null {
 
 /**
  * Validate and index a JSON-RPC 2.0 batch response strictly by request ID.
- * Rejects HTTP-200 JSON-RPC errors, duplicate IDs, missing IDs, or null results.
+ * Rejects HTTP-200 JSON-RPC errors, duplicate IDs, missing IDs, or null results
+ * (except for explicitly allowlisted optional IDs).
  */
 export function indexRpcBatchResponse(
   raw: unknown,
   expectedIds: readonly number[],
+  options?: { readonly allowNullIds?: readonly number[]; readonly optionalErrorIds?: readonly number[] },
 ): { ok: true; byId: Map<number, unknown> } | { ok: false; code: string; detail: string } {
   if (!Array.isArray(raw)) {
     return { ok: false, code: 'rpc_batch_not_array', detail: 'JSON-RPC batch response was not an array.' };
@@ -78,6 +82,8 @@ export function indexRpcBatchResponse(
   }
 
   const expectedSet = new Set(expectedIds);
+  const allowNullSet = new Set(options?.allowNullIds ?? []);
+  const optionalErrorSet = new Set(options?.optionalErrorIds ?? []);
   const byId = new Map<number, unknown>();
 
   for (const item of raw) {
@@ -86,16 +92,24 @@ export function indexRpcBatchResponse(
       return { ok: false, code: 'rpc_item_invalid', detail: 'Invalid JSON-RPC response item.' };
     }
     const { id, error, result } = parsed.data;
-    if (error !== undefined) {
-      return { ok: false, code: 'rpc_upstream_error', detail: 'JSON-RPC endpoint returned an error.' };
-    }
     if (!expectedSet.has(id)) {
       return { ok: false, code: 'rpc_unexpected_id', detail: 'Unexpected JSON-RPC response ID.' };
     }
     if (byId.has(id)) {
       return { ok: false, code: 'rpc_duplicate_id', detail: 'Duplicate JSON-RPC response ID.' };
     }
+    if (error !== undefined) {
+      if (optionalErrorSet.has(id)) {
+        byId.set(id, null);
+        continue;
+      }
+      return { ok: false, code: 'rpc_upstream_error', detail: 'JSON-RPC endpoint returned an error.' };
+    }
     if (result === null || result === undefined) {
+      if (allowNullSet.has(id) && result === null) {
+        byId.set(id, null);
+        continue;
+      }
       return { ok: false, code: 'rpc_null_result', detail: 'JSON-RPC returned null result.' };
     }
     byId.set(id, result);
@@ -122,6 +136,14 @@ export const SELECTOR_PAUSED = encodeFunctionData({
   abi: PROTOCOL_ADAPTER_READ_ABI,
   functionName: 'paused',
 });
+export const SELECTOR_RISC_ZERO_PAUSED = encodeFunctionData({
+  abi: PROTOCOL_ADAPTER_READ_ABI,
+  functionName: 'riscZeroVerifierPaused',
+});
+export const SELECTOR_COMMITMENT_TREE_DEPTH = encodeFunctionData({
+  abi: PROTOCOL_ADAPTER_READ_ABI,
+  functionName: 'commitmentTreeDepth',
+});
 
 export function buildBscPinnedBatchRequests(blockNumberHex: Hex, baseId: number = 10) {
   return [
@@ -147,13 +169,23 @@ export function buildBscPinnedBatchRequests(blockNumberHex: Hex, baseId: number 
       method: 'eth_call',
       params: [{ to: PINS.protocolAdapterAddress, data: SELECTOR_PAUSED }, blockNumberHex],
     },
+    {
+      jsonrpc: '2.0',
+      id: baseId + 7,
+      method: 'eth_call',
+      params: [{ to: PINS.protocolAdapterAddress, data: SELECTOR_RISC_ZERO_PAUSED }, blockNumberHex],
+    },
+    {
+      jsonrpc: '2.0',
+      id: baseId + 8,
+      method: 'eth_call',
+      params: [{ to: PINS.protocolAdapterAddress, data: SELECTOR_COMMITMENT_TREE_DEPTH }, blockNumberHex],
+    },
   ] as const;
 }
 
 export function buildBscPostHeaderRequest(blockNumberHex: Hex, id: number = 20) {
-  return [
-    { jsonrpc: '2.0', id, method: 'eth_getBlockByNumber', params: [blockNumberHex, false] },
-  ] as const;
+  return [{ jsonrpc: '2.0', id, method: 'eth_getBlockByNumber', params: [blockNumberHex, false] }] as const;
 }
 
 export function parseBscPinnedBatchResults(params: {
@@ -179,8 +211,24 @@ export function parseBscPinnedBatchResults(params: {
     return { ok: false, code: 'rpc_block_invalid', detail: 'Invalid BSC block number.' };
   }
 
-  const expectedIds = [baseId, baseId + 1, baseId + 2, baseId + 3, baseId + 4, baseId + 5, baseId + 6];
-  const indexed = indexRpcBatchResponse(params.pinnedBatchRaw, expectedIds);
+  const depthId = baseId + 8;
+  const expectedIds = [
+    baseId,
+    baseId + 1,
+    baseId + 2,
+    baseId + 3,
+    baseId + 4,
+    baseId + 5,
+    baseId + 6,
+    baseId + 7,
+    depthId,
+  ];
+  // commitmentTreeDepth is optional (if unavailable, denominator is hidden per §2.1 #2);
+  // both pause getters are strictly mandatory!
+  const indexed = indexRpcBatchResponse(params.pinnedBatchRaw, expectedIds, {
+    allowNullIds: [depthId],
+    optionalErrorIds: [depthId],
+  });
   if (!indexed.ok) {
     return indexed;
   }
@@ -196,7 +244,7 @@ export function parseBscPinnedBatchResults(params: {
     return { ok: false, code: 'rpc_header_invalid', detail: 'BSC block header missing required fields.' };
   }
 
-  // Enforce identical block hash, height, and timestamp before and after reads (T48, P1-7)
+  // Enforce identical block hash, height, and timestamp before and after reads (T53)
   if (headerStartParsed.data.hash.toLowerCase() !== headerEndParsed.data.hash.toLowerCase()) {
     return { ok: false, code: 'rpc_reorg_detected', detail: 'Block hash changed during single-block read.' };
   }
@@ -239,13 +287,18 @@ export function parseBscPinnedBatchResults(params: {
   const countRaw = indexed.byId.get(baseId + 4);
   const rootRaw = indexed.byId.get(baseId + 5);
   const pausedRaw = indexed.byId.get(baseId + 6);
+  const riscZeroPausedRaw = indexed.byId.get(baseId + 7);
+  const depthRaw = indexed.byId.get(depthId);
+
   if (
     typeof countRaw !== 'string' ||
     typeof rootRaw !== 'string' ||
     typeof pausedRaw !== 'string' ||
+    typeof riscZeroPausedRaw !== 'string' ||
     !HexDataSchema.safeParse(countRaw).success ||
     !HexDataSchema.safeParse(rootRaw).success ||
-    !HexDataSchema.safeParse(pausedRaw).success
+    !HexDataSchema.safeParse(pausedRaw).success ||
+    !HexDataSchema.safeParse(riscZeroPausedRaw).success
   ) {
     return { ok: false, code: 'rpc_call_invalid', detail: 'ProtocolAdapter eth_call returned invalid hex.' };
   }
@@ -253,6 +306,7 @@ export function parseBscPinnedBatchResults(params: {
   let commitmentCount: bigint;
   let latestCommitmentTreeRoot: Hex;
   let paused: boolean;
+  let riscZeroVerifierPaused: boolean;
   try {
     commitmentCount = decodeFunctionResult({
       abi: PROTOCOL_ADAPTER_READ_ABI,
@@ -269,12 +323,33 @@ export function parseBscPinnedBatchResults(params: {
       functionName: 'paused',
       data: pausedRaw as Hex,
     });
+    riscZeroVerifierPaused = decodeFunctionResult({
+      abi: PROTOCOL_ADAPTER_READ_ABI,
+      functionName: 'riscZeroVerifierPaused',
+      data: riscZeroPausedRaw as Hex,
+    });
   } catch {
-    return { ok: false, code: 'rpc_decode_failed', detail: 'Failed to decode ProtocolAdapter state.' };
+    return { ok: false, code: 'rpc_decode_failed', detail: 'Failed to decode mandatory ProtocolAdapter state.' };
   }
 
   if (!HexBytes32Schema.safeParse(latestCommitmentTreeRoot).success) {
     return { ok: false, code: 'rpc_root_invalid', detail: 'Decoded commitment tree root is not 32 bytes.' };
+  }
+
+  let commitmentTreeDepth: number | null = null;
+  if (typeof depthRaw === 'string' && HexDataSchema.safeParse(depthRaw).success && depthRaw.length > 2) {
+    try {
+      const decodedDepth = decodeFunctionResult({
+        abi: PROTOCOL_ADAPTER_READ_ABI,
+        functionName: 'commitmentTreeDepth',
+        data: depthRaw as Hex,
+      });
+      if (typeof decodedDepth === 'number' && Number.isInteger(decodedDepth) && decodedDepth > 0 && decodedDepth <= 64) {
+        commitmentTreeDepth = decodedDepth;
+      }
+    } catch {
+      commitmentTreeDepth = null;
+    }
   }
 
   return {
@@ -286,8 +361,10 @@ export function parseBscPinnedBatchResults(params: {
       blockHash: headerStartParsed.data.hash as Hex,
       blockTimestampSec,
       commitmentCount,
+      commitmentTreeDepth,
       latestCommitmentTreeRoot,
       paused,
+      riscZeroVerifierPaused,
       codeSizes: {
         protocolAdapter: paSize,
         forwarder: fSize,
@@ -301,16 +378,27 @@ export function parseBscPinnedBatchResults(params: {
   };
 }
 
-export async function fetchBscLiveState(
+const FALLBACK_ELIGIBLE_ERROR_CODES = new Set<string>([
+  'rpc_network_error',
+  'rpc_timeout',
+  'rpc_http_error',
+  'rpc_not_json',
+  'rpc_body_too_large',
+  'rpc_redirect_blocked',
+  'rpc_forbidden',
+  'rpc_upstream_error',
+  'rpc_batch_not_array',
+]);
+
+async function fetchBscLiveStateSingleRpc(
   wire: ReadWireClient,
+  rpcUrl: string,
   options?: {
-    readonly rpcUrl?: string;
     readonly signal?: AbortSignal;
     readonly nowWallMs?: () => number;
     readonly nowMonoMs?: () => number;
   },
 ): Promise<BscStateResult> {
-  const rpcUrl = options?.rpcUrl ?? ALLOWED_UPSTREAMS.bscPrimaryRpc;
   const nowWallMs = options?.nowWallMs ?? (() => Date.now());
   const nowMonoMs = options?.nowMonoMs ?? getCommonMonoMs;
 
@@ -369,7 +457,7 @@ export async function fetchBscLiveState(
     };
   }
 
-  // Step 3: separate sequential post-read of block H header to verify no reorg occurred across Step 2 (P1-7)
+  // Step 3: separate sequential post-read of block H header to verify no reorg occurred across Step 2
   const postReq = buildBscPostHeaderRequest(blockNumberHex as Hex, 20);
   const postRes = await wire.requestJson({
     url: rpcUrl,
@@ -388,7 +476,6 @@ export async function fetchBscLiveState(
     };
   }
 
-  // Stamp H immediately upon post-header RPC completion (before waiting on any other upstream, P1-3)
   const observedWallMs = nowWallMs();
   const observedMonoMs = nowMonoMs();
 
@@ -406,67 +493,43 @@ export async function fetchBscLiveState(
   });
 }
 
-export function isSameAddress(a: string, b: string): boolean {
-  return addressesMatch(a, b);
+/**
+ * Fetch pinned BSC mainnet state from primary RPC (`bsc-dataseed.binance.org`).
+ * Performs at most ONE full-stage fallback to secondary RPC (`bsc-dataseed.bnbchain.org`)
+ * on transport/storage errors — NEVER on 429 rate-limit, chain mismatch, reorg, or empty code (§2.1 #1).
+ */
+export async function fetchBscLiveState(
+  wire: ReadWireClient,
+  options?: {
+    readonly rpcUrl?: string;
+    readonly fallbackRpcUrl?: string;
+    readonly disableFallback?: boolean;
+    readonly signal?: AbortSignal;
+    readonly nowWallMs?: () => number;
+    readonly nowMonoMs?: () => number;
+  },
+): Promise<BscStateResult> {
+  const primaryUrl = options?.rpcUrl ?? ALLOWED_UPSTREAMS.bscPrimaryRpc;
+  const fallbackUrl = options?.fallbackRpcUrl ?? ALLOWED_UPSTREAMS.bscSecondaryRpc;
+
+  const first = await fetchBscLiveStateSingleRpc(wire, primaryUrl, options);
+  if (first.ok) {
+    return first;
+  }
+
+  const canFallback =
+    !options?.disableFallback &&
+    primaryUrl !== fallbackUrl &&
+    !(options?.signal?.aborted) &&
+    FALLBACK_ELIGIBLE_ERROR_CODES.has(first.code);
+
+  if (!canFallback) {
+    return first;
+  }
+
+  return await fetchBscLiveStateSingleRpc(wire, fallbackUrl, options);
 }
 
-const RelayBscStateSchema = z
-  .object({
-    chainId: z.literal(56),
-    blockNumber: z.number().int().positive(),
-    blockNumberHex: HexQuantitySchema,
-    blockHash: HexBytes32Schema,
-    blockTimestampSec: z.number().int().positive(),
-    commitmentCount: z.string().regex(/^(0|[1-9][0-9]*)$/),
-    latestCommitmentTreeRoot: HexBytes32Schema,
-    paused: z.boolean(),
-    codeSizes: z
-      .object({
-        protocolAdapter: z.number().int().positive(),
-        forwarder: z.number().int().positive(),
-        genericCallForwarder: z.number().int().positive(),
-      })
-      .strict(),
-    observedAtSec: z.number().int().positive(),
-  })
-  .strict();
-
-/**
- * Strictly validate /read/state payload from the optional relay (never fabricates chainId=56, rejects unknown keys, P1-8).
- */
-export function parseRelayBscStatePayload(
-  raw: unknown,
-  observedWallMs: number,
-  observedMonoMs: number,
-): BscStateResult {
-  const parsed = RelayBscStateSchema.safeParse(raw);
-  if (!parsed.success) {
-    return { ok: false, code: 'rpc_relay_invalid', detail: 'Relay state payload failed strict schema validation.' };
-  }
-  const d = parsed.data;
-  if (parseHexQuantityToNumber(d.blockNumberHex) !== d.blockNumber) {
-    return { ok: false, code: 'rpc_relay_invalid', detail: 'Relay blockNumberHex disagrees with blockNumber.' };
-  }
-  return {
-    ok: true,
-    state: {
-      chainId: d.chainId,
-      blockNumber: d.blockNumber,
-      blockNumberHex: d.blockNumberHex as Hex,
-      blockHash: d.blockHash as Hex,
-      blockTimestampSec: d.blockTimestampSec,
-      commitmentCount: BigInt(d.commitmentCount),
-      latestCommitmentTreeRoot: d.latestCommitmentTreeRoot as Hex,
-      paused: d.paused,
-      codeSizes: {
-        protocolAdapter: d.codeSizes.protocolAdapter,
-        forwarder: d.codeSizes.forwarder,
-        genericCallForwarder: d.codeSizes.genericCallForwarder,
-      },
-      observedAtSec: d.observedAtSec,
-      observedWallMs,
-      observedMonoMs,
-      rpcEndpoint: 'Via site relay',
-    },
-  };
+export function isSameAddress(a: string, b: string): boolean {
+  return addressesMatch(a, b);
 }

@@ -1,45 +1,64 @@
 /**
- * Synthetic offline fixtures for Cutline acceptance tests T01–T60 (§5.1).
+ * Synthetic offline fixtures for Cutline v2 acceptance tests T01–T59 (§6).
  * Contains ZERO live quote IDs, ZERO live signatures, ZERO executable router bytes, and ZERO private keys.
- * All router calldata is synthesized cleanly from the pinned BebopRouter.swap ABI.
+ * All router calldata is synthesized cleanly from the pinned BebopRouter.swap ABI or Fynd selector allowlist.
  */
 
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { createUserKeyring } from '@anomaorg/anoma-app-sdk';
 import { toHex } from '@anomaorg/anoma-app-sdk/primitives';
-import { encodeAbiParameters, encodeEventTopics, encodeFunctionData, encodeFunctionResult, type Hex } from 'viem';
+import {
+  encodeAbiParameters,
+  encodeEventTopics,
+  encodeFunctionData,
+  encodeFunctionResult,
+  type Hex,
+} from 'viem';
 import {
   BEBOP_ROUTER_SWAP_ABI,
+  FYND_OBSERVED_SELECTORS,
   PROTOCOL_ADAPTER_EVENT_ABI,
   PROTOCOL_ADAPTER_READ_ABI,
+  type FyndObservedSelector,
 } from '../../src/read/abi.ts';
-import { PINS, type RouteId } from '../../src/read/registry.ts';
-import type { QuoteBuildBinding } from '../../src/decision/state.ts';
+import {
+  ASSET_SPECS,
+  PINS,
+  presetToSellAmount,
+  type AssetId,
+  type PresetUsdt,
+  type ProviderId,
+} from '../../src/read/registry.ts';
+import type {
+  PublicBscSummary,
+  PublicBuildSummary,
+  PublicProviderQuoteSummary,
+  QuoteBuildBinding,
+} from '../../src/decision/state.ts';
 
-export const Q1_RECEIVED_SEC = 1_797_526_136; // 2026-12-17 16:48:56 UTC
-export const Q1_EXPIRY_SEC = 1_797_526_196; // 2026-12-17 16:49:56 UTC
-export const Q1_BEBOP_AMOUNT = 13_923_524_072_230_918n;
-export const Q1_FYND_BUY_AMOUNT = 13_939_600_495_013_449n;
-export const Q1_FYND_MIN_BUY_AMOUNT = 13_800_204_490_063_315n;
+// Observed 2026-12-19 06:15:30 UTC SPYB 250 USDT reference atomic units (§1)
+export const REF_RECEIVED_SEC = 1_797_660_930; // 2026-12-19 06:15:30 UTC
+export const REF_BEBOP_EXPIRY_SEC = REF_RECEIVED_SEC + 60;
+export const REF_FYND_EXPIRY_SEC = REF_RECEIVED_SEC + 300;
+export const REF_FYND_BUY = 341_159_288_627_365_290n;
+export const REF_FYND_MIN = 337_747_695_741_091_638n;
+export const REF_BEBOP_AMOUNT = 340_662_072_212_189_581n;
+// Expected deltas switching Fynd -> Bebop:
+// Δwrap  = 340662072212189581 - 337747695741091638 = +2914376471097943
+// Δquote = 340662072212189581 - 341159288627365290 = -497216415175709
+export const REF_EXPECTED_DELTA_WRAP = 2_914_376_471_097_943n;
+export const REF_EXPECTED_DELTA_QUOTE = -497_216_415_175_709n;
 
-export const Q2_RECEIVED_SEC = 1_797_526_386; // 2026-12-17 16:53:06 UTC
-export const Q2_EXPIRY_SEC = 1_797_526_446;
-export const Q2_BEBOP_AMOUNT = 13_921_617_989_587_783n;
-
-export const WBNB_AMOUNT = 22_665_222_093_723_551n;
-
-export function makeSyntheticBinding(overrides?: Partial<QuoteBuildBinding>): QuoteBuildBinding {
-  return {
-    generation: overrides?.generation ?? 1,
-    chainId: 56,
-    route: overrides?.route ?? 'spyb',
-    sellAmount: overrides?.sellAmount ?? PINS.fixedSellAmount,
-    minBuyAmount: overrides?.minBuyAmount ?? Q1_BEBOP_AMOUNT,
-    expirySec: overrides?.expirySec ?? Q1_EXPIRY_SEC,
-    bindingToken: overrides?.bindingToken ?? 'synthetic-binding-token-0123456789abcdef',
-  };
-}
+export const EXAMPLE_NULLIFIER =
+  '0xf0d42933a1b2c3d4e5f60718293a4b5c6d7e8f90123456789abcdef0123456e0' as Hex;
+export const EXAMPLE_COMMITMENT =
+  '0x9343a2c1b2c3d4e5f60718293a4b5c6d7e8f90123456789abcdef0123456787a' as Hex;
+export const EXAMPLE_TX_ID =
+  '0xc349f5457ce80f183d634a8ff0d1bc6eb46569f41309e420c98cecc2aea31155' as Hex;
+export const EXAMPLE_BLOCK_HASH =
+  '0x7b164e01e31253fe660a0cf21dd4f67c9d052f79b641f6efa4470132b7378858' as Hex;
+export const EXAMPLE_BLOCK_TS = 1_797_656_914;
 
 // Derive valid synthetic secp256k1 compressed points & 32-byte commitment from a fixed test seed
 const SYNTHETIC_FEE_RING = createUserKeyring(new Uint8Array(32).fill(42) as Uint8Array<ArrayBuffer>);
@@ -48,7 +67,12 @@ export const SYNTHETIC_FEE_DISC_33 = toHex(SYNTHETIC_FEE_RING.discoveryKeyPair.p
 export const SYNTHETIC_FEE_ENC_33 = toHex(SYNTHETIC_FEE_RING.encryptionKeyPair.publicKey).slice(2);
 export const SYNTHETIC_FEE_NKC_32 = toHex(SYNTHETIC_FEE_RING.nullifierKeyPair.cnk).slice(2);
 
-export function makeSyntheticConfigAll(overrides?: Partial<Record<string, unknown>>) {
+export function makeSyntheticConfigAll(options?: {
+  readonly overrides?: Partial<Record<string, unknown>>;
+  readonly aaplbProviders?: readonly string[];
+  readonly spybProviders?: readonly string[];
+  readonly usdtProviders?: readonly string[];
+}) {
   const bscRow: Record<string, unknown> = {
     chain: 'bsc',
     chainId: 56,
@@ -67,7 +91,6 @@ export function makeSyntheticConfigAll(overrides?: Partial<Record<string, unknow
     settings: {
       maxResources: 50,
       percentageFee: 0,
-      // Deliberately omit baseFee and resourceFee to mirror live API (§2.3, T18)
     },
     tokens: [
       {
@@ -76,7 +99,7 @@ export function makeSyntheticConfigAll(overrides?: Partial<Record<string, unknow
         decimals: 18,
         address: PINS.usdtAddress,
         feeEnabled: true,
-        swapProviders: ['fynd', 'bebop'],
+        swapProviders: [...(options?.usdtProviders ?? ['fynd', 'bebop'])],
         kind: 'token',
       },
       {
@@ -85,7 +108,7 @@ export function makeSyntheticConfigAll(overrides?: Partial<Record<string, unknow
         decimals: 18,
         address: PINS.spybAddress,
         feeEnabled: false,
-        swapProviders: ['fynd', 'bebop'],
+        swapProviders: [...(options?.spybProviders ?? ['fynd', 'bebop'])],
         kind: 'bstock',
       },
       {
@@ -97,8 +120,26 @@ export function makeSyntheticConfigAll(overrides?: Partial<Record<string, unknow
         swapProviders: ['bebop', 'fynd'],
         kind: 'token',
       },
+      {
+        symbol: 'NVDAB',
+        name: 'Backed NVDAB',
+        decimals: 18,
+        address: PINS.nvdabAddress,
+        feeEnabled: false,
+        swapProviders: ['bebop', 'fynd'],
+        kind: 'bstock',
+      },
+      {
+        symbol: 'AAPLB',
+        name: 'Backed AAPLB',
+        decimals: 18,
+        address: PINS.aaplbAddress,
+        feeEnabled: false,
+        swapProviders: [...(options?.aaplbProviders ?? ['fynd'])],
+        kind: 'bstock',
+      },
     ],
-    ...overrides,
+    ...(options?.overrides ?? {}),
   };
 
   return {
@@ -138,16 +179,23 @@ export function encodeSyntheticBebopSwapData(params: {
   receiver?: `0x${string}`;
   expirySec: number;
   unsignedFlags?: bigint;
+  hooksCount?: number;
 }): Hex {
   const fromToken = params.fromToken ?? PINS.usdtAddress;
   const pmmFromToken = params.pmmFromToken ?? fromToken;
   const pmmToToken = params.pmmToToken ?? params.toToken;
   const tokensOwner = params.tokensOwner ?? PINS.genericCallForwarderAddress;
   const receiver = params.receiver ?? PINS.genericCallForwarderAddress;
-  const exactAmount = params.exactAmount ?? PINS.fixedSellAmount;
-  const fromAmount = params.fromAmount ?? PINS.fixedSellAmount;
-  // info layout: lower 64 bits = flags/meta, next 64 bits = expirySec
+  const exactAmount = params.exactAmount ?? presetToSellAmount(250);
+  const fromAmount = params.fromAmount ?? exactAmount;
   const info = (BigInt(params.expirySec) << 64n) | 1n;
+  const hooksLen = params.hooksCount ?? 1;
+  const hooks = Array.from({ length: hooksLen }, () => ({
+    targetContract: PINS.bebopRouterAddress,
+    data: '0x00' as Hex,
+    hookSignature: '0x00' as Hex,
+    flags: 0n,
+  }));
 
   return encodeFunctionData({
     abi: BEBOP_ROUTER_SWAP_ABI,
@@ -172,101 +220,110 @@ export function encodeSyntheticBebopSwapData(params: {
         unsignedFlags: params.unsignedFlags ?? 0n,
       },
       '0x',
-      '0x00000000000000000000000000000000', // synthetic non-executable placeholder
+      '0x00000000000000000000000000000000',
       '0x0000000000000000',
-      [
-        {
-          targetContract: PINS.bebopRouterAddress,
-          data: '0x00',
-          hookSignature: '0x00',
-          flags: 0n,
-        },
-      ],
+      hooks,
     ],
   });
 }
 
+export function makeSyntheticFyndCalldata(selector: FyndObservedSelector = FYND_OBSERVED_SELECTORS[0]): Hex {
+  return `${selector}${'00'.repeat(64)}` as Hex;
+}
+
 export function makeSyntheticQuoteResponse(options?: {
-  route?: RouteId;
-  buyAmount?: bigint;
-  minBuyAmount?: bigint;
-  expirySec?: number;
-  quoteId?: string;
-  includeFynd?: boolean;
-  fyndFirst?: boolean;
+  asset?: AssetId;
+  preset?: PresetUsdt;
   network?: string;
-  sellAmount?: string;
-  approvalTarget?: string;
-  txTo?: string;
-  txValue?: string;
-  txData?: Hex;
+  includeBebop?: boolean;
+  includeFynd?: boolean;
+  bebopBuy?: bigint;
+  bebopMin?: bigint;
+  bebopExpirySec?: number;
+  bebopQuoteId?: string;
+  bebopApprovalTarget?: string;
+  bebopTxTo?: string;
+  bebopTxValue?: string;
+  bebopTxData?: Hex;
+  bebopHooksCount?: number;
+  fyndBuy?: bigint;
+  fyndMin?: bigint;
+  fyndExpirySec?: number;
+  fyndQuoteId?: string;
+  fyndApprovalTarget?: string;
+  fyndTxTo?: string;
+  fyndTxValue?: string;
+  fyndTxData?: Hex;
+  fyndSelector?: FyndObservedSelector;
+  sellAmountOverride?: string;
+  extraQuotes?: unknown[];
 }) {
-  const route = options?.route ?? 'spyb';
-  const buyToken = route === 'spyb' ? PINS.spybAddress : PINS.wbnbAddress;
-  const buyAmount = options?.buyAmount ?? (route === 'spyb' ? Q1_BEBOP_AMOUNT : WBNB_AMOUNT);
-  const minBuyAmount = options?.minBuyAmount ?? buyAmount;
-  const expirySec = options?.expirySec ?? Q1_EXPIRY_SEC;
+  const asset = options?.asset ?? 'SPYB';
+  const preset = options?.preset ?? 250;
+  const buyToken = ASSET_SPECS[asset].address;
+  const sellAmount = presetToSellAmount(preset);
+  const sellAmountStr = options?.sellAmountOverride ?? sellAmount.toString();
 
-  const txData =
-    options?.txData ??
-    encodeSyntheticBebopSwapData({
-      toAmount: buyAmount,
-      toToken: buyToken,
-      expirySec,
+  const quotes: unknown[] = [];
+
+  if (options?.includeFynd ?? true) {
+    const fBuy = options?.fyndBuy ?? REF_FYND_BUY;
+    const fMin = options?.fyndMin ?? REF_FYND_MIN;
+    const fExpiry = options?.fyndExpirySec ?? REF_FYND_EXPIRY_SEC;
+    quotes.push({
+      provider: 'fynd',
+      quoteId: options?.fyndQuoteId ?? `synthetic-fynd-${asset}-${preset}`,
+      expiry: fExpiry,
+      sellToken: PINS.usdtAddress,
+      buyToken,
+      sellAmount: sellAmountStr,
+      buyAmount: fBuy.toString(),
+      minBuyAmount: fMin.toString(),
+      approvalTarget: options?.fyndApprovalTarget ?? PINS.fyndRouterAddress,
+      tx: {
+        to: options?.fyndTxTo ?? PINS.fyndRouterAddress,
+        value: options?.fyndTxValue ?? '0x0',
+        data: options?.fyndTxData ?? makeSyntheticFyndCalldata(options?.fyndSelector ?? '0x0c1a0ee7'),
+      },
     });
+  }
 
-  const bebopEntry: {
-    provider: string;
-    quoteId: string;
-    expiry: number;
-    sellToken: string;
-    buyToken: string;
-    sellAmount: string;
-    buyAmount: string;
-    minBuyAmount: string;
-    approvalTarget: string;
-    tx: { to: string; value: string; data: Hex; gas: string };
-  } = {
-    provider: 'bebop',
-    quoteId: options?.quoteId ?? `synthetic-${route}-${expirySec}`,
-    expiry: expirySec,
-    sellToken: PINS.usdtAddress,
-    buyToken,
-    sellAmount: options?.sellAmount ?? PINS.fixedSellAmountString,
-    buyAmount: buyAmount.toString(),
-    minBuyAmount: minBuyAmount.toString(),
-    approvalTarget: options?.approvalTarget ?? PINS.bebopRouterAddress,
-    tx: {
-      to: options?.txTo ?? PINS.bebopRouterAddress,
-      value: options?.txValue ?? '0x0',
-      data: txData,
-      gas: '300000',
-    },
-  };
+  if (options?.includeBebop ?? true) {
+    const bBuy = options?.bebopBuy ?? REF_BEBOP_AMOUNT;
+    const bMin = options?.bebopMin ?? bBuy;
+    const bExpiry = options?.bebopExpirySec ?? REF_BEBOP_EXPIRY_SEC;
+    const bData =
+      options?.bebopTxData ??
+      encodeSyntheticBebopSwapData({
+        exactAmount: sellAmount,
+        fromAmount: sellAmount,
+        toAmount: bBuy,
+        toToken: buyToken,
+        expirySec: bExpiry,
+        hooksCount: options?.bebopHooksCount ?? 1,
+      });
+    quotes.push({
+      provider: 'bebop',
+      quoteId: options?.bebopQuoteId ?? `synthetic-bebop-${asset}-${preset}`,
+      expiry: bExpiry,
+      sellToken: PINS.usdtAddress,
+      buyToken,
+      sellAmount: sellAmountStr,
+      buyAmount: bBuy.toString(),
+      minBuyAmount: bMin.toString(),
+      approvalTarget: options?.bebopApprovalTarget ?? PINS.bebopRouterAddress,
+      tx: {
+        to: options?.bebopTxTo ?? PINS.bebopRouterAddress,
+        value: options?.bebopTxValue ?? '0x0',
+        data: bData,
+        gas: '300000',
+      },
+    });
+  }
 
-  const fyndEntry = {
-    provider: 'fynd',
-    quoteId: 'synthetic-fynd-ref',
-    expiry: expirySec,
-    sellToken: PINS.usdtAddress,
-    buyToken,
-    sellAmount: PINS.fixedSellAmountString,
-    buyAmount: Q1_FYND_BUY_AMOUNT.toString(),
-    minBuyAmount: Q1_FYND_MIN_BUY_AMOUNT.toString(),
-    approvalTarget: '0x000000000000000000000000000000000000f1ad',
-    tx: {
-      to: '0x000000000000000000000000000000000000f1ad',
-      value: '0x0',
-      data: '0xdeadbeef',
-    },
-  };
-
-  const includeFynd = options?.includeFynd ?? true;
-  const quotes = includeFynd
-    ? options?.fyndFirst
-      ? [fyndEntry, bebopEntry]
-      : [bebopEntry, fyndEntry]
-    : [bebopEntry];
+  if (options?.extraQuotes) {
+    quotes.push(...options.extraQuotes);
+  }
 
   return {
     network: options?.network ?? 'bsc',
@@ -281,31 +338,50 @@ export function makeSyntheticBscPinnedBatch(options?: {
   commitmentCount?: bigint;
   root?: Hex;
   paused?: boolean;
+  riscZeroVerifierPaused?: boolean;
+  commitmentTreeDepth?: number | null;
   paCode?: Hex;
   reverseOrder?: boolean;
+  duplicateId?: boolean;
 }) {
-  const blockNumberHex = options?.blockNumberHex ?? ('0x856d4a2' as Hex);
-  const hashStart =
-    options?.blockHashStart ??
-    ('0x7b164e01e31253fe660a0cf21dd4f67c9d052f79b641f6efa4470132b7378858' as Hex);
-  const tsHex = `0x${(options?.blockTimestampSec ?? Q1_RECEIVED_SEC - 1).toString(16)}`;
+  const blockNumberHex = options?.blockNumberHex ?? ('0x85b48f0' as Hex);
+  const hashStart = options?.blockHashStart ?? EXAMPLE_BLOCK_HASH;
+  const tsHex = `0x${(options?.blockTimestampSec ?? REF_RECEIVED_SEC - 1).toString(16)}`;
+
   const countHex = encodeFunctionResult({
     abi: PROTOCOL_ADAPTER_READ_ABI,
     functionName: 'commitmentCount',
-    result: options?.commitmentCount ?? 11_416n,
+    result: options?.commitmentCount ?? 11_453n,
   });
   const rootHex = encodeFunctionResult({
     abi: PROTOCOL_ADAPTER_READ_ABI,
     functionName: 'latestCommitmentTreeRoot',
     result:
       options?.root ??
-      ('0x4520a790be0388cf49e9b0e1c6e7050effc3c6cbd87ebbea373683897c7bc27a' as Hex),
+      ('0xd681db67eaab4ffc6c0ed271335e74be9cfbc18ea69fdab4229cd94731ae1689' as Hex),
   });
   const pausedHex = encodeFunctionResult({
     abi: PROTOCOL_ADAPTER_READ_ABI,
     functionName: 'paused',
     result: options?.paused ?? false,
   });
+  const riscZeroPausedHex = encodeFunctionResult({
+    abi: PROTOCOL_ADAPTER_READ_ABI,
+    functionName: 'riscZeroVerifierPaused',
+    result: options?.riscZeroVerifierPaused ?? false,
+  });
+  const depthItem =
+    options?.commitmentTreeDepth === null
+      ? { jsonrpc: '2.0', id: 18, result: '0x' }
+      : {
+          jsonrpc: '2.0',
+          id: 18,
+          result: encodeFunctionResult({
+            abi: PROTOCOL_ADAPTER_READ_ABI,
+            functionName: 'commitmentTreeDepth',
+            result: options?.commitmentTreeDepth ?? 14,
+          }),
+        };
 
   const items = [
     { jsonrpc: '2.0', id: 10, result: { number: blockNumberHex, hash: hashStart, timestamp: tsHex } },
@@ -315,6 +391,8 @@ export function makeSyntheticBscPinnedBatch(options?: {
     { jsonrpc: '2.0', id: 14, result: countHex },
     { jsonrpc: '2.0', id: 15, result: rootHex },
     { jsonrpc: '2.0', id: 16, result: pausedHex },
+    { jsonrpc: '2.0', id: options?.duplicateId ? 16 : 17, result: riscZeroPausedHex },
+    depthItem,
   ];
 
   return options?.reverseOrder ? [...items].reverse() : items;
@@ -327,124 +405,287 @@ export function makeSyntheticBscPostHeaderBatch(options?: {
   blockTimestampSec?: number;
 }) {
   const id = options?.id ?? 20;
-  const blockNumberHex = options?.blockNumberHex ?? ('0x856d4a2' as Hex);
-  const hash =
-    options?.blockHash ??
-    ('0x7b164e01e31253fe660a0cf21dd4f67c9d052f79b641f6efa4470132b7378858' as Hex);
-  const tsHex = `0x${(options?.blockTimestampSec ?? Q1_RECEIVED_SEC - 1).toString(16)}`;
+  const blockNumberHex = options?.blockNumberHex ?? ('0x85b48f0' as Hex);
+  const hash = options?.blockHash ?? EXAMPLE_BLOCK_HASH;
+  const tsHex = `0x${(options?.blockTimestampSec ?? REF_RECEIVED_SEC - 1).toString(16)}`;
   return [{ jsonrpc: '2.0', id, result: { number: blockNumberHex, hash, timestamp: tsHex } }];
 }
 
-export function makeSyntheticHistoricalFixtures(options?: {
+export function makeSyntheticBinding(overrides?: Partial<QuoteBuildBinding>): QuoteBuildBinding {
+  const provider = overrides?.provider ?? 'fynd';
+  return {
+    generation: overrides?.generation ?? 1,
+    chainId: 56,
+    asset: overrides?.asset ?? 'SPYB',
+    provider,
+    sellAmount: overrides?.sellAmount ?? presetToSellAmount(250),
+    buyAmount: overrides?.buyAmount ?? (provider === 'bebop' ? REF_BEBOP_AMOUNT : REF_FYND_BUY),
+    minBuyAmount: overrides?.minBuyAmount ?? (provider === 'bebop' ? REF_BEBOP_AMOUNT : REF_FYND_MIN),
+    expirySec: overrides?.expirySec ?? (provider === 'bebop' ? REF_BEBOP_EXPIRY_SEC : REF_FYND_EXPIRY_SEC),
+    router: overrides?.router ?? (provider === 'bebop' ? PINS.bebopRouterAddress : PINS.fyndRouterAddress),
+    selector: overrides?.selector ?? (provider === 'bebop' ? '0x9586d0e8' : '0x0c1a0ee7'),
+    callDigest: overrides?.callDigest ?? (`0x${'ab'.repeat(32)}` as Hex),
+    bindingToken: overrides?.bindingToken ?? `binding-token-${provider}-0123456789abcdef`,
+  };
+}
+
+export function makeSyntheticPublicBsc(overrides?: Partial<PublicBscSummary>): PublicBscSummary {
+  const observedAtSec = overrides?.observedAtSec ?? REF_RECEIVED_SEC;
+  return {
+    blockNumber: overrides?.blockNumber ?? 140_200_176,
+    blockHash: overrides?.blockHash ?? EXAMPLE_BLOCK_HASH,
+    blockTimestampSec: overrides?.blockTimestampSec ?? observedAtSec - 1,
+    commitmentCount: overrides?.commitmentCount ?? 11_453n,
+    commitmentTreeDepth: overrides?.commitmentTreeDepth !== undefined ? overrides.commitmentTreeDepth : 14,
+    latestCommitmentTreeRoot:
+      overrides?.latestCommitmentTreeRoot ??
+      '0xd681db67eaab4ffc6c0ed271335e74be9cfbc18ea69fdab4229cd94731ae1689',
+    paused: overrides?.paused ?? false,
+    riscZeroVerifierPaused: overrides?.riscZeroVerifierPaused ?? false,
+    codeSizes: overrides?.codeSizes ?? { protocolAdapter: 100, forwarder: 100, genericCallForwarder: 3829 },
+    observedAtSec,
+    observedWallMs: overrides?.observedWallMs ?? observedAtSec * 1000,
+    observedMonoMs: overrides?.observedMonoMs ?? 100_000,
+    rpcEndpoint: overrides?.rpcEndpoint ?? 'https://bsc-dataseed.binance.org/',
+  };
+}
+
+export function makeSyntheticPublicQuote(
+  provider: ProviderId,
+  overrides?: Partial<PublicProviderQuoteSummary>,
+): PublicProviderQuoteSummary {
+  const asset = overrides?.asset ?? 'SPYB';
+  const preset = overrides?.preset ?? 250;
+  const sellAmount = overrides?.sellAmount ?? presetToSellAmount(preset);
+  const buyAmount = overrides?.buyAmount ?? (provider === 'bebop' ? REF_BEBOP_AMOUNT : REF_FYND_BUY);
+  const minBuyAmount = overrides?.minBuyAmount ?? (provider === 'bebop' ? REF_BEBOP_AMOUNT : REF_FYND_MIN);
+  const receivedAtSec = overrides?.receivedAtSec ?? REF_RECEIVED_SEC;
+  const expirySec = overrides?.expirySec ?? (provider === 'bebop' ? REF_BEBOP_EXPIRY_SEC : REF_FYND_EXPIRY_SEC);
+  const router = overrides?.router ?? (provider === 'bebop' ? PINS.bebopRouterAddress : PINS.fyndRouterAddress);
+  const selector = overrides?.selector ?? (provider === 'bebop' ? '0x9586d0e8' : '0x0c1a0ee7');
+  const binding =
+    overrides?.binding ??
+    makeSyntheticBinding({
+      provider,
+      asset,
+      sellAmount,
+      buyAmount,
+      minBuyAmount,
+      expirySec,
+      router,
+      selector,
+    });
+
+  return {
+    provider,
+    asset,
+    preset,
+    pairLabel: `${preset} USDT → ${asset}`,
+    sellSymbol: 'USDT',
+    buySymbol: asset,
+    sellAmount,
+    buyAmount,
+    minBuyAmount,
+    router,
+    selector,
+    ...(provider === 'bebop' ? { hooksCount: overrides?.hooksCount ?? 1 } : {}),
+    verificationScope:
+      provider === 'bebop'
+        ? 'Bebop order fields checked'
+        : 'Fynd router checked · call contents opaque',
+    receivedAtSec,
+    expirySec,
+    receivedWallMs: overrides?.receivedWallMs ?? receivedAtSec * 1000,
+    receivedMonoMs: overrides?.receivedMonoMs ?? 100_000,
+    binding,
+  };
+}
+
+export function makeSyntheticPublicBuild(
+  quote: PublicProviderQuoteSummary,
+  overrides?: Partial<PublicBuildSummary>,
+): PublicBuildSummary {
+  return {
+    provider: quote.provider,
+    asset: quote.asset,
+    outputM: overrides?.outputM ?? quote.minBuyAmount,
+    permit2DeadlineSec: overrides?.permit2DeadlineSec ?? quote.receivedAtSec + 60,
+    builtWallMs: overrides?.builtWallMs ?? quote.receivedWallMs,
+    builtMonoMs: overrides?.builtMonoMs ?? quote.receivedMonoMs,
+    consumedCount: 3,
+    createdCount: 2,
+    ownedPersistentBCount: 1,
+    callCount: 3,
+    checksPassed: overrides?.checksPassed ?? true,
+    binding: overrides?.binding ?? quote.binding,
+    feesExcluded: true,
+    sampleOnly: true,
+    noOrderSent: true,
+    callsSummary: [
+      {
+        index: 0,
+        label: `USDT approve -> ${quote.provider}`,
+        target: PINS.usdtAddress,
+        selector: '0x095ea7b3',
+        amountAtomic: quote.sellAmount,
+        verificationNote: 'ERC-20 approve decoded.',
+      },
+      {
+        index: 1,
+        label: `${quote.provider} router call`,
+        target: quote.router,
+        selector: quote.selector,
+        verificationNote: quote.verificationScope,
+      },
+      {
+        index: 2,
+        label: `${quote.buySymbol} approve -> Permit2`,
+        target: ASSET_SPECS[quote.asset].address,
+        selector: '0x095ea7b3',
+        amountAtomic: quote.minBuyAmount,
+        verificationNote: 'ERC-20 approve decoded.',
+      },
+    ],
+    steps: [
+      { id: 'CU1', title: 'Unwrap', detail: 'Unwrap sample USDT' },
+      { id: 'CU2', title: 'Public trade', detail: '3 bound calls' },
+      { id: 'CU3', title: 'Wrap', detail: 'Wrap output into shielded note' },
+    ],
+  };
+}
+
+export function makeSyntheticReceiptFixtures(options?: {
   txHash?: Hex;
-  to?: string;
+  to?: string | null;
   status?: Hex;
+  blockNumber?: number;
   blockHash?: Hex;
+  blockTimestampSec?: number;
   removed?: boolean;
-  nullifier?: Hex;
-  transactionId?: Hex;
-  actionLogIssuer?: string;
+  actions?: ReadonlyArray<{
+    readonly logIndexHex: Hex;
+    readonly nullifiers: readonly Hex[];
+    readonly commitments?: readonly Hex[];
+  }>;
+  txExecutedLogIndices?: readonly Hex[];
+  corruptActionLog?: boolean;
+  galileoProcessedBlock?: number;
+  galileoRowsOverride?: Array<{ tag: string; block: number; timestamp: number; transaction_hash: string }>;
 }) {
-  const txHash = options?.txHash ?? PINS.sampleHistoryTxHash;
-  const blockHash = options?.blockHash ?? PINS.sampleHistoryBlockHash;
-  const blockNumberHex = `0x${PINS.sampleHistoryBlockNumber.toString(16)}` as Hex;
-  const nullifier = options?.nullifier ?? PINS.sampleHistoryPublicNullifier;
-  const transactionId = options?.transactionId ?? PINS.sampleHistoryTransactionId;
+  const txHash = options?.txHash ?? PINS.exampleReceiptTxHash;
+  const blockNumber = options?.blockNumber ?? PINS.exampleReceiptBlockNumber;
+  const blockNumberHex = `0x${blockNumber.toString(16)}` as Hex;
+  const blockHash = options?.blockHash ?? EXAMPLE_BLOCK_HASH;
+  const blockTimestampSec = options?.blockTimestampSec ?? EXAMPLE_BLOCK_TS;
 
-  const txTopics = encodeEventTopics({
-    abi: PROTOCOL_ADAPTER_EVENT_ABI,
-    eventName: 'TransactionExecuted',
-    args: { transactionId },
-  });
+  const actions = options?.actions ?? [
+    {
+      logIndexHex: '0x155', // 341
+      nullifiers: [EXAMPLE_NULLIFIER],
+      commitments: [EXAMPLE_COMMITMENT],
+    },
+  ];
+  const txLogIndices = options?.txExecutedLogIndices ?? ['0x157']; // 343
 
-  const actionTopics = encodeEventTopics({
-    abi: PROTOCOL_ADAPTER_EVENT_ABI,
-    eventName: 'ActionExecuted',
-  });
+  const logs: Array<Record<string, unknown>> = [];
 
-  const actionData = encodeAbiParameters(
-    [
-      { name: 'actionTreeRoot', type: 'bytes32' },
-      { name: 'nullifiers', type: 'bytes32[]' },
-      { name: 'consumedLogicRefs', type: 'bytes32[]' },
-      { name: 'commitments', type: 'bytes32[]' },
-      { name: 'createdLogicRefs', type: 'bytes32[]' },
-    ],
-    [
-      '0x' + '55'.repeat(32) as Hex,
-      [nullifier],
-      [`0x${PINS.transferLogicVerifyingKey}` as Hex],
-      ['0x' + '66'.repeat(32) as Hex],
-      [`0x${PINS.transferLogicVerifyingKey}` as Hex],
-    ],
-  );
+  for (const act of actions) {
+    const actionTopics = encodeEventTopics({
+      abi: PROTOCOL_ADAPTER_EVENT_ABI,
+      eventName: 'ActionExecuted',
+    });
+    const commitments = act.commitments ?? [EXAMPLE_COMMITMENT];
+    const actionData = options?.corruptActionLog
+      ? ('0x1234' as Hex)
+      : encodeAbiParameters(
+          [
+            { name: 'actionTreeRoot', type: 'bytes32' },
+            { name: 'nullifiers', type: 'bytes32[]' },
+            { name: 'consumedLogicRefs', type: 'bytes32[]' },
+            { name: 'commitments', type: 'bytes32[]' },
+            { name: 'createdLogicRefs', type: 'bytes32[]' },
+          ],
+          [
+            ('0x' + '55'.repeat(32)) as Hex,
+            [...act.nullifiers],
+            act.nullifiers.map(() => `0x${PINS.transferLogicVerifyingKey}` as Hex),
+            [...commitments],
+            commitments.map(() => `0x${PINS.transferLogicVerifyingKey}` as Hex),
+          ],
+        );
+
+    logs.push({
+      address: PINS.protocolAdapterAddress,
+      topics: actionTopics,
+      data: actionData,
+      blockNumber: blockNumberHex,
+      transactionHash: txHash,
+      blockHash,
+      logIndex: act.logIndexHex,
+      removed: options?.removed ?? false,
+    });
+  }
+
+  for (const txLogIdx of txLogIndices) {
+    const txTopics = encodeEventTopics({
+      abi: PROTOCOL_ADAPTER_EVENT_ABI,
+      eventName: 'TransactionExecuted',
+      args: { transactionId: EXAMPLE_TX_ID },
+    });
+    logs.push({
+      address: PINS.protocolAdapterAddress,
+      topics: txTopics,
+      data: '0x',
+      blockNumber: blockNumberHex,
+      transactionHash: txHash,
+      blockHash,
+      logIndex: txLogIdx,
+      removed: false,
+    });
+  }
 
   const receipt = {
     transactionHash: txHash,
-    to: options?.to ?? PINS.protocolAdapterAddress,
+    to: options?.to !== undefined ? options.to : PINS.protocolAdapterAddress,
     status: options?.status ?? '0x1',
     blockNumber: blockNumberHex,
     blockHash,
-    logs: [
-      {
-        address: options?.actionLogIssuer ?? PINS.protocolAdapterAddress,
-        topics: actionTopics,
-        data: actionData,
-        blockNumber: blockNumberHex,
-        transactionHash: txHash,
-        blockHash,
-        logIndex: '0x5b3',
-        removed: options?.removed ?? false,
-      },
-      {
-        address: PINS.protocolAdapterAddress,
-        topics: txTopics,
-        data: '0x',
-        blockNumber: blockNumberHex,
-        transactionHash: txHash,
-        blockHash,
-        logIndex: '0x5b5',
-        removed: false,
-      },
-    ],
+    logs,
   };
 
   const block = {
     number: blockNumberHex,
-    hash: PINS.sampleHistoryBlockHash,
-    timestamp: `0x${PINS.sampleHistoryTimestamp.toString(16)}`,
+    hash: blockHash,
+    timestamp: `0x${blockTimestampSec.toString(16)}`,
   };
 
+  const processed = options?.galileoProcessedBlock ?? blockNumber + 100;
   const galileoHealth = {
     status: 'ok',
     service: 'galileo',
     api_version: 'v2',
     version: '2.1.0',
-    indexed_chains: [{ chain_id: 56, last_block: PINS.sampleHistoryBlockNumber }],
     indexing_progress: [
       {
         chain_id: 56,
-        block_height: 139_908_521,
-        latest_processed_block: 139_908_521,
+        block_height: processed + 5,
+        latest_processed_block: processed,
       },
     ],
   };
 
-  const galileoNullifiers: Array<{
-    chain_id: number;
-    nullifiers: Array<{ tag: string; block: number; timestamp: number; transaction_hash: string }>;
-  }> = [
+  const allNullifiers = actions.flatMap((a) => a.nullifiers);
+  const galileoNullifiers = [
     {
       chain_id: 56,
-      nullifiers: [
-        {
-          // Matches live Galileo format: uppercase 64-char hex without 0x prefix (§2.6, T49)
-          tag: PINS.sampleHistoryPublicNullifier.slice(2).toUpperCase(),
-          block: PINS.sampleHistoryBlockNumber,
-          timestamp: PINS.sampleHistoryTimestamp,
-          transaction_hash: PINS.sampleHistoryTxHash.slice(2).toUpperCase(),
-        },
-      ],
+      nullifiers:
+        options?.galileoRowsOverride ??
+        allNullifiers.map((nf) => ({
+          tag: nf.slice(2).toUpperCase(),
+          block: blockNumber,
+          timestamp: blockTimestampSec,
+          transaction_hash: txHash.slice(2).toUpperCase(),
+        })),
     },
   ];
 
@@ -454,9 +695,9 @@ export function makeSyntheticHistoricalFixtures(options?: {
 let offlineFetchInstalled = false;
 
 /**
- * Installs a strict offline fetch guard for Node tests:
- * - Serves ONLY the local installed ARM WASM file (file://...index_bg.wasm) from disk.
- * - Immediately rejects ANY http:// or https:// network call (0 network during offline tests!).
+ * Installs a strict offline fetch guard for Node unit tests:
+ * - Serves ONLY the local installed ARM WASM file (`file://...index_bg.wasm`) from disk.
+ * - Immediately rejects ANY `http://` or `https://` network call (zero network during offline tests).
  */
 export function installOfflineWasmOnlyFetch(): void {
   if (offlineFetchInstalled) return;

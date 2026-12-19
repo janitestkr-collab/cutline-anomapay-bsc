@@ -1,32 +1,47 @@
 /// <reference lib="webworker" />
 /**
- * Dedicated read-only network worker (§2.1, §2.2, §2.7).
- * - Accepts ONLY { type: 'start', generation, route, transportMode } + one-shot MessagePort to arm.worker.
- * - Strict Zod schema prevents target T from ever entering this worker.
- * - Fetches configuration, pinned BSC live state H, fixed quote, and isolated historical example.
- * - Passes verified config + quote directly to arm.worker over MessagePort (never exposing quoteId/txData to UI).
+ * Dedicated read-only network worker for Cutline v2 (§2.1–§2.3, §3).
+ * - Direct reads ONLY (v1 relay disabled).
+ * - Strict Zod schemas on `start_compare` and isolated `inspect_receipt` commands.
+ * - Computes `callDigest` via pure WebCrypto SHA-256 (zero WASM imports in network.worker).
+ * - Sends ONE batch message containing 1–2 verified provider quotes + config over a single-use
+ *   MessagePort directly to arm.worker, closes port immediately, and posts ONLY safe summaries to UI.
+ * - Never exposes raw txData, quoteId, keys, witnesses, or payloads to the main thread.
  */
 
 import { z } from 'zod';
 import {
   ALLOWED_UPSTREAMS,
-  buildFixedQuoteUrl,
+  IntentSchema,
+  buildQuoteUrl,
+  buildTokenPriceUrl,
+  computeSwapCallsDigest,
   projectBscConfiguration,
-  verifyQuoteResponse,
-  type RouteId,
+  verifyQuoteBatchResponse,
+  verifyTokenPriceResponse,
+  type AssetId,
+  type Intent,
+  type PresetUsdt,
+  type ProviderId,
+  type VerifiedTokenPrice,
 } from './registry.ts';
-import { BYTE_LIMITS, GENERATION_TIMEOUT_MS, ReadWireClient, type TransportMode } from './wire.ts';
-import { fetchBscLiveState, parseRelayBscStatePayload } from './bsc.ts';
 import {
-  fetchHistoricalExample,
-  fetchRelayHistoryWithWire,
-  runWithHistoryTimeout,
-  type HistoricalExampleRecord,
+  BYTE_LIMITS,
+  GENERATION_TIMEOUT_MS,
+  INSPECTOR_TIMEOUT_MS,
+  ReadWireClient,
+} from './wire.ts';
+import { fetchBscLiveState } from './bsc.ts';
+import {
+  inspectBscReceipt,
+  runWithInspectorTimeout,
+  type ReceiptInspectionRecord,
 } from './history.ts';
 import {
   getCommonMonoMs,
+  type ProviderAvailabilitySummary,
   type PublicBscSummary,
-  type PublicQuoteSummary,
+  type PublicProviderQuoteSummary,
   type QuoteBuildBinding,
 } from '../decision/state.ts';
 
@@ -36,342 +51,459 @@ function generateBindingToken(): string {
   return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('');
 }
 
-const StartReadSchema = z
+const CooldownsSchema = z.record(z.string().max(256), z.number().finite().positive()).optional();
+
+export const StartCompareSchema = z
   .object({
-    type: z.literal('start'),
+    type: z.literal('start_compare'),
     generation: z.number().int().positive(),
-    route: z.enum(['spyb', 'wbnb']),
-    transportMode: z.enum(['direct', 'relay']).default('direct'),
-    skipHistory: z.boolean().optional().default(false),
+    intent: IntentSchema,
+    cooldowns: CooldownsSchema,
   })
   .strict();
 
-const CancelReadSchema = z
+export const CancelCompareSchema = z
   .object({
-    type: z.literal('cancel'),
+    type: z.literal('cancel_compare'),
     generation: z.number().int().positive(),
+  })
+  .strict();
+
+export const InspectReceiptSchema = z
+  .object({
+    type: z.literal('inspect_receipt'),
+    requestId: z.number().int().positive(),
+    txHash: z.string().max(128),
+    cooldowns: CooldownsSchema,
+  })
+  .strict();
+
+export const CancelReceiptSchema = z
+  .object({
+    type: z.literal('cancel_receipt'),
+    requestId: z.number().int().positive(),
   })
   .strict();
 
 export type NetworkWorkerOutMessage =
   | {
-      readonly type: 'read_ready';
+      readonly type: 'compare_read_ready';
       readonly generation: number;
+      readonly asset: AssetId;
+      readonly preset: PresetUsdt;
       readonly bsc: PublicBscSummary;
-      readonly quote: PublicQuoteSummary;
+      readonly price: VerifiedTokenPrice | null;
+      readonly supportedProviders: readonly ProviderId[];
+      readonly providerStatuses: Readonly<Record<ProviderId, ProviderAvailabilitySummary>>;
+      readonly unknownProviders: readonly string[];
+      readonly quotes: Partial<Readonly<Record<ProviderId, PublicProviderQuoteSummary>>>;
+      readonly cooldowns: Readonly<Record<string, number>>;
     }
   | {
-      readonly type: 'read_error';
+      readonly type: 'compare_read_error';
       readonly generation: number;
       readonly code: string;
       readonly detail: string;
       readonly retryAfterSec?: number;
       readonly bsc?: PublicBscSummary;
+      readonly cooldowns: Readonly<Record<string, number>>;
     }
   | {
-      readonly type: 'history_ready';
-      readonly generation: number;
-      readonly history: HistoricalExampleRecord;
+      readonly type: 'receipt_result';
+      readonly requestId: number;
+      readonly record: ReceiptInspectionRecord;
+      readonly cooldowns: Readonly<Record<string, number>>;
     };
 
-const ctx = self as DedicatedWorkerGlobalScope;
-const wire = new ReadWireClient();
-let activeController: AbortController | null = null;
-let activeGeneration = 0;
+const isWorkerContext =
+  typeof self !== 'undefined' &&
+  typeof (self as unknown as { postMessage?: unknown }).postMessage === 'function' &&
+  typeof (self as unknown as { importScripts?: unknown }).importScripts === 'function';
 
-function post(msg: NetworkWorkerOutMessage): void {
-  ctx.postMessage(msg);
-}
+if (isWorkerContext) {
+  const ctx = self as unknown as DedicatedWorkerGlobalScope;
+  const wire = new ReadWireClient();
 
-async function runGeneration(
-  generation: number,
-  route: RouteId,
-  transportMode: TransportMode,
-  skipHistory: boolean,
-  armPort: MessagePort | undefined,
-): Promise<void> {
-  if (activeController) {
-    activeController.abort();
-  }
-  activeGeneration = generation;
-  const controller = new AbortController();
-  activeController = controller;
-  let timedOut = false;
+  let activeCompareController: AbortController | null = null;
+  let activeCompareGeneration = 0;
 
-  const genTimer = setTimeout(() => {
-    timedOut = true;
-    controller.abort();
-  }, GENERATION_TIMEOUT_MS);
+  let activeInspectorController: AbortController | null = null;
+  let activeInspectorRequestId = 0;
 
-  const isCurrent = () => activeGeneration === generation && !controller.signal.aborted;
-
-  const emitTimeoutIfActive = () => {
-    armPort?.close();
-    if (timedOut && activeGeneration === generation) {
-      post({
-        type: 'read_error',
-        generation,
-        code: 'timeout',
-        detail: 'Timed out reading BNB Chain.',
-      });
-    }
+  const post = (msg: NetworkWorkerOutMessage): void => {
+    ctx.postMessage(msg);
   };
 
-  // Launch isolated historical check in parallel with its own bounded timeout (never blocks live decision, P1-2)
-  const historyPromise = skipHistory
-    ? Promise.resolve()
-    : (async () => {
-        const history = await runWithHistoryTimeout(
-          (historySignal) =>
-            transportMode === 'relay'
-              ? fetchRelayHistoryWithWire(wire, { signal: historySignal })
-              : fetchHistoricalExample(wire, { signal: historySignal }),
-          {
-            parentSignal: controller.signal,
-            timeoutMs: GENERATION_TIMEOUT_MS,
-          },
+  async function runCompareGeneration(
+    generation: number,
+    intent: Intent,
+    armPort: MessagePort | undefined,
+  ): Promise<void> {
+    if (activeCompareController) {
+      activeCompareController.abort();
+    }
+    activeCompareGeneration = generation;
+    const controller = new AbortController();
+    activeCompareController = controller;
+    let timedOut = false;
+
+    const genTimer = setTimeout(() => {
+      timedOut = true;
+      controller.abort();
+    }, GENERATION_TIMEOUT_MS);
+
+    const isCurrent = () => activeCompareGeneration === generation && !controller.signal.aborted;
+
+    const emitTimeoutIfActive = () => {
+      armPort?.close();
+      if (timedOut && activeCompareGeneration === generation) {
+        post({
+          type: 'compare_read_error',
+          generation,
+          code: 'timeout',
+          detail: 'Timed out reading BNB Chain and quotes.',
+          cooldowns: wire.exportCooldowns(),
+        });
+      }
+    };
+
+    try {
+      const configUrl = `${ALLOWED_UPSTREAMS.payBase}/configuration/all`;
+      const priceUrl = buildTokenPriceUrl(intent.asset, ALLOWED_UPSTREAMS.payBase);
+
+      // Step 1: Config + BSC pinned state (with single fallback) + optional USD price in parallel
+      const [configRes, bscRes, priceRes] = await Promise.all([
+        wire.requestJson({
+          url: configUrl,
+          method: 'GET',
+          maxBytes: BYTE_LIMITS.config,
+          signal: controller.signal,
+          dedupeKey: `config:${configUrl}`,
+          rateLimitKey: `config:${configUrl}`,
+        }),
+        fetchBscLiveState(wire, { signal: controller.signal }),
+        wire
+          .requestJson({
+            url: priceUrl,
+            method: 'GET',
+            maxBytes: BYTE_LIMITS.price,
+            signal: controller.signal,
+            dedupeKey: `price:${intent.asset}`,
+            rateLimitKey: `price:${intent.asset}`,
+          })
+          .catch(() => ({ ok: false as const, code: 'network_error' as const })),
+      ]);
+
+      if (!isCurrent()) {
+        emitTimeoutIfActive();
+        return;
+      }
+
+      if (!configRes.ok) {
+        armPort?.close();
+        post({
+          type: 'compare_read_error',
+          generation,
+          code: configRes.code === 'rate_limited' ? 'rate_limited' : 'unavailable',
+          detail:
+            configRes.code === 'rate_limited'
+              ? 'Rate limited by configuration endpoint.'
+              : 'Could not read AnomaPay configuration.',
+          ...(configRes.retryAfterSec !== undefined ? { retryAfterSec: configRes.retryAfterSec } : {}),
+          cooldowns: wire.exportCooldowns(),
+        });
+        return;
+      }
+
+      const projected = projectBscConfiguration(configRes.data, intent.asset);
+      if (!projected.ok) {
+        armPort?.close();
+        post({
+          type: 'compare_read_error',
+          generation,
+          code: 'unsupported',
+          detail: projected.detail,
+          cooldowns: wire.exportCooldowns(),
+        });
+        return;
+      }
+
+      if (!bscRes.ok) {
+        armPort?.close();
+        post({
+          type: 'compare_read_error',
+          generation,
+          code: bscRes.code === 'rpc_rate_limited' ? 'rate_limited' : 'unavailable',
+          detail: bscRes.detail,
+          ...(bscRes.retryAfterSec !== undefined ? { retryAfterSec: bscRes.retryAfterSec } : {}),
+          cooldowns: wire.exportCooldowns(),
+        });
+        return;
+      }
+
+      const bscSummary: PublicBscSummary = {
+        blockNumber: bscRes.state.blockNumber,
+        blockHash: bscRes.state.blockHash,
+        blockTimestampSec: bscRes.state.blockTimestampSec,
+        commitmentCount: bscRes.state.commitmentCount,
+        commitmentTreeDepth: bscRes.state.commitmentTreeDepth,
+        latestCommitmentTreeRoot: bscRes.state.latestCommitmentTreeRoot,
+        paused: bscRes.state.paused,
+        riscZeroVerifierPaused: bscRes.state.riscZeroVerifierPaused,
+        codeSizes: bscRes.state.codeSizes,
+        observedAtSec: bscRes.state.observedAtSec,
+        observedWallMs: bscRes.state.observedWallMs,
+        observedMonoMs: bscRes.state.observedMonoMs,
+        rpcEndpoint: bscRes.state.rpcEndpoint,
+      };
+
+      if (bscSummary.paused || bscSummary.riscZeroVerifierPaused) {
+        armPort?.close();
+        post({
+          type: 'compare_read_error',
+          generation,
+          code: 'paused',
+          detail: bscSummary.paused
+            ? 'ProtocolAdapter is paused on BNB Chain.'
+            : 'RISC Zero verifier is paused on BNB Chain.',
+          bsc: bscSummary,
+          cooldowns: wire.exportCooldowns(),
+        });
+        return;
+      }
+
+      // Optional USD price verification (stale/invalid -> null, never blocks comparison, T27)
+      let verifiedPrice: VerifiedTokenPrice | null = null;
+      if (priceRes.ok) {
+        const checkedPrice = verifyTokenPriceResponse(
+          priceRes.data,
+          intent.asset,
+          Math.floor(Date.now() / 1000),
         );
-        if (activeGeneration === generation) {
-          post({ type: 'history_ready', generation, history });
+        if (checkedPrice.ok) {
+          verifiedPrice = checkedPrice.price;
         }
-      })();
+      }
 
-  try {
-    // 1. Fetch configuration + BSC live state in parallel
-    const configUrl =
-      transportMode === 'relay' ? '/read/config' : `${ALLOWED_UPSTREAMS.payBase}/configuration/all`;
-
-    const [configRes, bscRes] = await Promise.all([
-      wire.requestJson({
-        url: configUrl,
+      // Step 2: Single quote request for the validated (asset, preset) pair
+      const quoteUrl = buildQuoteUrl(intent.asset, intent.preset, ALLOWED_UPSTREAMS.payBase);
+      const quoteRes = await wire.requestJson({
+        url: quoteUrl,
         method: 'GET',
-        maxBytes: BYTE_LIMITS.config,
+        maxBytes: BYTE_LIMITS.quote,
         signal: controller.signal,
-        dedupeKey: `config:${configUrl}`,
-        rateLimitKey: `config:${configUrl}`,
-      }),
-      transportMode === 'relay'
-        ? fetchRelayBscState(controller.signal)
-        : fetchBscLiveState(wire, { signal: controller.signal }),
-    ]);
-
-    if (!isCurrent()) {
-      emitTimeoutIfActive();
-      return;
-    }
-
-    if (!configRes.ok) {
-      armPort?.close();
-      post({
-        type: 'read_error',
-        generation,
-        code: configRes.code === 'rate_limited' ? 'rate_limited' : 'network_error',
-        detail: configRes.code === 'rate_limited' ? 'Rate limited by configuration endpoint.' : 'Could not read AnomaPay configuration.',
-        ...(configRes.retryAfterSec !== undefined ? { retryAfterSec: configRes.retryAfterSec } : {}),
+        dedupeKey: `quote:${intent.asset}:${intent.preset}`,
+        rateLimitKey: `quote:${intent.asset}:${intent.preset}`,
       });
-      return;
-    }
 
-    const projected = projectBscConfiguration(configRes.data, route);
-    if (!projected.ok) {
-      armPort?.close();
+      if (!isCurrent()) {
+        emitTimeoutIfActive();
+        return;
+      }
+
+      if (!quoteRes.ok) {
+        armPort?.close();
+        post({
+          type: 'compare_read_error',
+          generation,
+          code: quoteRes.code === 'rate_limited' ? 'rate_limited' : 'unavailable',
+          detail:
+            quoteRes.code === 'rate_limited'
+              ? 'Rate limited by quote endpoint.'
+              : 'Could not fetch live swap quotes.',
+          ...(quoteRes.retryAfterSec !== undefined ? { retryAfterSec: quoteRes.retryAfterSec } : {}),
+          bsc: bscSummary,
+          cooldowns: wire.exportCooldowns(),
+        });
+        return;
+      }
+
+      const receivedWallMs = Date.now();
+      const receivedMonoMs = getCommonMonoMs();
+      const receivedAtSec = Math.floor(receivedWallMs / 1000);
+
+      const batch = verifyQuoteBatchResponse(
+        quoteRes.data,
+        projected.config,
+        intent.preset,
+        receivedAtSec,
+      );
+      if (!batch.ok) {
+        armPort?.close();
+        post({
+          type: 'compare_read_error',
+          generation,
+          code: 'unsupported',
+          detail: batch.detail,
+          bsc: bscSummary,
+          cooldowns: wire.exportCooldowns(),
+        });
+        return;
+      }
+
+      const providerStatuses: Record<ProviderId, ProviderAvailabilitySummary> = {
+        fynd: { status: 'unavailable', code: 'quote_missing', detail: 'One quote unavailable' },
+        bebop: { status: 'unavailable', code: 'quote_missing', detail: 'One quote unavailable' },
+      };
+      const publicQuotes: Partial<Record<ProviderId, PublicProviderQuoteSummary>> = {};
+      const portItems: Array<{
+        readonly bindingToken: string;
+        readonly callDigest: `0x${string}`;
+        readonly quote: (typeof batch.verifiedQuotes)[number];
+      }> = [];
+
+      for (const p of ['fynd', 'bebop'] as const) {
+        const outcome = batch.providers[p];
+        if (outcome.status === 'verified') {
+          const q = outcome.quote;
+          const callDigest = await computeSwapCallsDigest(projected.config, q);
+          const bindingToken = generateBindingToken();
+          const binding: QuoteBuildBinding = {
+            generation,
+            chainId: projected.config.chainId,
+            asset: q.asset,
+            provider: q.provider,
+            sellAmount: q.sellAmount,
+            buyAmount: q.buyAmount,
+            minBuyAmount: q.minBuyAmount,
+            expirySec: q.expirySec,
+            router: q.txTo,
+            selector: q.selector,
+            callDigest,
+            bindingToken,
+          };
+
+          providerStatuses[p] = { status: 'verified' };
+          publicQuotes[p] = {
+            provider: q.provider,
+            asset: q.asset,
+            preset: q.preset,
+            pairLabel: `${q.preset} USDT → ${q.asset}`,
+            sellSymbol: 'USDT',
+            buySymbol: q.asset,
+            sellAmount: q.sellAmount,
+            buyAmount: q.buyAmount,
+            minBuyAmount: q.minBuyAmount,
+            router: q.txTo,
+            selector: q.selector,
+            ...(q.provider === 'bebop' ? { hooksCount: q.hooksCount } : {}),
+            verificationScope: q.verificationScope,
+            receivedAtSec: q.receivedAtSec,
+            expirySec: q.expirySec,
+            receivedWallMs,
+            receivedMonoMs,
+            binding,
+          };
+
+          portItems.push({ bindingToken, callDigest, quote: q });
+        } else if (outcome.status === 'unsupported_by_config') {
+          providerStatuses[p] = { status: 'unsupported_by_config', reason: outcome.reason };
+        } else if (outcome.status === 'unavailable') {
+          providerStatuses[p] = { status: 'unavailable', code: outcome.code, detail: outcome.detail };
+        } else {
+          providerStatuses[p] = {
+            status: 'rejected',
+            code: outcome.code,
+            detail: outcome.detail,
+            ...(outcome.selector ? { selector: outcome.selector } : {}),
+          };
+        }
+      }
+
+      if (!isCurrent()) {
+        emitTimeoutIfActive();
+        return;
+      }
+
       post({
-        type: 'read_error',
+        type: 'compare_read_ready',
         generation,
-        code: 'route_changed',
-        detail: projected.detail,
-      });
-      return;
-    }
-
-    if (!bscRes.ok) {
-      armPort?.close();
-      post({
-        type: 'read_error',
-        generation,
-        code: bscRes.code === 'rpc_rate_limited' ? 'rate_limited' : 'network_error',
-        detail: bscRes.detail,
-        ...(bscRes.retryAfterSec !== undefined ? { retryAfterSec: bscRes.retryAfterSec } : {}),
-      });
-      return;
-    }
-
-    // Use H timestamps stamped immediately when the H RPC returned (P1-3)
-    const bscSummary: PublicBscSummary = {
-      blockNumber: bscRes.state.blockNumber,
-      blockHash: bscRes.state.blockHash,
-      blockTimestampSec: bscRes.state.blockTimestampSec,
-      commitmentCount: bscRes.state.commitmentCount,
-      latestCommitmentTreeRoot: bscRes.state.latestCommitmentTreeRoot,
-      paused: bscRes.state.paused,
-      codeSizes: bscRes.state.codeSizes,
-      observedAtSec: bscRes.state.observedAtSec,
-      observedWallMs: bscRes.state.observedWallMs,
-      observedMonoMs: bscRes.state.observedMonoMs,
-    };
-
-    if (bscSummary.paused) {
-      armPort?.close();
-      post({
-        type: 'read_error',
-        generation,
-        code: 'adapter_paused',
-        detail: 'Adapter paused',
+        asset: intent.asset,
+        preset: intent.preset,
         bsc: bscSummary,
+        price: verifiedPrice,
+        supportedProviders: batch.supportedProviders,
+        providerStatuses,
+        unknownProviders: batch.unknownProviders,
+        quotes: publicQuotes,
+        cooldowns: wire.exportCooldowns(),
       });
-      return;
+
+      if (armPort) {
+        if (portItems.length > 0) {
+          armPort.postMessage({
+            type: 'build_swap_batch',
+            generation,
+            config: projected.config,
+            items: portItems,
+          });
+        }
+        armPort.close();
+      }
+    } finally {
+      clearTimeout(genTimer);
     }
-
-    // 2. Only after configuration pins & BSC state pass, request fixed 10 USDT quote
-    const quoteUrl =
-      transportMode === 'relay'
-        ? `/read/quote/${route}`
-        : buildFixedQuoteUrl(route, ALLOWED_UPSTREAMS.payBase);
-
-    const quoteRes = await wire.requestJson({
-      url: quoteUrl,
-      method: 'GET',
-      maxBytes: BYTE_LIMITS.quote,
-      signal: controller.signal,
-      rateLimitKey: `quote:${route}`,
-    });
-
-    if (!isCurrent()) {
-      emitTimeoutIfActive();
-      return;
-    }
-
-    if (!quoteRes.ok) {
-      armPort?.close();
-      post({
-        type: 'read_error',
-        generation,
-        code: quoteRes.code === 'rate_limited' ? 'rate_limited' : 'network_error',
-        detail: quoteRes.code === 'rate_limited' ? 'Rate limited by quote endpoint.' : 'Could not fetch live swap quote.',
-        ...(quoteRes.retryAfterSec !== undefined ? { retryAfterSec: quoteRes.retryAfterSec } : {}),
-        bsc: bscSummary,
-      });
-      return;
-    }
-
-    const receivedWallMs = Date.now();
-    const receivedMonoMs = getCommonMonoMs();
-    const receivedAtSec = Math.floor(receivedWallMs / 1000);
-
-    const verified = verifyQuoteResponse(quoteRes.data, route, receivedAtSec);
-    if (!verified.ok) {
-      armPort?.close();
-      const mappedCode =
-        verified.code === 'no_supported_quote'
-          ? 'no_supported_quote'
-          : verified.code === 'quote_window_too_short' || verified.code === 'quote_window_too_long'
-            ? 'quote_expired'
-            : 'route_changed';
-      post({
-        type: 'read_error',
-        generation,
-        code: mappedCode,
-        detail: verified.detail,
-        bsc: bscSummary,
-      });
-      return;
-    }
-
-    const quote = verified.quote;
-    const buySymbol = route === 'spyb' ? 'SPYB' : 'WBNB';
-    const bindingToken = generateBindingToken();
-    const binding: QuoteBuildBinding = {
-      generation,
-      chainId: projected.config.chainId,
-      route,
-      sellAmount: quote.sellAmount,
-      minBuyAmount: quote.minBuyAmount,
-      expirySec: quote.expirySec,
-      bindingToken,
-    };
-
-    const publicQuote: PublicQuoteSummary = {
-      route,
-      pairLabel: `10 USDT → ${buySymbol}`,
-      sellSymbol: 'USDT',
-      buySymbol,
-      sellAmount: quote.sellAmount,
-      buyAmount: quote.buyAmount,
-      minBuyAmount: quote.minBuyAmount,
-      provider: 'bebop',
-      receivedAtSec: quote.receivedAtSec,
-      expirySec: quote.expirySec,
-      receivedWallMs,
-      receivedMonoMs,
-      transportMode,
-      hooksCount: quote.hooksCount,
-      binding,
-      fyndReference: quote.fyndReference,
-    };
-
-    // Emit read_ready first, then dispatch verified config + quote + bindingToken directly to ARM worker
-    post({
-      type: 'read_ready',
-      generation,
-      bsc: bscSummary,
-      quote: publicQuote,
-    });
-
-    if (armPort) {
-      armPort.postMessage({
-        type: 'build_swap',
-        generation,
-        bindingToken,
-        config: projected.config,
-        quote,
-      });
-      armPort.close();
-    }
-  } finally {
-    clearTimeout(genTimer);
-    await historyPromise.catch(() => {});
   }
-}
 
-async function fetchRelayBscState(signal: AbortSignal) {
-  const res = await wire.requestJson<unknown>({
-    url: '/read/state',
-    method: 'GET',
-    maxBytes: BYTE_LIMITS.rpcBatch,
-    signal,
-    rateLimitKey: 'relay-state',
+  async function runReceiptInspection(requestId: number, txHash: string): Promise<void> {
+    if (activeInspectorController) {
+      activeInspectorController.abort();
+    }
+    activeInspectorRequestId = requestId;
+    const controller = new AbortController();
+    activeInspectorController = controller;
+
+    const record = await runWithInspectorTimeout(
+      (signal) => inspectBscReceipt(wire, txHash, { signal }),
+      {
+        parentSignal: controller.signal,
+        timeoutMs: INSPECTOR_TIMEOUT_MS,
+      },
+    );
+
+    if (activeInspectorRequestId === requestId && !controller.signal.aborted) {
+      post({
+        type: 'receipt_result',
+        requestId,
+        record,
+        cooldowns: wire.exportCooldowns(),
+      });
+    }
+  }
+
+  ctx.addEventListener('message', (event: MessageEvent) => {
+    const cancelCmp = CancelCompareSchema.safeParse(event.data);
+    if (cancelCmp.success) {
+      if (cancelCmp.data.generation >= activeCompareGeneration && activeCompareController) {
+        activeCompareController.abort();
+      }
+      return;
+    }
+
+    const cancelRec = CancelReceiptSchema.safeParse(event.data);
+    if (cancelRec.success) {
+      if (cancelRec.data.requestId >= activeInspectorRequestId && activeInspectorController) {
+        activeInspectorController.abort();
+      }
+      return;
+    }
+
+    const startCmp = StartCompareSchema.safeParse(event.data);
+    if (startCmp.success) {
+      if (startCmp.data.cooldowns) {
+        wire.importCooldowns(startCmp.data.cooldowns);
+      }
+      const armPort = event.ports[0];
+      void runCompareGeneration(startCmp.data.generation, startCmp.data.intent, armPort);
+      return;
+    }
+
+    const inspectRec = InspectReceiptSchema.safeParse(event.data);
+    if (inspectRec.success) {
+      if (inspectRec.data.cooldowns) {
+        wire.importCooldowns(inspectRec.data.cooldowns);
+      }
+      void runReceiptInspection(inspectRec.data.requestId, inspectRec.data.txHash);
+    }
   });
-  if (!res.ok) {
-    return {
-      ok: false as const,
-      code: `rpc_${res.code}`,
-      detail: 'Could not read BSC state via site relay.',
-      ...(res.retryAfterSec !== undefined ? { retryAfterSec: res.retryAfterSec } : {}),
-    };
-  }
-  return parseRelayBscStatePayload(res.data, Date.now(), getCommonMonoMs());
 }
-
-ctx.addEventListener('message', (event: MessageEvent) => {
-  const cancel = CancelReadSchema.safeParse(event.data);
-  if (cancel.success) {
-    if (cancel.data.generation >= activeGeneration && activeController) {
-      activeController.abort();
-    }
-    return;
-  }
-
-  const start = StartReadSchema.safeParse(event.data);
-  if (!start.success) {
-    return;
-  }
-
-  const armPort = event.ports[0];
-  void runGeneration(
-    start.data.generation,
-    start.data.route,
-    start.data.transportMode,
-    start.data.skipHistory,
-    armPort,
-  );
-});

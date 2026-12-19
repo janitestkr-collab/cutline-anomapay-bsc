@@ -1,67 +1,86 @@
+import type { Hex } from 'viem';
 import {
-  compareTarget,
-  computeRulerScale,
+  DEFAULT_INTENT,
+  MAX_INITIAL_REMAINING_SEC,
+  MIN_INITIAL_REMAINING_SEC,
+  validateIntent,
+  type AssetId,
+  type Intent,
+  type PresetUsdt,
+  type ProviderId,
+  type VerifiedTokenPrice,
+} from '../read/registry.ts';
+import {
+  parseReceiptTxHashInput,
+  type ReceiptInspectionRecord,
+} from '../read/history.ts';
+import {
+  computeRouteComparison,
+  formatDeltaVsBaseline,
+  formatTokenDisplay,
   formatUnitsExact,
-  formatUnitsPadded,
-  parseTargetInput,
-  type RulerScale,
-  type TargetComparison,
+  formatUsdEquivalent,
+  type RouteComparisonMetrics,
 } from './units.ts';
-import type { RouteId } from '../read/registry.ts';
-import type { HistoricalExampleRecord } from '../read/history.ts';
 
 export type AppPhase =
-  | 'reading_chain'
-  | 'building_browser'
-  | 'comparable'
+  | 'loading'
+  | 'building_locally'
+  | 'ready'
+  | 'single_provider'
   | 'refresh_required'
-  | 'quote_expired'
-  | 'offline'
-  | 'no_supported_quote'
-  | 'adapter_paused'
+  | 'expired'
+  | 'stale'
   | 'check_device_time'
-  | 'route_changed'
-  | 'output_mismatch'
-  | 'local_build_unavailable'
+  | 'offline'
+  | 'unsupported'
+  | 'paused'
   | 'rate_limited'
-  | 'network_error';
+  | 'unavailable'
+  | 'local_preview_unavailable';
 
-export type ExpiryReason = 'quote' | 'block_stale';
+export type ExpiryReason = 'quote_expired' | 'permit2_expired' | 'block_stale';
 
 /**
- * Ephemeral per-generation binding linking network.worker quote verification
- * and arm.worker local WASM build (§2.2 step 2). Never rendered in UI.
+ * Ephemeral per-provider binding linking network.worker quote verification
+ * and arm.worker local WASM build (§2.2, T43–T44). Never exposed in UI copy.
  */
 export interface QuoteBuildBinding {
   readonly generation: number;
   readonly chainId: 56;
-  readonly route: RouteId;
-  readonly sellAmount: bigint;
-  readonly minBuyAmount: bigint;
-  readonly expirySec: number;
-  readonly bindingToken: string;
-}
-
-export interface PublicQuoteSummary {
-  readonly route: RouteId;
-  readonly pairLabel: string;
-  readonly sellSymbol: 'USDT';
-  readonly buySymbol: 'SPYB' | 'WBNB';
+  readonly asset: AssetId;
+  readonly provider: ProviderId;
   readonly sellAmount: bigint;
   readonly buyAmount: bigint;
   readonly minBuyAmount: bigint;
-  readonly provider: 'bebop';
+  readonly expirySec: number;
+  readonly router: `0x${string}`;
+  readonly selector: Hex;
+  readonly callDigest: Hex;
+  readonly bindingToken: string;
+}
+
+export interface PublicProviderQuoteSummary {
+  readonly provider: ProviderId;
+  readonly asset: AssetId;
+  readonly preset: PresetUsdt;
+  readonly pairLabel: string;
+  readonly sellSymbol: 'USDT';
+  readonly buySymbol: AssetId;
+  readonly sellAmount: bigint;
+  readonly buyAmount: bigint;
+  readonly minBuyAmount: bigint;
+  readonly router: `0x${string}`;
+  readonly selector: Hex;
+  readonly hooksCount?: number;
+  readonly verificationScope:
+    | 'Bebop order fields checked'
+    | 'Fynd router checked · call contents opaque';
   readonly receivedAtSec: number;
   readonly expirySec: number;
   readonly receivedWallMs: number;
   readonly receivedMonoMs: number;
-  readonly transportMode: 'direct' | 'relay';
-  readonly hooksCount: number;
   readonly binding: QuoteBuildBinding;
-  readonly fyndReference: {
-    readonly buyAmount: bigint;
-    readonly minBuyAmount: bigint;
-  } | null;
 }
 
 export interface PublicBscSummary {
@@ -69,8 +88,10 @@ export interface PublicBscSummary {
   readonly blockHash: string;
   readonly blockTimestampSec: number;
   readonly commitmentCount: bigint;
+  readonly commitmentTreeDepth: number | null;
   readonly latestCommitmentTreeRoot: string;
   readonly paused: boolean;
+  readonly riscZeroVerifierPaused: boolean;
   readonly codeSizes: {
     readonly protocolAdapter: number;
     readonly forwarder: number;
@@ -79,10 +100,25 @@ export interface PublicBscSummary {
   readonly observedAtSec: number;
   readonly observedWallMs: number;
   readonly observedMonoMs: number;
+  readonly rpcEndpoint: string;
+}
+
+export interface PublicCallSummary {
+  readonly index: 0 | 1 | 2;
+  readonly label: string;
+  readonly target: `0x${string}`;
+  readonly selector: Hex;
+  readonly amountAtomic?: bigint;
+  readonly verificationNote: string;
 }
 
 export interface PublicBuildSummary {
+  readonly provider: ProviderId;
+  readonly asset: AssetId;
   readonly outputM: bigint;
+  readonly permit2DeadlineSec: number;
+  readonly builtWallMs: number;
+  readonly builtMonoMs: number;
   readonly consumedCount: number;
   readonly createdCount: number;
   readonly ownedPersistentBCount: number;
@@ -92,6 +128,7 @@ export interface PublicBuildSummary {
   readonly feesExcluded: true;
   readonly sampleOnly: true;
   readonly noOrderSent: true;
+  readonly callsSummary: readonly [PublicCallSummary, PublicCallSummary, PublicCallSummary];
   readonly steps: readonly [
     { readonly id: 'CU1'; readonly title: 'Unwrap'; readonly detail: string },
     { readonly id: 'CU2'; readonly title: 'Public trade'; readonly detail: string },
@@ -99,217 +136,291 @@ export interface PublicBuildSummary {
   ];
 }
 
-export interface GenerationSnapshot {
+export type ProviderAvailabilitySummary =
+  | { readonly status: 'verified' }
+  | { readonly status: 'unsupported_by_config'; readonly reason: string }
+  | { readonly status: 'unavailable'; readonly code: string; readonly detail: string }
+  | { readonly status: 'rejected'; readonly code: string; readonly detail: string; readonly selector?: string }
+  | { readonly status: 'build_failed'; readonly code: string; readonly detail: string };
+
+export interface CompareSnapshot {
   readonly generation: number;
-  readonly route: RouteId;
-  readonly quote: PublicQuoteSummary | null;
+  readonly asset: AssetId;
+  readonly preset: PresetUsdt;
   readonly bsc: PublicBscSummary | null;
-  readonly build: PublicBuildSummary | null;
-  readonly retryAfterUntilMs: number | null;
+  readonly price: VerifiedTokenPrice | null;
+  readonly supportedProviders: readonly ProviderId[];
+  readonly providerStatuses: Readonly<Record<ProviderId, ProviderAvailabilitySummary>>;
+  readonly unknownProviders: readonly string[];
+  readonly quotes: Partial<Readonly<Record<ProviderId, PublicProviderQuoteSummary>>>;
+  readonly builds: Partial<Readonly<Record<ProviderId, PublicBuildSummary>>>;
+  readonly readReceived: boolean;
+  readonly buildReceived: boolean;
 }
 
-export interface TargetMemoryState {
-  readonly route: RouteId;
-  readonly targetAtomic: bigint | null;
-  readonly previousValidTarget: bigint | null;
-  readonly previousValidIsSample: boolean;
-  readonly isSampleTarget: boolean;
+export interface LastObservedSummary {
+  readonly asset: AssetId;
+  readonly preset: PresetUsdt;
+  readonly selectedProvider: ProviderId;
+  readonly buyAmount: bigint;
+  readonly minBuyAmount: bigint;
+  readonly observedAtSec: number;
+  readonly expirySec: number;
+}
+
+export interface UndoEntry {
+  readonly previousIntent: Intent;
+  readonly savedSnapshot: CompareSnapshot | null;
+  readonly baselineProvider: ProviderId | null;
+}
+
+export interface ReceiptInspectorState {
+  readonly requestId: number;
   readonly inputText: string;
-  readonly inputStatus: 'sample' | 'valid' | 'editing' | 'invalid';
-  readonly inputError: string | null;
-  readonly dragAnchorTarget: bigint | null;
-  readonly dragAnchorIsSample: boolean | null;
+  readonly phase: 'idle' | 'checking' | 'done' | 'invalid';
+  readonly record: ReceiptInspectionRecord | null;
+  readonly validationError: string | null;
 }
 
 export interface CutlineState {
   readonly generation: number;
-  readonly route: RouteId;
+  readonly intent: Intent;
   readonly phase: AppPhase;
   readonly expiryReason: ExpiryReason | null;
   readonly statusMessage: string;
-  readonly snapshot: GenerationSnapshot;
-  readonly target: TargetMemoryState;
-  readonly history: HistoricalExampleRecord | null;
-  readonly historyRetryAfterUntilMs: number | null;
-  readonly traceOpen: boolean;
+  readonly snapshot: CompareSnapshot;
+  readonly lastObserved: LastObservedSummary | null;
+  readonly baselineProvider: ProviderId | null;
+  readonly undoHistory: UndoEntry | null;
+  readonly undoNotice: string | null;
+  readonly cooldowns: Readonly<Record<string, number>>;
+  readonly retryAfterUntilMs: number | null;
   readonly wasmRetryUsed: boolean;
+  readonly inspectorOpen: boolean;
+  readonly inspectorTab: 'bundle' | 'receipt';
+  readonly inspector: ReceiptInspectorState;
 }
 
 export const CLOCK_DRIFT_LIMIT_SEC = 15;
 export const BLOCK_STALENESS_LIMIT_MS = 60_000;
-export const INITIAL_DISPLAY_MIN_REMAINING_MS = 15_000;
-export const MAX_INITIAL_REMAINING_MS = 120_000;
-export const REFRESH_THRESHOLD_MS = 5_000;
+export const INITIAL_DISPLAY_MIN_REMAINING_MS = MIN_INITIAL_REMAINING_SEC * 1000;
+export const LOCK_THRESHOLD_MS = 5_000;
 
 /**
  * Common monotonic clock across Window and DedicatedWorker contexts
- * (timeOrigin + performance.now()) so worker timestamps are never subtracted
- * against an unaligned document performance.now() origin.
+ * (`timeOrigin + performance.now()`).
  */
 export function getCommonMonoMs(): number {
   return performance.timeOrigin + performance.now();
 }
 
-export function createHistoryRateLimitedRecord(
-  retryAfterUntilMs: number,
-  wallNowMs: number,
-): HistoricalExampleRecord {
-  const remainingSec = Math.max(1, Math.ceil((retryAfterUntilMs - wallNowMs) / 1000));
+export function createEmptySnapshot(
+  generation: number,
+  asset: AssetId,
+  preset: PresetUsdt,
+): CompareSnapshot {
   return {
-    status: 'unavailable',
-    receipt: null,
-    galileoHealth: null,
-    galileoMatched: false,
-    observedAtSec: Math.floor(wallNowMs / 1000),
-    reason: 'history_rate_limited',
-    retryAfterSec: remainingSec,
+    generation,
+    asset,
+    preset,
+    bsc: null,
+    price: null,
+    supportedProviders: [],
+    providerStatuses: {
+      fynd: { status: 'unavailable', code: 'pending', detail: 'Loading' },
+      bebop: { status: 'unavailable', code: 'pending', detail: 'Loading' },
+    },
+    unknownProviders: [],
+    quotes: {},
+    builds: {},
+    readReceived: false,
+    buildReceived: false,
   };
 }
 
-export function shouldSkipHistoryFetch(state: CutlineState, wallNowMs: number): boolean {
-  return state.historyRetryAfterUntilMs !== null && wallNowMs < state.historyRetryAfterUntilMs;
+export function createInitialInspectorState(): ReceiptInspectorState {
+  return {
+    requestId: 0,
+    inputText: '',
+    phase: 'idle',
+    record: null,
+    validationError: null,
+  };
 }
 
-export function createInitialState(route: RouteId = 'spyb'): CutlineState {
+export function createInitialState(intent: Intent = DEFAULT_INTENT): CutlineState {
   return {
     generation: 0,
-    route,
-    phase: 'reading_chain',
+    intent,
+    phase: 'loading',
     expiryReason: null,
     statusMessage: 'Reading BNB Chain',
-    snapshot: {
-      generation: 0,
-      route,
-      quote: null,
-      bsc: null,
-      build: null,
-      retryAfterUntilMs: null,
-    },
-    target: {
-      route,
-      targetAtomic: null,
-      previousValidTarget: null,
-      previousValidIsSample: true,
-      isSampleTarget: true,
-      inputText: '',
-      inputStatus: 'sample',
-      inputError: null,
-      dragAnchorTarget: null,
-      dragAnchorIsSample: null,
-    },
-    history: null,
-    historyRetryAfterUntilMs: null,
-    traceOpen: false,
+    snapshot: createEmptySnapshot(0, intent.asset, intent.preset),
+    lastObserved: null,
+    baselineProvider: null,
+    undoHistory: null,
+    undoNotice: null,
+    cooldowns: {},
+    retryAfterUntilMs: null,
     wasmRetryUsed: false,
+    inspectorOpen: false,
+    inspectorTab: 'bundle',
+    inspector: createInitialInspectorState(),
   };
+}
+
+export function pruneCooldowns(
+  cooldowns: Readonly<Record<string, number>>,
+  wallNowMs: number,
+): Record<string, number> {
+  const out: Record<string, number> = {};
+  for (const [key, until] of Object.entries(cooldowns)) {
+    if (typeof until === 'number' && Number.isFinite(until) && until > wallNowMs) {
+      out[key] = until;
+    }
+  }
+  return out;
+}
+
+export function mergeCooldowns(
+  existing: Readonly<Record<string, number>>,
+  incoming: Readonly<Record<string, number>> | undefined,
+  wallNowMs: number,
+): Record<string, number> {
+  const merged = pruneCooldowns(existing, wallNowMs);
+  if (incoming) {
+    for (const [key, until] of Object.entries(incoming)) {
+      if (typeof until === 'number' && Number.isFinite(until) && until > wallNowMs) {
+        merged[key] = Math.max(merged[key] ?? 0, until);
+      }
+    }
+  }
+  return merged;
 }
 
 /**
- * Wipe target, generation, snapshot, trace, and WASM retry state on pagehide/bfcache restore,
- * preserving only unexpired 429 cooldown timestamps in document RAM (never web storage).
+ * Wipe snapshot, undo history, inspector input/results, and WASM retry on pagehide / BFCache restore (§2.4, T51).
+ * Preserves ONLY unexpired 429 cooldown timestamps in document RAM (never web storage).
  */
 export function resetStateForPageLifecycle(
   state: CutlineState,
   wallNowMs: number,
-  route: RouteId = 'spyb',
+  intent: Intent = DEFAULT_INTENT,
 ): CutlineState {
-  const fresh = createInitialState(route);
-  const activePrimaryCooldown =
-    state.snapshot.retryAfterUntilMs !== null && wallNowMs < state.snapshot.retryAfterUntilMs
-      ? state.snapshot.retryAfterUntilMs
-      : null;
-  const activeHistoryCooldown =
-    state.historyRetryAfterUntilMs !== null && wallNowMs < state.historyRetryAfterUntilMs
-      ? state.historyRetryAfterUntilMs
+  const fresh = createInitialState(intent);
+  const activeCooldowns = pruneCooldowns(state.cooldowns, wallNowMs);
+  const activeRetry =
+    state.retryAfterUntilMs !== null && wallNowMs < state.retryAfterUntilMs
+      ? state.retryAfterUntilMs
       : null;
 
   return {
     ...fresh,
-    ...(activePrimaryCooldown !== null
+    cooldowns: activeCooldowns,
+    retryAfterUntilMs: activeRetry,
+    ...(activeRetry !== null
       ? {
           phase: 'rate_limited' as const,
           statusMessage: 'Rate limited — try again shortly',
         }
       : {}),
-    snapshot: {
-      ...fresh.snapshot,
-      retryAfterUntilMs: activePrimaryCooldown,
-    },
-    history:
-      activeHistoryCooldown !== null
-        ? createHistoryRateLimitedRecord(activeHistoryCooldown, wallNowMs)
-        : null,
-    historyRetryAfterUntilMs: activeHistoryCooldown,
   };
 }
 
-export function startNewGeneration(
-  state: CutlineState,
-  nextRoute: RouteId = state.route,
-  options?: { readonly resetWasmRetry?: boolean; readonly wallNowMs?: number },
-): CutlineState {
-  const nextGen = state.generation + 1;
-  const routeChanged = nextRoute !== state.route;
-  const wallNowMs = options?.wallNowMs ?? Date.now();
-
-  // Preserve direct user target T on same pair; clear completely when switching pairs (T06, T57)
-  const nextTarget: TargetMemoryState = routeChanged
-    ? {
-        route: nextRoute,
-        targetAtomic: null,
-        previousValidTarget: null,
-        previousValidIsSample: true,
-        isSampleTarget: true,
-        inputText: '',
-        inputStatus: 'sample',
-        inputError: null,
-        dragAnchorTarget: null,
-        dragAnchorIsSample: null,
-      }
-    : {
-        ...state.target,
-        dragAnchorTarget: null,
-        dragAnchorIsSample: null,
-      };
-
-  // Persist history 429 cooldown outside per-generation worker lifecycle without blocking main verdict (P1-2)
-  const activePrimaryCooldown =
-    state.snapshot.retryAfterUntilMs !== null && wallNowMs < state.snapshot.retryAfterUntilMs
-      ? state.snapshot.retryAfterUntilMs
-      : null;
-  const activeHistoryCooldown =
-    state.historyRetryAfterUntilMs !== null && wallNowMs < state.historyRetryAfterUntilMs
-      ? state.historyRetryAfterUntilMs
-      : null;
-
-  return {
-    ...state,
-    generation: nextGen,
-    route: nextRoute,
-    phase: 'reading_chain',
-    expiryReason: null,
-    statusMessage: 'Reading BNB Chain',
-    snapshot: {
-      generation: nextGen,
-      route: nextRoute,
-      quote: null,
-      bsc: null,
-      build: null,
-      retryAfterUntilMs: activePrimaryCooldown,
-    },
-    target: nextTarget,
-    history:
-      activeHistoryCooldown !== null
-        ? createHistoryRateLimitedRecord(activeHistoryCooldown, wallNowMs)
-        : null,
-    historyRetryAfterUntilMs: activeHistoryCooldown,
-    traceOpen: false,
-    wasmRetryUsed: options?.resetWasmRetry ? false : state.wasmRetryUsed,
-  };
+/**
+ * Strict 11-field binding check between network.worker quote and arm.worker build (§2.2, T44).
+ */
+export function bindingsMatch(
+  quote: PublicProviderQuoteSummary,
+  build: PublicBuildSummary,
+  generation: number,
+  asset: AssetId,
+  provider: ProviderId,
+): boolean {
+  const qb = quote.binding;
+  const bb = build.binding;
+  return (
+    build.checksPassed === true &&
+    build.outputM === quote.minBuyAmount &&
+    quote.provider === provider &&
+    build.provider === provider &&
+    quote.asset === asset &&
+    build.asset === asset &&
+    qb.generation === generation &&
+    bb.generation === generation &&
+    qb.chainId === 56 &&
+    bb.chainId === 56 &&
+    qb.asset === asset &&
+    bb.asset === asset &&
+    qb.provider === provider &&
+    bb.provider === provider &&
+    qb.sellAmount === quote.sellAmount &&
+    bb.sellAmount === quote.sellAmount &&
+    qb.buyAmount === quote.buyAmount &&
+    bb.buyAmount === quote.buyAmount &&
+    qb.minBuyAmount === quote.minBuyAmount &&
+    bb.minBuyAmount === quote.minBuyAmount &&
+    qb.expirySec === quote.expirySec &&
+    bb.expirySec === quote.expirySec &&
+    qb.router.toLowerCase() === quote.router.toLowerCase() &&
+    bb.router.toLowerCase() === quote.router.toLowerCase() &&
+    qb.selector.toLowerCase() === quote.selector.toLowerCase() &&
+    bb.selector.toLowerCase() === quote.selector.toLowerCase() &&
+    qb.callDigest.toLowerCase() === bb.callDigest.toLowerCase() &&
+    qb.callDigest.length === 66 &&
+    qb.bindingToken.length >= 16 &&
+    qb.bindingToken === bb.bindingToken
+  );
 }
 
-export function getQuoteRemainingMs(
-  quote: PublicQuoteSummary,
+export function getVerifiedJoinedProviders(snapshot: CompareSnapshot): ProviderId[] {
+  const out: ProviderId[] = [];
+  for (const p of ['fynd', 'bebop'] as const) {
+    const q = snapshot.quotes[p];
+    const b = snapshot.builds[p];
+    if (q && b && bindingsMatch(q, b, snapshot.generation, snapshot.asset, p)) {
+      out.push(p);
+    }
+  }
+  return out;
+}
+
+export interface ProviderTimingDetail {
+  readonly quoteRemainingMs: number;
+  readonly permit2RemainingMs: number | null;
+  readonly effectiveRemainingMs: number;
+}
+
+export type CompareTimingResult =
+  | {
+      readonly status: 'ok';
+      readonly remainingMs: number;
+      readonly perProvider: Partial<Readonly<Record<ProviderId, ProviderTimingDetail>>>;
+    }
+  | {
+      readonly status: 'refresh_required';
+      readonly remainingMs: number;
+      readonly perProvider: Partial<Readonly<Record<ProviderId, ProviderTimingDetail>>>;
+    }
+  | {
+      readonly status: 'expired';
+      readonly reason: 'quote_expired' | 'permit2_expired';
+      readonly remainingMs: 0;
+      readonly perProvider: Partial<Readonly<Record<ProviderId, ProviderTimingDetail>>>;
+    }
+  | {
+      readonly status: 'stale';
+      readonly reason: 'block_stale';
+      readonly remainingMs: 0;
+      readonly perProvider: Partial<Readonly<Record<ProviderId, ProviderTimingDetail>>>;
+    }
+  | {
+      readonly status: 'check_device_time';
+      readonly perProvider: Partial<Readonly<Record<ProviderId, ProviderTimingDetail>>>;
+    };
+
+export function getProviderQuoteRemainingMs(
+  quote: PublicProviderQuoteSummary,
   wallNowMs: number,
   monoNowMs: number,
 ): number {
@@ -320,133 +431,231 @@ export function getQuoteRemainingMs(
   return initialRemainingMs - conservativeElapsedMs;
 }
 
-export function evaluateClockAndExpiry(
-  snapshot: GenerationSnapshot,
+export function getBuildPermit2RemainingMs(
+  build: PublicBuildSummary,
+  wallNowMs: number,
+  monoNowMs: number,
+): number {
+  const wallElapsed = wallNowMs - build.builtWallMs;
+  const monoElapsed = monoNowMs - build.builtMonoMs;
+  const conservativeElapsedMs = Math.max(0, wallElapsed, monoElapsed);
+  const initialPermit2Ms = build.permit2DeadlineSec * 1000 - build.builtWallMs;
+  return initialPermit2Ms - conservativeElapsedMs;
+}
+
+/**
+ * Evaluate comparison lifetime across:
+ * 1. Device clock skew vs BSC block timestamp (>15s -> check_device_time, T50)
+ * 2. Block staleness (>=60s -> stale, T50)
+ * 3. Per-provider quote TTL (min 15s, max Bebop 120s / Fynd 360s, conservative max(0, wall, mono), T48–T50)
+ * 4. Per-provider local Permit2 deadline (Fynd's longer TTL NEVER extends local Permit2 deadline, T49)
+ * 5. Lock threshold (<=5s -> refresh_required, <=0 -> expired, T49)
+ */
+export function evaluateCompareTiming(
+  snapshot: CompareSnapshot,
   wallNowMs: number,
   monoNowMs: number,
   options?: { readonly initialDisplay?: boolean },
-):
-  | { readonly status: 'ok'; readonly remainingMs: number }
-  | { readonly status: 'check_device_time' }
-  | { readonly status: 'refresh_required'; readonly remainingMs: number }
-  | { readonly status: 'quote_expired'; readonly remainingMs: 0; readonly reason: ExpiryReason } {
+): CompareTimingResult {
+  const perProvider: Partial<Record<ProviderId, ProviderTimingDetail>> = {};
+
   let isBscStale = false;
+  let bscRemainingMs = Number.POSITIVE_INFINITY;
   if (snapshot.bsc) {
     const blockObservedWallSec = Math.floor(snapshot.bsc.observedWallMs / 1000);
     if (Math.abs(snapshot.bsc.blockTimestampSec - blockObservedWallSec) > CLOCK_DRIFT_LIMIT_SEC) {
-      return { status: 'check_device_time' };
+      return { status: 'check_device_time', perProvider };
     }
     const bscWallElapsed = wallNowMs - snapshot.bsc.observedWallMs;
     const bscMonoElapsed = monoNowMs - snapshot.bsc.observedMonoMs;
     const bscElapsedMs = Math.max(0, bscWallElapsed, bscMonoElapsed);
-    if (bscElapsedMs > BLOCK_STALENESS_LIMIT_MS) {
+    if (bscElapsedMs >= BLOCK_STALENESS_LIMIT_MS) {
       isBscStale = true;
+      bscRemainingMs = 0;
+    } else {
+      bscRemainingMs = BLOCK_STALENESS_LIMIT_MS - bscElapsedMs;
     }
   }
 
-  if (!snapshot.quote) {
+  const activeProviders: ProviderId[] = [];
+  for (const p of ['fynd', 'bebop'] as const) {
+    const q = snapshot.quotes[p];
+    if (!q) continue;
+    const b = snapshot.builds[p];
+    // Include quotes that are either awaiting build or successfully joined
+    if (b && !bindingsMatch(q, b, snapshot.generation, snapshot.asset, p)) {
+      continue;
+    }
+    activeProviders.push(p);
+
+    const initialQuoteMs = q.expirySec * 1000 - q.receivedWallMs;
+    const quoteRem = getProviderQuoteRemainingMs(q, wallNowMs, monoNowMs);
+    const permit2Rem = b ? getBuildPermit2RemainingMs(b, wallNowMs, monoNowMs) : null;
+    const eff = permit2Rem !== null ? Math.min(quoteRem, permit2Rem) : quoteRem;
+    perProvider[p] = {
+      quoteRemainingMs: quoteRem,
+      permit2RemainingMs: permit2Rem,
+      effectiveRemainingMs: eff,
+    };
+
+    const maxInitialMs = MAX_INITIAL_REMAINING_SEC[p] * 1000;
+    if (options?.initialDisplay && initialQuoteMs > maxInitialMs) {
+      return { status: 'expired', reason: 'quote_expired', remainingMs: 0, perProvider };
+    }
+  }
+
+  if (activeProviders.length === 0) {
     if (isBscStale) {
-      return { status: 'quote_expired', remainingMs: 0, reason: 'block_stale' };
+      return { status: 'stale', reason: 'block_stale', remainingMs: 0, perProvider };
     }
-    return { status: 'ok', remainingMs: 0 };
+    return { status: 'ok', remainingMs: Number.isFinite(bscRemainingMs) ? bscRemainingMs : 0, perProvider };
   }
 
-  // Use the MORE conservative of wall-clock and monotonic elapsed time so backward clock jumps never extend expiry (T31)
-  const wallElapsed = wallNowMs - snapshot.quote.receivedWallMs;
-  const monoElapsed = monoNowMs - snapshot.quote.receivedMonoMs;
-  const conservativeElapsedMs = Math.max(0, wallElapsed, monoElapsed);
+  let anyQuoteExpired = false;
+  let anyPermit2Expired = false;
+  let minEffectiveMs = bscRemainingMs;
 
-  const initialRemainingMs = snapshot.quote.expirySec * 1000 - snapshot.quote.receivedWallMs;
-  const effectiveRemainingMs = initialRemainingMs - conservativeElapsedMs;
-
-  if (effectiveRemainingMs <= 0) {
-    return { status: 'quote_expired', remainingMs: 0, reason: 'quote' };
+  for (const p of activeProviders) {
+    const t = perProvider[p]!;
+    if (t.quoteRemainingMs <= 0) {
+      anyQuoteExpired = true;
+    } else if (t.permit2RemainingMs !== null && t.permit2RemainingMs <= 0) {
+      anyPermit2Expired = true;
+    }
+    if (t.effectiveRemainingMs < minEffectiveMs) {
+      minEffectiveMs = t.effectiveRemainingMs;
+    }
   }
-  if (options?.initialDisplay && initialRemainingMs > MAX_INITIAL_REMAINING_MS) {
-    return { status: 'quote_expired', remainingMs: 0, reason: 'quote' };
+
+  if (anyQuoteExpired) {
+    return { status: 'expired', reason: 'quote_expired', remainingMs: 0, perProvider };
+  }
+  if (anyPermit2Expired) {
+    return { status: 'expired', reason: 'permit2_expired', remainingMs: 0, perProvider };
   }
   if (isBscStale) {
-    return { status: 'quote_expired', remainingMs: 0, reason: 'block_stale' };
+    return { status: 'stale', reason: 'block_stale', remainingMs: 0, perProvider };
   }
-  if (options?.initialDisplay) {
-    if (effectiveRemainingMs < INITIAL_DISPLAY_MIN_REMAINING_MS) {
-      return { status: 'refresh_required', remainingMs: effectiveRemainingMs };
-    }
-    return { status: 'ok', remainingMs: effectiveRemainingMs };
+
+  if (options?.initialDisplay && minEffectiveMs < INITIAL_DISPLAY_MIN_REMAINING_MS) {
+    return { status: 'refresh_required', remainingMs: minEffectiveMs, perProvider };
   }
-  if (effectiveRemainingMs <= REFRESH_THRESHOLD_MS) {
-    return { status: 'refresh_required', remainingMs: effectiveRemainingMs };
+  if (minEffectiveMs <= LOCK_THRESHOLD_MS) {
+    return { status: 'refresh_required', remainingMs: minEffectiveMs, perProvider };
   }
-  return { status: 'ok', remainingMs: effectiveRemainingMs };
+
+  return { status: 'ok', remainingMs: minEffectiveMs, perProvider };
 }
 
-function expiryStatusMessage(reason: ExpiryReason): string {
-  return reason === 'block_stale' ? 'Block state stale' : 'Quote expired';
+function captureLastObserved(state: CutlineState): LastObservedSummary | null {
+  const joined = getVerifiedJoinedProviders(state.snapshot);
+  const chosen = joined.includes(state.intent.preferredProvider)
+    ? state.intent.preferredProvider
+    : joined[0];
+  if (!chosen) return state.lastObserved;
+  const q = state.snapshot.quotes[chosen];
+  if (!q) return state.lastObserved;
+  return {
+    asset: state.snapshot.asset,
+    preset: state.snapshot.preset,
+    selectedProvider: chosen,
+    buyAmount: q.buyAmount,
+    minBuyAmount: q.minBuyAmount,
+    observedAtSec: q.receivedAtSec,
+    expirySec: q.expirySec,
+  };
 }
 
-function bindingsMatch(
-  quote: PublicQuoteSummary,
-  build: PublicBuildSummary,
-  generation: number,
-  route: RouteId,
-): boolean {
-  const qb = quote.binding;
-  const bb = build.binding;
-  return (
-    qb.generation === generation &&
-    bb.generation === generation &&
-    qb.chainId === 56 &&
-    bb.chainId === 56 &&
-    quote.route === route &&
-    qb.route === route &&
-    bb.route === route &&
-    qb.sellAmount === quote.sellAmount &&
-    bb.sellAmount === quote.sellAmount &&
-    qb.minBuyAmount === quote.minBuyAmount &&
-    bb.minBuyAmount === quote.minBuyAmount &&
-    qb.expirySec === quote.expirySec &&
-    bb.expirySec === quote.expirySec &&
-    qb.bindingToken.length > 0 &&
-    qb.bindingToken === bb.bindingToken
-  );
-}
-
-function tryFinalizeGeneration(
+function tryFinalizeCompare(
   state: CutlineState,
-  nextSnapshot: GenerationSnapshot,
+  nextSnapshot: CompareSnapshot,
   wallNowMs: number,
   monoNowMs: number,
 ): CutlineState {
-  const { bsc, quote, build } = nextSnapshot;
-  if (!bsc || !quote || !build) {
+  const { bsc } = nextSnapshot;
+  if (bsc && (bsc.paused || bsc.riscZeroVerifierPaused)) {
+    const reason = bsc.paused
+      ? 'ProtocolAdapter is paused on BNB Chain.'
+      : 'RISC Zero verifier is paused on BNB Chain.';
+    return {
+      ...state,
+      phase: 'paused',
+      expiryReason: null,
+      statusMessage: reason,
+      snapshot: nextSnapshot,
+    };
+  }
+
+  // Wait until BOTH read and build have settled for this generation (order-independent, T44)
+  if (!nextSnapshot.readReceived) {
     return {
       ...state,
       snapshot: nextSnapshot,
     };
   }
-  if (bsc.paused) {
+
+  const quoteCount = Object.keys(nextSnapshot.quotes).length;
+  if (quoteCount === 0) {
     return {
       ...state,
-      phase: 'adapter_paused',
-      statusMessage: 'Adapter paused',
-      snapshot: { ...nextSnapshot, build: null },
-    };
-  }
-  if (
-    !build.checksPassed ||
-    build.outputM !== quote.minBuyAmount ||
-    !bindingsMatch(quote, build, state.generation, state.route)
-  ) {
-    return {
-      ...state,
-      phase: 'output_mismatch',
-      statusMessage: 'Output mismatch',
-      snapshot: { ...nextSnapshot, build: null },
+      phase: 'unavailable',
+      expiryReason: null,
+      statusMessage: `No verified quote available for ${nextSnapshot.asset}.`,
+      snapshot: nextSnapshot,
     };
   }
 
-  // Enforce 15-second initial display policy (as well as 120s cap & H 60s staleness, §2.9)
-  const timing = evaluateClockAndExpiry(nextSnapshot, wallNowMs, monoNowMs, { initialDisplay: true });
+  if (!nextSnapshot.buildReceived) {
+    const timing = evaluateCompareTiming(nextSnapshot, wallNowMs, monoNowMs, { initialDisplay: true });
+    if (timing.status === 'check_device_time') {
+      return {
+        ...state,
+        phase: 'check_device_time',
+        expiryReason: null,
+        statusMessage: 'Check device time',
+        snapshot: nextSnapshot,
+      };
+    }
+    if (timing.status === 'expired') {
+      return {
+        ...state,
+        phase: 'expired',
+        expiryReason: timing.reason,
+        statusMessage: timing.reason === 'permit2_expired' ? 'Local preview deadline expired' : 'Quote expired',
+        snapshot: nextSnapshot,
+      };
+    }
+    if (timing.status === 'stale') {
+      return {
+        ...state,
+        phase: 'stale',
+        expiryReason: 'block_stale',
+        statusMessage: 'Block state stale',
+        snapshot: nextSnapshot,
+      };
+    }
+    return {
+      ...state,
+      phase: 'building_locally',
+      expiryReason: null,
+      statusMessage: 'Building locally in browser',
+      snapshot: nextSnapshot,
+    };
+  }
+
+  // Both read and build arrived: join strictly by all binding fields (T44)
+  const joined = getVerifiedJoinedProviders(nextSnapshot);
+  if (joined.length === 0) {
+    return {
+      ...state,
+      phase: 'local_preview_unavailable',
+      expiryReason: null,
+      statusMessage: 'Local preview unavailable',
+      snapshot: nextSnapshot,
+    };
+  }
+
+  const timing = evaluateCompareTiming(nextSnapshot, wallNowMs, monoNowMs, { initialDisplay: true });
   if (timing.status === 'check_device_time') {
     return {
       ...state,
@@ -456,13 +665,24 @@ function tryFinalizeGeneration(
       snapshot: nextSnapshot,
     };
   }
-  if (timing.status === 'quote_expired') {
+  if (timing.status === 'expired') {
     return {
       ...state,
-      phase: 'quote_expired',
+      phase: 'expired',
       expiryReason: timing.reason,
-      statusMessage: expiryStatusMessage(timing.reason),
+      statusMessage: timing.reason === 'permit2_expired' ? 'Local preview deadline expired' : 'Quote expired',
       snapshot: nextSnapshot,
+      lastObserved: captureLastObserved({ ...state, snapshot: nextSnapshot }),
+    };
+  }
+  if (timing.status === 'stale') {
+    return {
+      ...state,
+      phase: 'stale',
+      expiryReason: 'block_stale',
+      statusMessage: 'Block state stale',
+      snapshot: nextSnapshot,
+      lastObserved: captureLastObserved({ ...state, snapshot: nextSnapshot }),
     };
   }
   if (timing.status === 'refresh_required') {
@@ -470,240 +690,384 @@ function tryFinalizeGeneration(
       ...state,
       phase: 'refresh_required',
       expiryReason: null,
-      statusMessage: 'Refresh quote',
+      statusMessage: 'Refresh required',
       snapshot: nextSnapshot,
+      lastObserved: captureLastObserved({ ...state, snapshot: nextSnapshot }),
     };
   }
 
-  const scale = computeRulerScale(build.outputM);
-  let nextTarget = state.target;
-
-  // Populate initial sample target T = C + Q only when empty or still on sample target
-  if (state.target.targetAtomic === null || state.target.isSampleTarget) {
-    const sample = scale.defaultSampleTarget;
-    nextTarget = {
-      route: state.route,
-      targetAtomic: sample,
-      previousValidTarget: sample,
-      previousValidIsSample: true,
-      isSampleTarget: true,
-      inputText: formatUnitsPadded(sample, 18, scale.tickFracDigits),
-      inputStatus: 'sample',
-      inputError: null,
-      dragAnchorTarget: null,
-      dragAnchorIsSample: null,
-    };
-  }
+  const nextPhase: AppPhase = joined.length === 2 ? 'ready' : 'single_provider';
+  const activeProvider = joined.includes(state.intent.preferredProvider)
+    ? state.intent.preferredProvider
+    : joined[0]!;
+  const q = nextSnapshot.quotes[activeProvider]!;
 
   return {
     ...state,
-    phase: 'comparable',
+    phase: nextPhase,
     expiryReason: null,
     statusMessage: '',
     snapshot: nextSnapshot,
-    target: nextTarget,
+    lastObserved: {
+      asset: nextSnapshot.asset,
+      preset: nextSnapshot.preset,
+      selectedProvider: activeProvider,
+      buyAmount: q.buyAmount,
+      minBuyAmount: q.minBuyAmount,
+      observedAtSec: q.receivedAtSec,
+      expirySec: q.expirySec,
+    },
     wasmRetryUsed: false,
   };
 }
 
-export function applyBscAndQuote(
+export interface CompareReadReadyInput {
+  readonly generation: number;
+  readonly asset: AssetId;
+  readonly preset: PresetUsdt;
+  readonly bsc: PublicBscSummary;
+  readonly price: VerifiedTokenPrice | null;
+  readonly supportedProviders: readonly ProviderId[];
+  readonly providerStatuses: Readonly<Record<ProviderId, ProviderAvailabilitySummary>>;
+  readonly unknownProviders: readonly string[];
+  readonly quotes: Partial<Readonly<Record<ProviderId, PublicProviderQuoteSummary>>>;
+  readonly cooldowns?: Readonly<Record<string, number>>;
+}
+
+export function applyCompareReadReady(
   state: CutlineState,
-  generation: number,
-  bsc: PublicBscSummary,
-  quote: PublicQuoteSummary,
+  input: CompareReadReadyInput,
   wallNowMs: number,
   monoNowMs: number,
 ): CutlineState {
-  if (generation !== state.generation) {
-    return state;
+  const nextCooldowns = mergeCooldowns(state.cooldowns, input.cooldowns, wallNowMs);
+  if (input.generation !== state.generation) {
+    return { ...state, cooldowns: nextCooldowns };
   }
-  if (state.phase !== 'reading_chain' && state.phase !== 'building_browser') {
-    return state;
+  if (state.phase !== 'loading' && state.phase !== 'building_locally') {
+    return { ...state, cooldowns: nextCooldowns };
   }
-  if (quote.route !== state.route || quote.binding.generation !== generation || quote.binding.route !== state.route) {
-    return {
-      ...state,
-      phase: 'output_mismatch',
-      statusMessage: 'Output mismatch',
-      snapshot: { ...state.snapshot, bsc, quote: null, build: null },
-    };
+  if (input.asset !== state.intent.asset || input.preset !== state.intent.preset) {
+    return { ...state, cooldowns: nextCooldowns };
   }
 
-  const nextSnapshot: GenerationSnapshot = {
+  const nextSnapshot: CompareSnapshot = {
     ...state.snapshot,
-    bsc,
-    quote,
+    generation: input.generation,
+    asset: input.asset,
+    preset: input.preset,
+    bsc: input.bsc,
+    price: input.price,
+    supportedProviders: input.supportedProviders,
+    providerStatuses: input.providerStatuses,
+    unknownProviders: input.unknownProviders,
+    quotes: input.quotes,
+    readReceived: true,
   };
 
-  if (bsc.paused) {
-    return {
-      ...state,
-      phase: 'adapter_paused',
-      statusMessage: 'Adapter paused',
-      snapshot: { ...nextSnapshot, build: null },
-    };
-  }
-
-  // If build_ok arrived before read_ready within the same generation, finalize now (order-independent)
-  if (nextSnapshot.build) {
-    return tryFinalizeGeneration(state, nextSnapshot, wallNowMs, monoNowMs);
-  }
-
-  const timing = evaluateClockAndExpiry(nextSnapshot, wallNowMs, monoNowMs, { initialDisplay: true });
-  if (timing.status === 'check_device_time') {
-    return {
-      ...state,
-      phase: 'check_device_time',
-      expiryReason: null,
-      statusMessage: 'Check device time',
-      snapshot: nextSnapshot,
-    };
-  }
-  if (timing.status === 'quote_expired') {
-    return {
-      ...state,
-      phase: 'quote_expired',
-      expiryReason: timing.reason,
-      statusMessage: expiryStatusMessage(timing.reason),
-      snapshot: nextSnapshot,
-    };
-  }
-  if (timing.status === 'refresh_required') {
-    return {
-      ...state,
-      phase: 'refresh_required',
-      expiryReason: null,
-      statusMessage: 'Refresh quote',
-      snapshot: nextSnapshot,
-    };
-  }
-
-  return {
-    ...state,
-    phase: 'building_browser',
-    expiryReason: null,
-    statusMessage: 'Building in this browser',
-    snapshot: nextSnapshot,
-  };
+  return tryFinalizeCompare({ ...state, cooldowns: nextCooldowns }, nextSnapshot, wallNowMs, monoNowMs);
 }
 
-export function applyBuildSuccess(
+export type BuildProviderOutcome =
+  | { readonly ok: true; readonly summary: PublicBuildSummary }
+  | { readonly ok: false; readonly code: string; readonly detail: string };
+
+export interface BuildBatchResultInput {
+  readonly generation: number;
+  readonly results: Partial<Readonly<Record<ProviderId, BuildProviderOutcome>>>;
+}
+
+export function applyBuildBatchResult(
   state: CutlineState,
-  generation: number,
-  build: PublicBuildSummary,
+  input: BuildBatchResultInput,
   wallNowMs: number,
   monoNowMs: number,
 ): CutlineState {
-  if (generation !== state.generation) {
+  if (input.generation !== state.generation) {
     return state;
   }
-  if (state.phase !== 'reading_chain' && state.phase !== 'building_browser') {
+  if (state.phase !== 'loading' && state.phase !== 'building_locally') {
     return state;
   }
 
-  const nextSnapshot: GenerationSnapshot = {
-    ...state.snapshot,
-    build,
+  const nextBuilds: Partial<Record<ProviderId, PublicBuildSummary>> = { ...state.snapshot.builds };
+  const nextStatuses: Record<ProviderId, ProviderAvailabilitySummary> = {
+    fynd: state.snapshot.providerStatuses.fynd,
+    bebop: state.snapshot.providerStatuses.bebop,
   };
 
-  // Buffer build if read_ready hasn't arrived yet in the same generation
-  if (!nextSnapshot.quote || !nextSnapshot.bsc) {
-    return {
-      ...state,
-      snapshot: nextSnapshot,
-    };
+  for (const p of ['fynd', 'bebop'] as const) {
+    const res = input.results[p];
+    if (!res) continue;
+    if (res.ok) {
+      nextBuilds[p] = res.summary;
+    } else {
+      nextStatuses[p] = { status: 'build_failed', code: res.code, detail: res.detail };
+    }
   }
 
-  return tryFinalizeGeneration(state, nextSnapshot, wallNowMs, monoNowMs);
+  const nextSnapshot: CompareSnapshot = {
+    ...state.snapshot,
+    builds: nextBuilds,
+    providerStatuses: nextStatuses,
+    buildReceived: true,
+  };
+
+  return tryFinalizeCompare(state, nextSnapshot, wallNowMs, monoNowMs);
 }
 
-export function applyGenerationFailure(
+export function applyCompareError(
   state: CutlineState,
   generation: number,
-  phase: Exclude<AppPhase, 'reading_chain' | 'building_browser' | 'comparable'>,
+  phase: Exclude<AppPhase, 'loading' | 'building_locally' | 'ready' | 'single_provider'>,
   statusMessage: string,
-  extra?: { readonly quote?: PublicQuoteSummary | null; readonly bsc?: PublicBscSummary | null; readonly retryAfterUntilMs?: number | null },
+  extra?: {
+    readonly bsc?: PublicBscSummary;
+    readonly retryAfterSec?: number;
+    readonly cooldowns?: Readonly<Record<string, number>>;
+    readonly wallNowMs?: number;
+  },
 ): CutlineState {
+  const wallNowMs = extra?.wallNowMs ?? Date.now();
+  const nextCooldowns = mergeCooldowns(state.cooldowns, extra?.cooldowns, wallNowMs);
   if (generation !== state.generation) {
-    return state;
+    return { ...state, cooldowns: nextCooldowns };
   }
+  const retryUntil =
+    extra?.retryAfterSec !== undefined && extra.retryAfterSec > 0
+      ? wallNowMs + extra.retryAfterSec * 1000
+      : state.retryAfterUntilMs;
+
   return {
     ...state,
     phase,
-    expiryReason: phase === 'quote_expired' ? 'quote' : null,
+    expiryReason: phase === 'expired' ? 'quote_expired' : phase === 'stale' ? 'block_stale' : null,
     statusMessage,
     snapshot: {
       ...state.snapshot,
-      ...(extra?.quote !== undefined ? { quote: extra.quote } : {}),
-      ...(extra?.bsc !== undefined ? { bsc: extra.bsc } : {}),
-      ...(extra?.retryAfterUntilMs !== undefined ? { retryAfterUntilMs: extra.retryAfterUntilMs } : {}),
-      build: null,
+      ...(extra?.bsc ? { bsc: extra.bsc } : {}),
     },
+    cooldowns: nextCooldowns,
+    retryAfterUntilMs: retryUntil,
   };
 }
 
-export function applyOfflineTransition(state: CutlineState): CutlineState {
-  if (state.phase === 'offline' && state.snapshot.build === null) {
-    return state;
-  }
-  return {
-    ...state,
-    phase: 'offline',
-    expiryReason: null,
-    statusMessage: 'Offline — reconnect to refresh',
-    snapshot: {
-      ...state.snapshot,
-      build: null,
-    },
-  };
-}
-
-export function applyOnlineTransition(state: CutlineState): CutlineState {
-  if (state.phase !== 'offline') {
-    return state;
-  }
-  // Never resurrect a stale verdict on reconnect; require a fresh quote fetch (L8)
-  return {
-    ...state,
-    phase: 'refresh_required',
-    expiryReason: null,
-    statusMessage: 'Back online — refresh quote',
-    snapshot: {
-      ...state.snapshot,
-      build: null,
-    },
-  };
-}
-
-export function applyHistoryResult(
+/**
+ * Start a manual refresh for the current intent without overwriting Undo history (§4).
+ */
+export function startRefreshGeneration(
   state: CutlineState,
-  generation: number,
-  history: HistoricalExampleRecord,
   wallNowMs: number,
+  options?: { readonly resetWasmRetry?: boolean },
 ): CutlineState {
-  if (generation !== state.generation) {
-    return state;
-  }
-  let nextCooldown =
-    state.historyRetryAfterUntilMs !== null && wallNowMs < state.historyRetryAfterUntilMs
-      ? state.historyRetryAfterUntilMs
+  const nextGen = state.generation + 1;
+  const activeCooldowns = pruneCooldowns(state.cooldowns, wallNowMs);
+  const activeRetry =
+    state.retryAfterUntilMs !== null && wallNowMs < state.retryAfterUntilMs
+      ? state.retryAfterUntilMs
       : null;
 
-  if (
-    history.retryAfterSec !== undefined &&
-    Number.isSafeInteger(history.retryAfterSec) &&
-    history.retryAfterSec > 0
-  ) {
-    const candidateUntil = wallNowMs + history.retryAfterSec * 1000;
-    nextCooldown = nextCooldown !== null ? Math.max(nextCooldown, candidateUntil) : candidateUntil;
-  } else if (history.status !== 'unavailable') {
-    nextCooldown = null;
-  }
-
   return {
     ...state,
-    history,
-    historyRetryAfterUntilMs: nextCooldown,
+    generation: nextGen,
+    phase: 'loading',
+    expiryReason: null,
+    statusMessage: 'Reading BNB Chain',
+    snapshot: createEmptySnapshot(nextGen, state.intent.asset, state.intent.preset),
+    undoNotice: null,
+    cooldowns: activeCooldowns,
+    retryAfterUntilMs: activeRetry,
+    wasmRetryUsed: options?.resetWasmRetry ? false : state.wasmRetryUsed,
+  };
+}
+
+/**
+ * Switch active preview provider with ZERO network requests when both providers are built & live (T45, T49).
+ * Locks switching if remaining lifetime <= 5s, expired, stale, or offline.
+ */
+export function switchProvider(
+  state: CutlineState,
+  nextProvider: ProviderId,
+  wallNowMs: number,
+  monoNowMs: number,
+): CutlineState {
+  const ticked = applyTimingTick(state, wallNowMs, monoNowMs);
+  if (ticked.phase !== 'ready') {
+    return ticked;
+  }
+
+  const joined = getVerifiedJoinedProviders(ticked.snapshot);
+  if (!joined.includes(nextProvider)) {
+    return ticked;
+  }
+
+  const currentProvider = ticked.intent.preferredProvider;
+  if (currentProvider === nextProvider) {
+    return ticked;
+  }
+
+  const nextIntent: Intent = {
+    ...ticked.intent,
+    preferredProvider: nextProvider,
+  };
+
+  const q = ticked.snapshot.quotes[nextProvider]!;
+
+  return {
+    ...ticked,
+    intent: nextIntent,
+    baselineProvider: currentProvider,
+    undoHistory: {
+      previousIntent: ticked.intent,
+      savedSnapshot: ticked.snapshot,
+      baselineProvider: ticked.baselineProvider,
+    },
+    undoNotice: null,
+    lastObserved: {
+      asset: ticked.snapshot.asset,
+      preset: ticked.snapshot.preset,
+      selectedProvider: nextProvider,
+      buyAmount: q.buyAmount,
+      minBuyAmount: q.minBuyAmount,
+      observedAtSec: q.receivedAtSec,
+      expirySec: q.expirySec,
+    },
+  };
+}
+
+/**
+ * Change asset or preset: validates strictly BEFORE mutating state or bumping generation (T03).
+ * Saves a single-step Undo entry with the current snapshot only if live & valid (T46–T47).
+ */
+export function changeIntent(
+  state: CutlineState,
+  rawNext: unknown,
+  wallNowMs: number,
+  monoNowMs: number,
+): { readonly ok: true; readonly state: CutlineState; readonly needsFetch: boolean } | { readonly ok: false; readonly code: string; readonly detail: string } {
+  const checked = validateIntent(rawNext);
+  if (!checked.ok) {
+    return checked;
+  }
+  const nextIntent = checked.intent;
+
+  // Same asset & preset -> purely local provider switch
+  if (nextIntent.asset === state.intent.asset && nextIntent.preset === state.intent.preset) {
+    return {
+      ok: true,
+      state: switchProvider(state, nextIntent.preferredProvider, wallNowMs, monoNowMs),
+      needsFetch: false,
+    };
+  }
+
+  const timing =
+    state.phase === 'ready' || state.phase === 'single_provider'
+      ? evaluateCompareTiming(state.snapshot, wallNowMs, monoNowMs)
+      : null;
+
+  const canSaveSnapshot =
+    (state.phase === 'ready' || state.phase === 'single_provider') &&
+    timing !== null &&
+    timing.status === 'ok';
+
+  const nextGen = state.generation + 1;
+  const activeCooldowns = pruneCooldowns(state.cooldowns, wallNowMs);
+
+  return {
+    ok: true,
+    needsFetch: true,
+    state: {
+      ...state,
+      generation: nextGen,
+      intent: nextIntent,
+      phase: 'loading',
+      expiryReason: null,
+      statusMessage: 'Reading BNB Chain',
+      snapshot: createEmptySnapshot(nextGen, nextIntent.asset, nextIntent.preset),
+      baselineProvider: null,
+      undoHistory: {
+        previousIntent: state.intent,
+        savedSnapshot: canSaveSnapshot ? state.snapshot : null,
+        baselineProvider: state.baselineProvider,
+      },
+      undoNotice: null,
+      cooldowns: activeCooldowns,
+      wasmRetryUsed: false,
+    },
+  };
+}
+
+/**
+ * Single-step Undo (§4, T46–T47):
+ * - Invalidates any in-flight request by advancing generation (late responses are dropped cleanly).
+ * - Restores previous intent and snapshot immediately if snapshot is still live & valid (0 network).
+ * - If snapshot expired/stale/missing, restores ONLY the intent and requests a fresh quote ("Quotes refreshed").
+ */
+export function undoLastIntent(
+  state: CutlineState,
+  wallNowMs: number,
+  monoNowMs: number,
+): { readonly state: CutlineState; readonly needsRefresh: boolean } {
+  if (!state.undoHistory) {
+    return { state, needsRefresh: false };
+  }
+
+  const { previousIntent, savedSnapshot, baselineProvider } = state.undoHistory;
+  const nextGen = state.generation + 1;
+
+  if (savedSnapshot) {
+    const timing = evaluateCompareTiming(savedSnapshot, wallNowMs, monoNowMs);
+    const joined = getVerifiedJoinedProviders(savedSnapshot);
+    if (timing.status === 'ok' && joined.length > 0) {
+      const nextPhase: AppPhase = joined.length === 2 ? 'ready' : 'single_provider';
+      const activeProvider = joined.includes(previousIntent.preferredProvider)
+        ? previousIntent.preferredProvider
+        : joined[0]!;
+      const q = savedSnapshot.quotes[activeProvider]!;
+
+      return {
+        needsRefresh: false,
+        state: {
+          ...state,
+          generation: nextGen,
+          intent: previousIntent,
+          phase: nextPhase,
+          expiryReason: null,
+          statusMessage: '',
+          snapshot: savedSnapshot,
+          baselineProvider,
+          undoHistory: null,
+          undoNotice: null,
+          lastObserved: {
+            asset: savedSnapshot.asset,
+            preset: savedSnapshot.preset,
+            selectedProvider: activeProvider,
+            buyAmount: q.buyAmount,
+            minBuyAmount: q.minBuyAmount,
+            observedAtSec: q.receivedAtSec,
+            expirySec: q.expirySec,
+          },
+        },
+      };
+    }
+  }
+
+  // Snapshot absent or expired/stale/locked -> restore selection ONLY and require fresh quote (T47)
+  return {
+    needsRefresh: true,
+    state: {
+      ...state,
+      generation: nextGen,
+      intent: previousIntent,
+      phase: 'loading',
+      expiryReason: null,
+      statusMessage: 'Quotes refreshed',
+      snapshot: createEmptySnapshot(nextGen, previousIntent.asset, previousIntent.preset),
+      baselineProvider: null,
+      undoHistory: null,
+      undoNotice: 'Quotes refreshed',
+      wasmRetryUsed: false,
+    },
   };
 }
 
@@ -712,312 +1076,328 @@ export function applyTimingTick(
   wallNowMs: number,
   monoNowMs: number,
 ): CutlineState {
-  let nextState = state;
-  if (
-    nextState.snapshot.retryAfterUntilMs !== null &&
-    wallNowMs >= nextState.snapshot.retryAfterUntilMs
-  ) {
-    nextState = {
-      ...nextState,
-      snapshot: {
-        ...nextState.snapshot,
-        retryAfterUntilMs: null,
-      },
-    };
-  }
+  const nextCooldowns = pruneCooldowns(state.cooldowns, wallNowMs);
+  const nextRetry =
+    state.retryAfterUntilMs !== null && wallNowMs < state.retryAfterUntilMs
+      ? state.retryAfterUntilMs
+      : null;
 
-  if (
-    nextState.historyRetryAfterUntilMs !== null &&
-    wallNowMs >= nextState.historyRetryAfterUntilMs
-  ) {
-    nextState = {
-      ...nextState,
-      historyRetryAfterUntilMs: null,
-    };
-  }
+  let nextState: CutlineState =
+    nextRetry !== state.retryAfterUntilMs || Object.keys(nextCooldowns).length !== Object.keys(state.cooldowns).length
+      ? { ...state, cooldowns: nextCooldowns, retryAfterUntilMs: nextRetry }
+      : state;
 
-  const shouldEvaluateTiming =
-    nextState.phase === 'comparable' ||
+  const shouldCheck =
+    nextState.phase === 'ready' ||
+    nextState.phase === 'single_provider' ||
     nextState.phase === 'refresh_required' ||
-    nextState.phase === 'building_browser' ||
-    (nextState.phase === 'quote_expired' && nextState.expiryReason === 'block_stale');
+    nextState.phase === 'building_locally' ||
+    nextState.phase === 'stale';
 
-  if (!shouldEvaluateTiming) {
+  if (!shouldCheck) {
     return nextState;
   }
-  if (!nextState.snapshot.quote && !nextState.snapshot.bsc) {
-    return nextState;
-  }
-  const timing = evaluateClockAndExpiry(nextState.snapshot, wallNowMs, monoNowMs, {
-    initialDisplay: nextState.phase === 'building_browser',
+
+  const timing = evaluateCompareTiming(nextState.snapshot, wallNowMs, monoNowMs, {
+    initialDisplay: nextState.phase === 'building_locally',
   });
-  if (nextState.phase === 'quote_expired' && nextState.expiryReason === 'block_stale') {
-    if (timing.status === 'quote_expired' && timing.reason === 'quote') {
-      return {
-        ...nextState,
-        phase: 'quote_expired',
-        expiryReason: 'quote',
-        statusMessage: 'Quote expired',
-      };
-    }
-    return nextState;
-  }
+
   if (timing.status === 'check_device_time') {
-    return { ...nextState, phase: 'check_device_time', expiryReason: null, statusMessage: 'Check device time' };
-  }
-  if (timing.status === 'quote_expired') {
     return {
       ...nextState,
-      phase: 'quote_expired',
+      phase: 'check_device_time',
+      expiryReason: null,
+      statusMessage: 'Check device time',
+      lastObserved: captureLastObserved(nextState),
+    };
+  }
+  if (timing.status === 'expired') {
+    return {
+      ...nextState,
+      phase: 'expired',
       expiryReason: timing.reason,
-      statusMessage: expiryStatusMessage(timing.reason),
+      statusMessage: timing.reason === 'permit2_expired' ? 'Local preview deadline expired' : 'Quote expired',
+      lastObserved: captureLastObserved(nextState),
+    };
+  }
+  if (timing.status === 'stale') {
+    return {
+      ...nextState,
+      phase: 'stale',
+      expiryReason: 'block_stale',
+      statusMessage: 'Block state stale',
+      lastObserved: captureLastObserved(nextState),
     };
   }
   if (timing.status === 'refresh_required') {
-    return { ...nextState, phase: 'refresh_required', expiryReason: null, statusMessage: 'Refresh quote' };
+    return {
+      ...nextState,
+      phase: 'refresh_required',
+      expiryReason: null,
+      statusMessage: 'Refresh required',
+      lastObserved: captureLastObserved(nextState),
+    };
   }
+
   return nextState;
 }
 
-/**
- * Pure local target input edit (0 network, 0 worker calls).
- */
-export function editTargetText(state: CutlineState, rawText: string): CutlineState {
-  const parsed = parseTargetInput(rawText);
-  if (parsed.kind === 'editing') {
-    return {
-      ...state,
-      target: {
-        ...state.target,
-        inputText: rawText,
-        inputStatus: 'editing',
-        inputError: null,
-      },
-    };
-  }
-  if (parsed.kind === 'invalid') {
-    return {
-      ...state,
-      target: {
-        ...state.target,
-        inputText: rawText,
-        inputStatus: 'invalid',
-        inputError: parsed.message,
-      },
-    };
-  }
-  const changed = state.target.targetAtomic !== null && state.target.targetAtomic !== parsed.value;
-  const prev = changed ? state.target.targetAtomic : state.target.previousValidTarget;
-  const prevIsSample = changed ? state.target.isSampleTarget : state.target.previousValidIsSample;
-  return {
-    ...state,
-    target: {
-      ...state.target,
-      targetAtomic: parsed.value,
-      previousValidTarget: prev,
-      previousValidIsSample: prevIsSample,
-      isSampleTarget: false,
-      inputText: rawText,
-      inputStatus: 'valid',
-      inputError: null,
-    },
-  };
-}
-
-/**
- * Commit target text on blur/Enter: empty or trailing dot becomes explicit validation guidance.
- */
-export function commitTargetText(state: CutlineState): CutlineState {
-  if (state.target.inputStatus === 'editing') {
-    return {
-      ...state,
-      target: {
-        ...state.target,
-        inputStatus: 'invalid',
-        inputError: 'Enter a positive amount with up to 18 decimals.',
-      },
-    };
-  }
-  return state;
-}
-
-/**
- * Begin a pointer drag: capture anchor so the entire drag counts as 1 undo step (T11).
- */
-export function beginTargetDrag(state: CutlineState): CutlineState {
-  return {
-    ...state,
-    target: {
-      ...state.target,
-      dragAnchorTarget: state.target.targetAtomic,
-      dragAnchorIsSample: state.target.isSampleTarget,
-    },
-  };
-}
-
-/**
- * Update target directly from ruler drag or keyboard nudge (0 network, 0 worker calls).
- */
-export function setTargetAtomic(
-  state: CutlineState,
-  value: bigint,
-  options?: { readonly duringDrag?: boolean; readonly tickFracDigits?: number },
-): CutlineState {
-  const changedDirect =
-    !options?.duringDrag && state.target.targetAtomic !== null && state.target.targetAtomic !== value;
-  const prev = options?.duringDrag
-    ? state.target.dragAnchorTarget ?? state.target.previousValidTarget
-    : changedDirect
-      ? state.target.targetAtomic
-      : state.target.previousValidTarget;
-  const prevIsSample = options?.duringDrag
-    ? state.target.dragAnchorIsSample ?? state.target.previousValidIsSample
-    : changedDirect
-      ? state.target.isSampleTarget
-      : state.target.previousValidIsSample;
-
-  const formatted =
-    options?.tickFracDigits !== undefined
-      ? formatUnitsPadded(value, 18, options.tickFracDigits)
-      : formatUnitsExact(value, 18);
-
-  return {
-    ...state,
-    target: {
-      ...state.target,
-      targetAtomic: value,
-      previousValidTarget: prev,
-      previousValidIsSample: prevIsSample,
-      isSampleTarget: false,
-      inputText: formatted,
-      inputStatus: 'valid',
-      inputError: null,
-    },
-  };
-}
-
-export function endTargetDrag(state: CutlineState): CutlineState {
-  return {
-    ...state,
-    target: {
-      ...state.target,
-      dragAnchorTarget: null,
-      dragAnchorIsSample: null,
-    },
-  };
-}
-
-/**
- * Undo / Escape: restore previous valid target AND its sample flag atomically (0 network, 0 worker calls, P1-1).
- */
-export function undoTarget(state: CutlineState): CutlineState {
-  const outputM = state.snapshot.build?.outputM;
-
-  // If currently in an uncommitted editing or invalid text state, Escape cancels back to the active valid target first
-  if (
-    (state.target.inputStatus === 'editing' || state.target.inputStatus === 'invalid') &&
-    state.target.targetAtomic !== null
-  ) {
-    const active = state.target.targetAtomic;
-    const scale = outputM ? computeRulerScale(outputM, active) : null;
-    const formatted = scale ? formatUnitsPadded(active, 18, scale.tickFracDigits) : formatUnitsExact(active, 18);
-    return {
-      ...state,
-      target: {
-        ...state.target,
-        targetAtomic: active,
-        inputText: formatted,
-        inputStatus: state.target.isSampleTarget ? 'sample' : 'valid',
-        inputError: null,
-        dragAnchorTarget: null,
-        dragAnchorIsSample: null,
-      },
-    };
-  }
-
-  const fallback = state.target.previousValidTarget;
-  if (fallback === null) {
-    return resetTargetToSample(state);
-  }
-  const fallbackIsSample = state.target.previousValidIsSample;
-  const scale = outputM ? computeRulerScale(outputM, fallback) : null;
-  const formatted = scale ? formatUnitsPadded(fallback, 18, scale.tickFracDigits) : formatUnitsExact(fallback, 18);
-  const current = state.target.targetAtomic;
-  const currentIsSample = state.target.isSampleTarget;
-  return {
-    ...state,
-    target: {
-      ...state.target,
-      targetAtomic: fallback,
-      previousValidTarget: current ?? fallback,
-      previousValidIsSample: current !== null ? currentIsSample : fallbackIsSample,
-      isSampleTarget: fallbackIsSample,
-      inputText: formatted,
-      inputStatus: fallbackIsSample ? 'sample' : 'valid',
-      inputError: null,
-      dragAnchorTarget: null,
-      dragAnchorIsSample: null,
-    },
-  };
-}
-
-/**
- * Reset to initial sample target C + Q locally (0 network, 0 worker calls).
- */
-export function resetTargetToSample(state: CutlineState): CutlineState {
-  const outputM = state.snapshot.build?.outputM;
-  if (!outputM) {
+export function applyOfflineTransition(state: CutlineState): CutlineState {
+  if (state.phase === 'offline') {
     return state;
   }
-  const scale = computeRulerScale(outputM);
-  const sample = scale.defaultSampleTarget;
   return {
     ...state,
-    target: {
-      route: state.route,
-      targetAtomic: sample,
-      previousValidTarget: state.target.targetAtomic ?? sample,
-      previousValidIsSample: state.target.targetAtomic !== null ? state.target.isSampleTarget : true,
-      isSampleTarget: true,
-      inputText: formatUnitsPadded(sample, 18, scale.tickFracDigits),
-      inputStatus: 'sample',
-      inputError: null,
-      dragAnchorTarget: null,
-      dragAnchorIsSample: null,
+    generation: state.generation + 1,
+    phase: 'offline',
+    expiryReason: null,
+    statusMessage: 'Offline — reconnect to refresh',
+    lastObserved: captureLastObserved(state),
+  };
+}
+
+export function applyOnlineTransition(state: CutlineState): CutlineState {
+  if (state.phase !== 'offline') {
+    return state;
+  }
+  // Never resurrect past results on reconnect; require fresh Refresh quotes (§2.4, T51)
+  return {
+    ...state,
+    phase: 'refresh_required',
+    expiryReason: null,
+    statusMessage: 'Back online — refresh quotes',
+  };
+}
+
+// --- Independent Receipt Inspector Transitions (never overwrite swap comparison) ---
+
+export function setInspectorInputText(state: CutlineState, rawText: string): CutlineState {
+  return {
+    ...state,
+    inspector: {
+      ...state.inspector,
+      inputText: rawText,
+      validationError: null,
+      ...(state.inspector.phase === 'invalid' ? { phase: 'idle' as const } : {}),
     },
   };
 }
 
-export interface DerivedDecisionView {
-  readonly comparable: boolean;
-  readonly comparison: TargetComparison | null;
-  readonly scale: RulerScale | null;
+export function startInspectorCheck(state: CutlineState):
+  | { readonly shouldFetch: true; readonly state: CutlineState; readonly requestId: number; readonly txHash: Hex }
+  | { readonly shouldFetch: false; readonly state: CutlineState } {
+  const parsed = parseReceiptTxHashInput(state.inspector.inputText);
+  if (!parsed.ok) {
+    return {
+      shouldFetch: false,
+      state: {
+        ...state,
+        inspector: {
+          ...state.inspector,
+          phase: 'invalid',
+          validationError: parsed.detail,
+        },
+      },
+    };
+  }
+  const nextReqId = state.inspector.requestId + 1;
+  return {
+    shouldFetch: true,
+    requestId: nextReqId,
+    txHash: parsed.txHash,
+    state: {
+      ...state,
+      inspector: {
+        ...state.inspector,
+        requestId: nextReqId,
+        phase: 'checking',
+        validationError: null,
+      },
+    },
+  };
 }
 
-export function deriveDecisionView(state: CutlineState): DerivedDecisionView {
-  const build = state.snapshot.build;
-  if (!build) {
-    return { comparable: false, comparison: null, scale: null };
+export function applyInspectorResult(
+  state: CutlineState,
+  requestId: number,
+  record: ReceiptInspectionRecord,
+  cooldowns?: Readonly<Record<string, number>>,
+  wallNowMs: number = Date.now(),
+): CutlineState {
+  const nextCooldowns = mergeCooldowns(state.cooldowns, cooldowns, wallNowMs);
+  if (requestId !== state.inspector.requestId) {
+    return { ...state, cooldowns: nextCooldowns };
   }
-  const targetForScale =
-    state.target.inputStatus === 'valid' || state.target.inputStatus === 'sample'
-      ? state.target.targetAtomic
-      : null;
-  const scale = computeRulerScale(build.outputM, targetForScale);
+  return {
+    ...state,
+    cooldowns: nextCooldowns,
+    inspector: {
+      ...state.inspector,
+      phase: 'done',
+      record,
+      validationError: null,
+    },
+  };
+}
 
-  if (
-    state.phase !== 'comparable' ||
-    state.target.targetAtomic === null ||
-    state.target.inputStatus === 'editing' ||
-    state.target.inputStatus === 'invalid'
-  ) {
-    return { comparable: false, comparison: null, scale };
+// --- Derived View & Safe Public Copy ---
+
+export interface DerivedCompareView {
+  readonly mode: 'dual' | 'single' | 'inactive';
+  readonly activeProvider: ProviderId | null;
+  readonly otherProvider: ProviderId | null;
+  readonly activeQuote: PublicProviderQuoteSummary | null;
+  readonly activeBuild: PublicBuildSummary | null;
+  readonly otherQuote: PublicProviderQuoteSummary | null;
+  readonly otherBuild: PublicBuildSummary | null;
+  readonly comparison: RouteComparisonMetrics | null;
+  readonly baselineLine: string | null;
+  readonly unavailableReason: string | null;
+  readonly singleProviderTitle: string | null;
+  readonly wrapDisplay: string | null;
+  readonly quoteDisplay: string | null;
+  readonly wrapUsdDisplay: string | null;
+  readonly deltaWrapUsdDisplay: string | null;
+  readonly switchLocked: boolean;
+}
+
+export function deriveCompareView(
+  state: CutlineState,
+  wallNowMs: number,
+  monoNowMs: number,
+): DerivedCompareView {
+  const empty: DerivedCompareView = {
+    mode: 'inactive',
+    activeProvider: null,
+    otherProvider: null,
+    activeQuote: null,
+    activeBuild: null,
+    otherQuote: null,
+    otherBuild: null,
+    comparison: null,
+    baselineLine: null,
+    unavailableReason: null,
+    singleProviderTitle: null,
+    wrapDisplay: null,
+    quoteDisplay: null,
+    wrapUsdDisplay: null,
+    deltaWrapUsdDisplay: null,
+    switchLocked: true,
+  };
+
+  if (state.phase !== 'ready' && state.phase !== 'single_provider') {
+    return empty;
+  }
+
+  const timing = evaluateCompareTiming(state.snapshot, wallNowMs, monoNowMs);
+  if (timing.status !== 'ok') {
+    return empty;
+  }
+
+  const joined = getVerifiedJoinedProviders(state.snapshot);
+  if (joined.length === 0) {
+    return empty;
+  }
+
+  const activeProvider = joined.includes(state.intent.preferredProvider)
+    ? state.intent.preferredProvider
+    : joined[0]!;
+  const otherProvider: ProviderId = activeProvider === 'fynd' ? 'bebop' : 'fynd';
+
+  const activeQuote = state.snapshot.quotes[activeProvider]!;
+  const activeBuild = state.snapshot.builds[activeProvider]!;
+  const symbol = state.snapshot.asset;
+  const usdPrice = state.snapshot.price?.usdPrice ?? null;
+
+  const wrapDisplay = formatTokenDisplay(activeBuild.outputM, symbol);
+  const quoteDisplay = formatTokenDisplay(activeQuote.buyAmount, symbol);
+  const wrapUsdDisplay = usdPrice !== null ? formatUsdEquivalent(activeBuild.outputM, usdPrice) : null;
+
+  if (joined.length === 2) {
+    const otherQuote = state.snapshot.quotes[otherProvider]!;
+    const otherBuild = state.snapshot.builds[otherProvider]!;
+    const comparison = computeRouteComparison({
+      selectedProvider: activeProvider,
+      otherProvider,
+      selected: { buyAmount: activeQuote.buyAmount, minBuyAmount: activeBuild.outputM },
+      other: { buyAmount: otherQuote.buyAmount, minBuyAmount: otherBuild.outputM },
+      symbol,
+    });
+    const baselineLine =
+      state.baselineProvider && state.baselineProvider !== activeProvider
+        ? formatDeltaVsBaseline(
+            activeBuild.outputM,
+            state.snapshot.builds[state.baselineProvider]!.outputM,
+            state.baselineProvider,
+            symbol,
+          )
+        : null;
+    const deltaWrapUsdDisplay =
+      usdPrice !== null
+        ? formatUsdEquivalent(comparison.deltaWrap, usdPrice, { signed: true })
+        : null;
+
+    return {
+      mode: 'dual',
+      activeProvider,
+      otherProvider,
+      activeQuote,
+      activeBuild,
+      otherQuote,
+      otherBuild,
+      comparison,
+      baselineLine,
+      unavailableReason: null,
+      singleProviderTitle: null,
+      wrapDisplay,
+      quoteDisplay,
+      wrapUsdDisplay,
+      deltaWrapUsdDisplay,
+      switchLocked: false,
+    };
+  }
+
+  // Single provider mode (T08, T09, T10): distinguish config-only vs temporarily missing vs rejected
+  const otherStatus = state.snapshot.providerStatuses[otherProvider];
+  let singleProviderTitle: string;
+  let unavailableReason: string;
+  const activeName = activeProvider === 'bebop' ? 'Bebop' : 'Fynd';
+  const otherName = otherProvider === 'bebop' ? 'Bebop' : 'Fynd';
+
+  if (otherStatus.status === 'unsupported_by_config') {
+    singleProviderTitle = `${activeName} only for ${symbol}`;
+    unavailableReason = otherStatus.reason;
+  } else if (otherStatus.status === 'unavailable') {
+    singleProviderTitle = 'One quote unavailable';
+    unavailableReason = `${otherName} quote was not returned in this snapshot.`;
+  } else if (otherStatus.status === 'rejected') {
+    singleProviderTitle = `${otherName} excluded`;
+    unavailableReason = otherStatus.detail;
+  } else if (otherStatus.status === 'build_failed') {
+    singleProviderTitle = `${otherName} local preview failed`;
+    unavailableReason = otherStatus.detail;
+  } else {
+    singleProviderTitle = 'One quote unavailable';
+    unavailableReason = `${otherName} unavailable.`;
   }
 
   return {
-    comparable: true,
-    comparison: compareTarget(build.outputM, state.target.targetAtomic),
-    scale,
+    mode: 'single',
+    activeProvider,
+    otherProvider,
+    activeQuote,
+    activeBuild,
+    otherQuote: null,
+    otherBuild: null,
+    comparison: null,
+    baselineLine: null,
+    unavailableReason,
+    singleProviderTitle,
+    wrapDisplay,
+    quoteDisplay,
+    wrapUsdDisplay,
+    deltaWrapUsdDisplay: null,
+    switchLocked: true,
   };
 }
 
@@ -1030,43 +1410,46 @@ export function formatUtcTime(unixSec: number): string {
 }
 
 /**
- * Format top meta line honestly (P2-1):
- * Show "Expired HH:MM:SS UTC" ONLY when the quote's remaining time is actually <= 0.
- * For refresh_required with remainingSec > 0 or post-reconnect, show "Expires HH:MM:SS UTC"
- * (or honest reconnect label), never premature "Expired".
+ * Explicit public summary copy string (§2.2, T59):
+ * Contains ONLY sample status, observation time, pair, providers, exact atomic amounts,
+ * verification scope, and current expiry status.
+ * NEVER includes raw txData, quoteId, keys, witnesses, nullifiers, payloads, or user-pasted receipt hashes.
  */
-export function formatMetaLine(
+export function buildPublicSummaryCopyText(
   state: CutlineState,
   wallNowMs: number,
   monoNowMs: number,
 ): string {
-  const quote = state.snapshot.quote;
-  const buySymbol = state.route === 'spyb' ? 'SPYB' : 'WBNB';
+  const { snapshot, intent, phase } = state;
+  const lines: string[] = [
+    'Cutline · Unsigned Shielded Swap Preview (Sample only · Fees excluded · No wallet or broadcast)',
+    `Pair: ${intent.preset} USDT -> ${intent.asset} (BSC chainId 56)`,
+  ];
 
-  if (quote && state.phase === 'comparable') {
-    return `${quote.pairLabel} · Bebop · ${formatUtcTime(quote.receivedAtSec)} · Expires ${formatUtcTime(quote.expirySec)}`;
+  if (snapshot.bsc) {
+    lines.push(
+      `BSC block observed: ${snapshot.bsc.blockNumber} at ${formatUtcTime(snapshot.bsc.observedAtSec)}`,
+    );
   }
 
-  if (quote && (state.phase === 'quote_expired' || state.phase === 'refresh_required')) {
-    const remainingMs = getQuoteRemainingMs(quote, wallNowMs, monoNowMs);
-    if (remainingMs <= 0) {
-      return `${quote.pairLabel} · Bebop · Expired ${formatUtcTime(quote.expirySec)}`;
-    }
-    if (state.phase === 'quote_expired' && state.expiryReason === 'block_stale') {
-      const bsc = state.snapshot.bsc;
-      const staleDetail = bsc
-        ? `Block checked ${formatUtcTime(bsc.observedAtSec)} (stale)`
-        : 'Block state stale';
-      return `${quote.pairLabel} · Bebop · ${staleDetail} · Expires ${formatUtcTime(quote.expirySec)}`;
-    }
-    if (state.phase === 'refresh_required' && state.statusMessage === 'Back online — refresh quote') {
-      return `${quote.pairLabel} · Bebop · Reconnected — refresh required · Expires ${formatUtcTime(quote.expirySec)}`;
-    }
-    if (state.phase === 'refresh_required') {
-      return `${quote.pairLabel} · Bebop · ${formatUtcTime(quote.receivedAtSec)} · Expires ${formatUtcTime(quote.expirySec)}`;
-    }
-    return `${quote.pairLabel} · Bebop · Refresh required · Expires ${formatUtcTime(quote.expirySec)}`;
+  const timing = evaluateCompareTiming(snapshot, wallNowMs, monoNowMs);
+  const statusLabel =
+    phase === 'ready' || phase === 'single_provider'
+      ? timing.status === 'ok'
+        ? `Active (${Math.ceil(timing.remainingMs / 1000)}s remaining)`
+        : timing.status
+      : state.statusMessage || phase;
+  lines.push(`Status: ${statusLabel}`);
+
+  for (const p of ['fynd', 'bebop'] as const) {
+    const q = snapshot.quotes[p];
+    const b = snapshot.builds[p];
+    if (!q || !b) continue;
+    const name = p === 'bebop' ? 'Bebop' : 'Fynd';
+    lines.push(
+      `${name}: quote=${formatUnitsExact(q.buyAmount)} ${q.buySymbol} (${q.buyAmount.toString()} atomic) | wrap/min=${formatUnitsExact(b.outputM)} ${q.buySymbol} (${b.outputM.toString()} atomic) | expires=${formatUtcTime(q.expirySec)} | scope=${q.verificationScope}`,
+    );
   }
 
-  return `10 USDT → ${buySymbol} · ${state.statusMessage}`;
+  return lines.join('\n');
 }

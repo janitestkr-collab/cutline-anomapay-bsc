@@ -1,22 +1,23 @@
 /**
- * Strict read-only HTTP transport layer for Cutline (§2.7).
+ * Strict read-only HTTP transport layer for Cutline v2 (§2.2, §3).
  * - Enforces byte caps on actual decoded stream bytes (independent of Content-Length).
  * - Enforces redirect: 'manual', credentials: 'omit', referrerPolicy: 'no-referrer', cache: 'no-store'.
  * - Cancels unread or locked ReadableStream bodies on every error, abort, or oversize path.
- * - Coalesces concurrent identical requests, enforces 429 Retry-After cooldowns, and never auto-retries.
+ * - Coalesces concurrent identical requests, enforces 429 Retry-After cooldowns across worker recreation,
+ *   and never auto-retries or logs raw transaction hashes.
  */
 
 export const BYTE_LIMITS = {
   config: 256 * 1024,
   quote: 128 * 1024,
-  galileo: 32 * 1024,
   rpcBatch: 512 * 1024,
+  galileo: 32 * 1024,
+  price: 32 * 1024,
 } as const;
 
 export const UPSTREAM_TIMEOUT_MS = 4_000;
 export const GENERATION_TIMEOUT_MS = 10_000;
-
-export type TransportMode = 'direct' | 'relay';
+export const INSPECTOR_TIMEOUT_MS = 10_000;
 
 export type WireErrorCode =
   | 'redirect_blocked'
@@ -52,7 +53,7 @@ export function parseRetryAfterSeconds(headerValue: string | null, nowMs: number
 
 /**
  * Exact RFC 9110 media-type check for JSON responses:
- * rejects missing Content-Type, text/html, text/plain, and spoofed types like application/notjson (P1-8).
+ * rejects missing Content-Type, text/html, text/plain, and spoofed types like application/notjson.
  */
 export function isJsonMediaType(contentTypeHeader: string | null): boolean {
   if (!contentTypeHeader) return false;
@@ -73,7 +74,10 @@ async function cancelResponseBodySafely(response: Response): Promise<void> {
 export async function readBoundedJson(
   response: Response,
   maxBytes: number,
-): Promise<{ readonly ok: true; readonly data: unknown; readonly bytesRead: number } | { readonly ok: false; readonly code: 'body_too_large' | 'not_json' | 'aborted' }> {
+): Promise<
+  | { readonly ok: true; readonly data: unknown; readonly bytesRead: number }
+  | { readonly ok: false; readonly code: 'body_too_large' | 'not_json' | 'aborted' }
+> {
   if (!response.body) {
     const text = await response.text();
     const bytes = new TextEncoder().encode(text).byteLength;
@@ -152,9 +156,41 @@ export class ReadWireClient {
   private readonly inFlight = new Map<string, Promise<WireResult>>();
   private readonly retryBlockedUntilMs = new Map<string, number>();
 
-  constructor(fetchFn: FetchLike = globalThis.fetch.bind(globalThis), nowMs: () => number = () => Date.now()) {
+  constructor(
+    fetchFn: FetchLike = globalThis.fetch.bind(globalThis),
+    nowMs: () => number = () => Date.now(),
+    initialCooldowns?: Readonly<Record<string, number>>,
+  ) {
     this.fetchFn = fetchFn;
     this.nowMs = nowMs;
+    if (initialCooldowns) {
+      this.importCooldowns(initialCooldowns);
+    }
+  }
+
+  importCooldowns(cooldowns: Readonly<Record<string, number>>): void {
+    const now = this.nowMs();
+    for (const [key, untilMs] of Object.entries(cooldowns)) {
+      if (typeof untilMs === 'number' && Number.isFinite(untilMs) && untilMs > now) {
+        const prev = this.retryBlockedUntilMs.get(key) ?? 0;
+        if (untilMs > prev) {
+          this.retryBlockedUntilMs.set(key, untilMs);
+        }
+      }
+    }
+  }
+
+  exportCooldowns(): Record<string, number> {
+    const now = this.nowMs();
+    const out: Record<string, number> = {};
+    for (const [key, untilMs] of this.retryBlockedUntilMs.entries()) {
+      if (untilMs > now) {
+        out[key] = untilMs;
+      } else {
+        this.retryBlockedUntilMs.delete(key);
+      }
+    }
+    return out;
   }
 
   getBlockedUntilMs(rateLimitKey: string): number | null {

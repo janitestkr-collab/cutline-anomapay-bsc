@@ -1,740 +1,684 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { PINS, projectBscConfiguration, verifyQuoteResponse } from '../../src/read/registry.ts';
+import type { Hex } from 'viem';
 import {
-  applyBscAndQuote,
-  applyBuildSuccess,
-  applyTimingTick,
+  ALLOWED_ASSETS,
+  ALLOWED_PRESETS,
+  ASSET_SPECS,
+  DEFAULT_INTENT,
+  PINS,
+  buildQuoteUrl,
+  presetToSellAmount,
+  projectBscConfiguration,
+  validateIntent,
+  verifyQuoteBatchResponse,
+} from '../../src/read/registry.ts';
+import { FYND_OBSERVED_SELECTORS } from '../../src/read/abi.ts';
+import { StartCompareSchema } from '../../src/read/network.worker.ts';
+import {
+  applyBuildBatchResult,
+  applyCompareReadReady,
+  changeIntent,
   createInitialState,
-  deriveDecisionView,
-  formatMetaLine,
-  startNewGeneration,
-  type PublicBscSummary,
-  type PublicBuildSummary,
-  type PublicQuoteSummary,
+  deriveCompareView,
 } from '../../src/decision/state.ts';
 import {
-  Q1_BEBOP_AMOUNT,
-  Q1_EXPIRY_SEC,
-  Q1_FYND_BUY_AMOUNT,
-  Q1_FYND_MIN_BUY_AMOUNT,
-  Q1_RECEIVED_SEC,
-  Q2_BEBOP_AMOUNT,
-  Q2_EXPIRY_SEC,
-  Q2_RECEIVED_SEC,
+  REF_BEBOP_AMOUNT,
+  REF_BEBOP_EXPIRY_SEC,
+  REF_FYND_BUY,
+  REF_FYND_EXPIRY_SEC,
+  REF_FYND_MIN,
+  REF_RECEIVED_SEC,
   encodeSyntheticBebopSwapData,
   installOfflineWasmOnlyFetch,
-  makeSyntheticBinding,
   makeSyntheticConfigAll,
+  makeSyntheticPublicBsc,
+  makeSyntheticPublicBuild,
+  makeSyntheticPublicQuote,
   makeSyntheticQuoteResponse,
 } from '../fixtures/synthetic.ts';
 
 installOfflineWasmOnlyFetch();
 
-describe('Config projection, quote & router verification, timing & generations (T12–T32)', () => {
-  it('T12: Reordering config rows and adding unknown metadata still projects only the unique BSC row without leaking extra fields', () => {
-    const raw = makeSyntheticConfigAll({ extraneousTrackingField: 'should-not-leak' });
-    raw.configurations.reverse();
-    const res = projectBscConfiguration(raw, 'spyb');
-    assert.equal(res.ok, true);
-    assert.equal('extraneousTrackingField' in (res.config as unknown as Record<string, unknown>), false);
-    assert.equal(res.config.chainId, 56);
-    assert.equal(res.config.tokenB.symbol, 'SPYB');
+describe('Intent, Config Projection & Dual-Provider Quote Verification (T01–T23)', () => {
+  it('T01: Empty initial load defaults to 250 USDT -> SPYB, preferredProvider=fynd, with zero unverified numbers', () => {
+    const state = createInitialState();
+    assert.deepEqual(state.intent, DEFAULT_INTENT);
+    assert.equal(state.intent.preset, 250);
+    assert.equal(state.intent.asset, 'SPYB');
+    assert.equal(state.intent.preferredProvider, 'fynd');
+    assert.equal(state.phase, 'loading');
+    assert.equal(Object.keys(state.snapshot.quotes).length, 0);
+    assert.equal(Object.keys(state.snapshot.builds).length, 0);
+    assert.equal(state.snapshot.bsc, null);
+    assert.equal(state.lastObserved, null);
+    const view = deriveCompareView(state, REF_RECEIVED_SEC * 1000, 100_000);
+    assert.equal(view.mode, 'inactive');
+    assert.equal(view.wrapDisplay, null);
   });
 
-  it('T13: Duplicate BSC row, testnet=true, disabled, or CAIP mismatch stops config projection', () => {
+  it('T02: 10/50/250 × 4 assets produce 12 exact allowlisted quote URLs with exact sell_amount, addresses, and taker', () => {
+    let count = 0;
+    for (const asset of ALLOWED_ASSETS) {
+      for (const preset of ALLOWED_PRESETS) {
+        const url = new URL(buildQuoteUrl(asset, preset));
+        assert.equal(url.origin, 'https://pay.v2.prod.heliax.app');
+        assert.equal(url.pathname, '/swap/bsc/quote');
+        assert.equal(url.searchParams.get('sell_token'), PINS.usdtAddress);
+        assert.equal(url.searchParams.get('buy_token'), ASSET_SPECS[asset].address);
+        assert.equal(url.searchParams.get('sell_amount'), presetToSellAmount(preset).toString());
+        assert.equal(url.searchParams.get('taker_address'), PINS.genericCallForwarderAddress);
+        count++;
+      }
+    }
+    assert.equal(count, 12);
+  });
+
+  it('T03: Unsupported inputs and URL injections are rejected before any worker request', () => {
+    assert.equal(validateIntent({ asset: 'ETH', preset: 250, preferredProvider: 'fynd' }).ok, false);
+    assert.equal(validateIntent({ asset: 'SPYB', preset: 100, preferredProvider: 'fynd' }).ok, false);
+    assert.equal(validateIntent({ asset: 'SPYB', preset: 250, preferredProvider: '1inch' }).ok, false);
+    assert.equal(
+      validateIntent({ asset: 'https://evil.example/?x=1', preset: 250, preferredProvider: 'fynd' }).ok,
+      false,
+    );
+    assert.equal(
+      validateIntent({ asset: 'SPYB', preset: 250, preferredProvider: 'fynd', url: 'https://evil.example' }).ok,
+      false,
+    );
+
+    const state = createInitialState();
+    const res = changeIntent(state, { asset: 'SPYB', preset: 999, preferredProvider: 'fynd' }, 1000, 1000);
+    assert.equal(res.ok, false);
+
+    // Worker schema also strictly rejects injected fields / URLs
+    assert.equal(
+      StartCompareSchema.safeParse({
+        type: 'start_compare',
+        generation: 1,
+        intent: { asset: 'SPYB', preset: 250, preferredProvider: 'fynd' },
+        rpcUrl: 'https://evil.example',
+      }).success,
+      false,
+    );
+  });
+
+  it('T04: Duplicate chain 56 row, testnet=true, disabled, or bad CAIP-2 rejects configuration', () => {
     const dup = makeSyntheticConfigAll();
     dup.configurations.push({ ...dup.configurations[1]! });
-    assert.equal(projectBscConfiguration(dup, 'spyb').ok, false);
+    assert.equal(projectBscConfiguration(dup, 'SPYB').ok, false);
 
-    assert.equal(projectBscConfiguration(makeSyntheticConfigAll({ testnet: true }), 'spyb').ok, false);
-    assert.equal(projectBscConfiguration(makeSyntheticConfigAll({ enabled: false }), 'spyb').ok, false);
-    assert.equal(projectBscConfiguration(makeSyntheticConfigAll({ caip2ChainId: 'eip155:1' }), 'spyb').ok, false);
+    assert.equal(projectBscConfiguration(makeSyntheticConfigAll({ overrides: { testnet: true } }), 'SPYB').ok, false);
+    assert.equal(projectBscConfiguration(makeSyntheticConfigAll({ overrides: { enabled: false } }), 'SPYB').ok, false);
+    assert.equal(
+      projectBscConfiguration(makeSyntheticConfigAll({ overrides: { caip2ChainId: 'eip155:1' } }), 'SPYB').ok,
+      false,
+    );
   });
 
-  it('T14: One-char mutation in PA, F, or G, or swapping F and G fails pin validation', () => {
+  it('T05: 1-char mutation in PA, F, or G, or swapping F and G blocks quote requests', () => {
     assert.equal(
       projectBscConfiguration(
-        makeSyntheticConfigAll({ protocolAdapterAddress: '0x96f77c57a9fd3c3bd9fa249ded3d81335bfd053a' }),
-        'spyb',
+        makeSyntheticConfigAll({ overrides: { protocolAdapterAddress: '0x96F77C57a9fD3C3bD9fa249dEd3D81335BFD053a' } }),
+        'SPYB',
       ).ok,
       false,
     );
     assert.equal(
       projectBscConfiguration(
-        makeSyntheticConfigAll({ forwarderAddress: '0x4902fdf89caa9f5957892367fe6ef2fa65daa608' }),
-        'spyb',
-      ).ok,
-      false,
-    );
-    assert.equal(
-      projectBscConfiguration(
-        makeSyntheticConfigAll({ genericCallForwarderAddress: '0xd6809e7fee86a353986ddda268d081559b722bcd' }),
-        'spyb',
+        makeSyntheticConfigAll({ overrides: { forwarderAddress: '0x4902fdf89caa9f5957892367fe6ef2fa65daa608' } }),
+        'SPYB',
       ).ok,
       false,
     );
     assert.equal(
       projectBscConfiguration(
         makeSyntheticConfigAll({
-          forwarderAddress: PINS.genericCallForwarderAddress,
-          genericCallForwarderAddress: PINS.forwarderAddress,
+          overrides: { genericCallForwarderAddress: '0xd6809e7fee86a353986ddda268d081559b722bcd' },
         }),
-        'spyb',
-      ).ok,
-      false,
-    );
-  });
-
-  it('T15: Verifying key with 0x prefix, odd length, or non-hex is rejected before SDK', () => {
-    assert.equal(
-      projectBscConfiguration(
-        makeSyntheticConfigAll({ transferLogicVerifyingKey: `0x${PINS.transferLogicVerifyingKey}` }),
-        'spyb',
+        'SPYB',
       ).ok,
       false,
     );
     assert.equal(
       projectBscConfiguration(
-        makeSyntheticConfigAll({ transferLogicVerifyingKey: PINS.transferLogicVerifyingKey.slice(1) }),
-        'spyb',
+        makeSyntheticConfigAll({
+          overrides: {
+            forwarderAddress: PINS.genericCallForwarderAddress,
+            genericCallForwarderAddress: PINS.forwarderAddress,
+          },
+        }),
+        'SPYB',
+      ).ok,
+      false,
+    );
+  });
+
+  it('T06: Logic key mutation or fee key length/format error blocks build', () => {
+    assert.equal(
+      projectBscConfiguration(
+        makeSyntheticConfigAll({ overrides: { transferLogicVerifyingKey: `0x${PINS.transferLogicVerifyingKey}` } }),
+        'SPYB',
       ).ok,
       false,
     );
     assert.equal(
       projectBscConfiguration(
-        makeSyntheticConfigAll({ genericCallLogicVerifyingKey: 'z'.repeat(64) }),
-        'spyb',
+        makeSyntheticConfigAll({ overrides: { genericCallLogicVerifyingKey: '00'.repeat(32) } }),
+        'SPYB',
+      ).ok,
+      false,
+    );
+    assert.equal(
+      projectBscConfiguration(makeSyntheticConfigAll({ overrides: { feeAuthorityPk: 'ab'.repeat(32) } }), 'SPYB').ok,
+      false,
+    );
+    assert.equal(
+      projectBscConfiguration(
+        makeSyntheticConfigAll({ overrides: { feeNullifierKeyCommitment: 'ab'.repeat(33) } }),
+        'SPYB',
       ).ok,
       false,
     );
   });
 
-  it('T16: 32-byte fee pubkey or 33-byte nullifierKeyCommitment fails conversion', () => {
-    assert.equal(
-      projectBscConfiguration(makeSyntheticConfigAll({ feeAuthorityPk: '11'.repeat(32) }), 'spyb').ok,
-      false,
-    );
-    assert.equal(
-      projectBscConfiguration(makeSyntheticConfigAll({ feeNullifierKeyCommitment: '22'.repeat(33) }), 'spyb').ok,
-      false,
-    );
-  });
-
-  it('T17: Duplicate token address, spoofed B symbol, or decimals=6 stops projection', () => {
-    const base = makeSyntheticConfigAll();
-    const bsc = base.configurations[1]! as { tokens: Array<Record<string, unknown>> };
-    const dupAddr = structuredClone(base);
-    (dupAddr.configurations[1]! as { tokens: Array<Record<string, unknown>> }).tokens.push({ ...bsc.tokens[1]! });
-    assert.equal(projectBscConfiguration(dupAddr, 'spyb').ok, false);
-
-    const spoofSym = structuredClone(base);
-    (spoofSym.configurations[1]! as { tokens: Array<Record<string, unknown>> }).tokens[1]!['symbol'] = 'FAKE';
-    assert.equal(projectBscConfiguration(spoofSym, 'spyb').ok, false);
-
-    const badDecimals = structuredClone(base);
-    (badDecimals.configurations[1]! as { tokens: Array<Record<string, unknown>> }).tokens[1]!['decimals'] = 6;
-    assert.equal(projectBscConfiguration(badDecimals, 'spyb').ok, false);
-  });
-
-  it('T18: Missing baseFee & resourceFee maps to sample-only 0 with feesExcluded=true', () => {
-    const res = projectBscConfiguration(makeSyntheticConfigAll(), 'spyb');
-    assert.equal(res.ok, true);
-    assert.equal(res.config.baseFee, 0);
-    assert.equal(res.config.resourceFee, 0);
-    assert.equal(res.config.feesExcluded, true);
-  });
-
-  it('T19: Fynd first and Bebop second still selects unique Bebop and excludes fynd from SDK swapProviders', () => {
-    const cfg = projectBscConfiguration(makeSyntheticConfigAll(), 'spyb');
-    assert.equal(cfg.ok, true);
-    assert.deepEqual(cfg.config.tokenA.swapProviders, ['bebop']);
-    assert.deepEqual(cfg.config.tokenB.swapProviders, ['bebop']);
-
-    const quoteRaw = makeSyntheticQuoteResponse({ fyndFirst: true, includeFynd: true });
-    const q = verifyQuoteResponse(quoteRaw, 'spyb', Q1_RECEIVED_SEC);
-    assert.equal(q.ok, true);
-    assert.equal(q.quote.provider, 'bebop');
-    assert.equal(q.quote.minBuyAmount, Q1_BEBOP_AMOUNT);
-  });
-
-  it('T20: Q1 Fynd expected > T does not override Bebop; Fynd-only returns no_supported_quote', () => {
-    const both = verifyQuoteResponse(makeSyntheticQuoteResponse({ includeFynd: true }), 'spyb', Q1_RECEIVED_SEC);
-    assert.equal(both.ok, true);
-    assert.equal(both.quote.fyndReference?.buyAmount, Q1_FYND_BUY_AMOUNT);
-    assert.equal(both.quote.fyndReference?.minBuyAmount, Q1_FYND_MIN_BUY_AMOUNT);
-    // Selected quote remains Bebop, NOT Fynd
-    assert.equal(both.quote.minBuyAmount, Q1_BEBOP_AMOUNT);
-
-    const fyndOnly = makeSyntheticQuoteResponse({ includeFynd: true });
-    fyndOnly.quotes = fyndOnly.quotes.filter((x) => x.provider === 'fynd');
-    const res = verifyQuoteResponse(fyndOnly, 'spyb', Q1_RECEIVED_SEC);
-    assert.equal(res.ok, false);
-    assert.equal(res.code, 'no_supported_quote');
-  });
-
-  it('T21: Empty quotes array returns no_supported_quote; two Bebop quotes return ambiguous_quote', () => {
-    const empty = verifyQuoteResponse({ network: 'bsc', quotes: [] }, 'spyb', Q1_RECEIVED_SEC);
-    assert.equal(empty.ok, false);
-    assert.equal(empty.code, 'no_supported_quote');
-
-    const raw = makeSyntheticQuoteResponse({ includeFynd: false });
-    raw.quotes.push({ ...raw.quotes[0]!, quoteId: 'synthetic-bebop-dup' });
-    const dup = verifyQuoteResponse(raw, 'spyb', Q1_RECEIVED_SEC);
-    assert.equal(dup.ok, false);
-    assert.equal(dup.code, 'ambiguous_quote');
-  });
-
-  it('T22: Wrong network, reversed pair, or sellAmount +/-1 unit is rejected', () => {
-    assert.equal(
-      verifyQuoteResponse(makeSyntheticQuoteResponse({ network: 'ethereum' }), 'spyb', Q1_RECEIVED_SEC).ok,
-      false,
-    );
-    const reversed = makeSyntheticQuoteResponse({ includeFynd: false });
-    reversed.quotes[0]!.sellToken = PINS.spybAddress;
-    reversed.quotes[0]!.buyToken = PINS.usdtAddress;
-    assert.equal(verifyQuoteResponse(reversed, 'spyb', Q1_RECEIVED_SEC).ok, false);
-
-    assert.equal(
-      verifyQuoteResponse(
-        makeSyntheticQuoteResponse({ sellAmount: (PINS.fixedSellAmount + 1n).toString() }),
-        'spyb',
-        Q1_RECEIVED_SEC,
-      ).ok,
-      false,
-    );
-  });
-
-  it('T23: Zero minBuyAmount, minBuyAmount > buyAmount, or Bebop buyAmount != minBuyAmount is rejected', () => {
-    const zeroMin = makeSyntheticQuoteResponse({ includeFynd: false });
-    zeroMin.quotes[0]!.minBuyAmount = '0';
-    assert.equal(verifyQuoteResponse(zeroMin, 'spyb', Q1_RECEIVED_SEC).ok, false);
-
-    const minGtBuy = verifyQuoteResponse(
-      makeSyntheticQuoteResponse({ buyAmount: Q1_BEBOP_AMOUNT, minBuyAmount: Q1_BEBOP_AMOUNT + 1n }),
-      'spyb',
-      Q1_RECEIVED_SEC,
-    );
-    assert.equal(minGtBuy.ok, false);
-
-    const bebopDiff = verifyQuoteResponse(
-      makeSyntheticQuoteResponse({ buyAmount: Q1_BEBOP_AMOUNT, minBuyAmount: Q1_BEBOP_AMOUNT - 1n }),
-      'spyb',
-      Q1_RECEIVED_SEC,
-    );
-    assert.equal(bebopDiff.ok, false);
-  });
-
-  it('T24: Non-R approvalTarget/tx.to or tx.value=1 is rejected', () => {
-    const foreignAddr = '0x1111111111111111111111111111111111111111';
-    assert.equal(
-      verifyQuoteResponse(makeSyntheticQuoteResponse({ approvalTarget: foreignAddr }), 'spyb', Q1_RECEIVED_SEC).ok,
-      false,
-    );
-    assert.equal(
-      verifyQuoteResponse(makeSyntheticQuoteResponse({ txTo: foreignAddr }), 'spyb', Q1_RECEIVED_SEC).ok,
-      false,
-    );
-    assert.equal(
-      verifyQuoteResponse(makeSyntheticQuoteResponse({ txValue: '1' }), 'spyb', Q1_RECEIVED_SEC).ok,
-      false,
-    );
-  });
-
-  it('T25: Truncated calldata, unsupported selector, or trailing non-canonical padding fails router verification', () => {
-    const valid = makeSyntheticQuoteResponse({ includeFynd: false });
-    const goodHex = valid.quotes[0]!.tx.data;
-
-    assert.equal(
-      verifyQuoteResponse(makeSyntheticQuoteResponse({ txData: goodHex.slice(0, 20) as `0x${string}` }), 'spyb', Q1_RECEIVED_SEC)
-        .ok,
-      false,
-    );
-    assert.equal(
-      verifyQuoteResponse(
-        makeSyntheticQuoteResponse({ txData: (`0xdeadbeef${goodHex.slice(10)}`) as `0x${string}` }),
-        'spyb',
-        Q1_RECEIVED_SEC,
-      ).ok,
-      false,
-    );
-    // Append extra zero word so decode succeeds in lenient decoders but re-encode differs
-    assert.equal(
-      verifyQuoteResponse(
-        makeSyntheticQuoteResponse({ txData: (`${goodHex}${'00'.repeat(32)}`) as `0x${string}` }),
-        'spyb',
-        Q1_RECEIVED_SEC,
-      ).ok,
-      false,
-    );
-  });
-
-  it('T26: Router receiver or tokensOwner != G is rejected even when amounts match', () => {
-    const other = '0x2222222222222222222222222222222222222222' as const;
-    const badRecv = encodeSyntheticBebopSwapData({
-      toAmount: Q1_BEBOP_AMOUNT,
-      toToken: PINS.spybAddress,
-      expirySec: Q1_EXPIRY_SEC,
-      receiver: other,
+  it('T07: Duplicate symbol, swapped token addresses, or changed decimals fails without substituting another asset', () => {
+    const dupSym = makeSyntheticConfigAll();
+    (dupSym.configurations[1]!['tokens'] as unknown[]).push({
+      symbol: 'SPYB',
+      name: 'Fake SPYB',
+      decimals: 18,
+      address: '0x0000000000000000000000000000000000001234',
+      swapProviders: ['fynd', 'bebop'],
     });
-    assert.equal(
-      verifyQuoteResponse(makeSyntheticQuoteResponse({ txData: badRecv }), 'spyb', Q1_RECEIVED_SEC).ok,
-      false,
-    );
+    assert.equal(projectBscConfiguration(dupSym, 'SPYB').ok, false);
 
-    const badOwner = encodeSyntheticBebopSwapData({
-      toAmount: Q1_BEBOP_AMOUNT,
-      toToken: PINS.spybAddress,
-      expirySec: Q1_EXPIRY_SEC,
-      tokensOwner: other,
-    });
-    assert.equal(
-      verifyQuoteResponse(makeSyntheticQuoteResponse({ txData: badOwner }), 'spyb', Q1_RECEIVED_SEC).ok,
-      false,
-    );
+    const swapped = makeSyntheticConfigAll();
+    const tokens = swapped.configurations[1]!['tokens'] as Array<Record<string, unknown>>;
+    const spyb = tokens.find((t) => t['symbol'] === 'SPYB')!;
+    const wbnb = tokens.find((t) => t['symbol'] === 'WBNB')!;
+    const tmp = spyb['address'];
+    spyb['address'] = wbnb['address'];
+    wbnb['address'] = tmp;
+    assert.equal(projectBscConfiguration(swapped, 'SPYB').ok, false);
+
+    const badDec = makeSyntheticConfigAll();
+    const badTokens = badDec.configurations[1]!['tokens'] as Array<Record<string, unknown>>;
+    badTokens.find((t) => t['symbol'] === 'NVDAB')!['decimals'] = 6;
+    assert.equal(projectBscConfiguration(badDec, 'NVDAB').ok, false);
   });
 
-  it('T27: Single-field mutation in exactAmount, toAmount, or info expiry is caught', () => {
-    const badExact = encodeSyntheticBebopSwapData({
-      exactAmount: PINS.fixedSellAmount - 1n,
-      toAmount: Q1_BEBOP_AMOUNT,
-      toToken: PINS.spybAddress,
-      expirySec: Q1_EXPIRY_SEC,
-    });
-    assert.equal(
-      verifyQuoteResponse(makeSyntheticQuoteResponse({ txData: badExact }), 'spyb', Q1_RECEIVED_SEC).ok,
-      false,
+  it('T08: When live config lists both fynd & bebop for AAPLB, no hardcoded Fynd-only copy appears', () => {
+    const cfgRes = projectBscConfiguration(
+      makeSyntheticConfigAll({ aaplbProviders: ['fynd', 'bebop'] }),
+      'AAPLB',
     );
+    assert.equal(cfgRes.ok, true);
+    assert.deepEqual(cfgRes.config.supportedProviders, ['fynd', 'bebop']);
 
-    const badTo = encodeSyntheticBebopSwapData({
-      toAmount: Q1_BEBOP_AMOUNT - 1n,
-      toToken: PINS.spybAddress,
-      expirySec: Q1_EXPIRY_SEC,
-    });
-    assert.equal(
-      verifyQuoteResponse(makeSyntheticQuoteResponse({ txData: badTo }), 'spyb', Q1_RECEIVED_SEC).ok,
-      false,
-    );
-
-    const badExpiry = encodeSyntheticBebopSwapData({
-      toAmount: Q1_BEBOP_AMOUNT,
-      toToken: PINS.spybAddress,
-      expirySec: Q1_EXPIRY_SEC + 1,
-    });
-    assert.equal(
-      verifyQuoteResponse(makeSyntheticQuoteResponse({ txData: badExpiry }), 'spyb', Q1_RECEIVED_SEC).ok,
-      false,
-    );
+    const raw = makeSyntheticQuoteResponse({ asset: 'AAPLB', preset: 250, includeFynd: true, includeBebop: true });
+    const batch = verifyQuoteBatchResponse(raw, cfgRes.config, 250, REF_RECEIVED_SEC);
+    assert.equal(batch.ok, true);
+    assert.equal(batch.providers.fynd.status, 'verified');
+    assert.equal(batch.providers.bebop.status, 'verified');
+    assert.equal(batch.verifiedQuotes.length, 2);
   });
 
-  it('T28: Nonzero limitAmount or unsignedFlags is rejected as unsupported order format', () => {
-    const badLimit = encodeSyntheticBebopSwapData({
-      toAmount: Q1_BEBOP_AMOUNT,
-      toToken: PINS.spybAddress,
-      expirySec: Q1_EXPIRY_SEC,
-      limitAmount: 1n,
+  it('T09: AAPLB Fynd-only config with valid Fynd quote shows disabled Bebop reason and preserves Undo', () => {
+    const cfgRes = projectBscConfiguration(makeSyntheticConfigAll(), 'AAPLB');
+    assert.equal(cfgRes.ok, true);
+    assert.deepEqual(cfgRes.config.supportedProviders, ['fynd']);
+
+    const raw = makeSyntheticQuoteResponse({ asset: 'AAPLB', preset: 250, includeFynd: true, includeBebop: false });
+    const batch = verifyQuoteBatchResponse(raw, cfgRes.config, 250, REF_RECEIVED_SEC);
+    assert.equal(batch.ok, true);
+    assert.equal(batch.providers.fynd.status, 'verified');
+    assert.equal(batch.providers.bebop.status, 'unsupported_by_config');
+
+    // State transition from SPYB+Bebop -> AAPLB shows Fynd only for AAPLB + Undo
+    let st = createInitialState({ asset: 'SPYB', preset: 250, preferredProvider: 'bebop' });
+    const moved = changeIntent(st, { asset: 'AAPLB', preset: 250, preferredProvider: 'bebop' }, REF_RECEIVED_SEC * 1000, 100_000);
+    assert.equal(moved.ok, true);
+    st = moved.state;
+    const bsc = makeSyntheticPublicBsc();
+    const fyndQ = makeSyntheticPublicQuote('fynd', {
+      asset: 'AAPLB',
+      preset: 250,
+      binding: {
+        generation: st.generation,
+        chainId: 56,
+        asset: 'AAPLB',
+        provider: 'fynd',
+        sellAmount: presetToSellAmount(250),
+        buyAmount: REF_FYND_BUY,
+        minBuyAmount: REF_FYND_MIN,
+        expirySec: REF_FYND_EXPIRY_SEC,
+        router: PINS.fyndRouterAddress,
+        selector: '0x0c1a0ee7',
+        callDigest: `0x${'ab'.repeat(32)}` as Hex,
+        bindingToken: 'aaplb-binding-token-0123456789abcdef',
+      },
     });
-    assert.equal(
-      verifyQuoteResponse(makeSyntheticQuoteResponse({ txData: badLimit }), 'spyb', Q1_RECEIVED_SEC).ok,
-      false,
-    );
+    const fyndB = makeSyntheticPublicBuild(fyndQ);
 
-    const badFlags = encodeSyntheticBebopSwapData({
-      toAmount: Q1_BEBOP_AMOUNT,
-      toToken: PINS.spybAddress,
-      expirySec: Q1_EXPIRY_SEC,
-      unsignedFlags: 1n,
-    });
-    assert.equal(
-      verifyQuoteResponse(makeSyntheticQuoteResponse({ txData: badFlags }), 'spyb', Q1_RECEIVED_SEC).ok,
-      false,
-    );
-  });
-
-  it('T29: Rejects initial quote with 14s remaining, millisecond expiry, or <15s remaining at initial build display (P1-3)', () => {
-    const shortRes = verifyQuoteResponse(
-      makeSyntheticQuoteResponse({ expirySec: Q1_RECEIVED_SEC + 14 }),
-      'spyb',
-      Q1_RECEIVED_SEC,
-    );
-    assert.equal(shortRes.ok, false);
-    assert.equal(shortRes.code, 'quote_window_too_short');
-
-    const tooLongRes = verifyQuoteResponse(
-      makeSyntheticQuoteResponse({ expirySec: Q1_RECEIVED_SEC + 121 }),
-      'spyb',
-      Q1_RECEIVED_SEC,
-    );
-    assert.equal(tooLongRes.ok, false);
-    assert.equal(tooLongRes.code, 'quote_window_too_long');
-
-    const msRaw = makeSyntheticQuoteResponse({ includeFynd: false });
-    msRaw.quotes[0]!.expiry = Q1_EXPIRY_SEC * 1000;
-    const msRes = verifyQuoteResponse(msRaw, 'spyb', Q1_RECEIVED_SEC);
-    assert.equal(msRes.ok, false);
-    assert.equal(msRes.code, 'quote_expiry_invalid');
-
-    // P1-3: Q1 received at 60s remaining, H 1s earlier, build completes +46s later (only 14s left at first display) -> MUST NOT be comparable!
-    const wall0 = Q1_RECEIVED_SEC * 1000;
-    const mono0 = 50_000;
-    let st = startNewGeneration(createInitialState('spyb'), 'spyb');
-    const b = makeSyntheticBinding({ generation: st.generation, minBuyAmount: Q1_BEBOP_AMOUNT, expirySec: Q1_EXPIRY_SEC });
-    st = applyBscAndQuote(
+    st = applyCompareReadReady(
       st,
-      st.generation,
       {
-        blockNumber: 139_908_258,
-        blockHash: '0x7b164e01e31253fe660a0cf21dd4f67c9d052f79b641f6efa4470132b7378858',
-        blockTimestampSec: Q1_RECEIVED_SEC - 1,
-        commitmentCount: 11_416n,
-        latestCommitmentTreeRoot: '0x4520a790be0388cf49e9b0e1c6e7050effc3c6cbd87ebbea373683897c7bc27a',
-        paused: false,
-        codeSizes: { protocolAdapter: 100, forwarder: 100, genericCallForwarder: 3829 },
-        observedAtSec: Q1_RECEIVED_SEC,
-        observedWallMs: wall0,
-        observedMonoMs: mono0,
+        generation: st.generation,
+        asset: 'AAPLB',
+        preset: 250,
+        bsc,
+        price: null,
+        supportedProviders: ['fynd'],
+        providerStatuses: {
+          fynd: { status: 'verified' },
+          bebop: { status: 'unsupported_by_config', reason: 'Fynd only for AAPLB' },
+        },
+        unknownProviders: [],
+        quotes: { fynd: fyndQ },
       },
-      {
-        route: 'spyb',
-        pairLabel: '10 USDT → SPYB',
-        sellSymbol: 'USDT',
-        buySymbol: 'SPYB',
-        sellAmount: PINS.fixedSellAmount,
-        buyAmount: Q1_BEBOP_AMOUNT,
-        minBuyAmount: Q1_BEBOP_AMOUNT,
-        provider: 'bebop',
-        receivedAtSec: Q1_RECEIVED_SEC,
-        expirySec: Q1_EXPIRY_SEC,
-        receivedWallMs: wall0,
-        receivedMonoMs: mono0,
-        transportMode: 'direct',
-        hooksCount: 1,
-        binding: b,
-        fyndReference: null,
-      },
-      wall0,
-      mono0,
+      REF_RECEIVED_SEC * 1000,
+      100_000,
     );
-    assert.equal(st.phase, 'building_browser');
-    const slowBuild: PublicBuildSummary = {
-      outputM: Q1_BEBOP_AMOUNT,
-      consumedCount: 3,
-      createdCount: 2,
-      ownedPersistentBCount: 1,
-      callCount: 3,
-      checksPassed: true,
-      binding: b,
-      feesExcluded: true,
-      sampleOnly: true,
-      noOrderSent: true,
-      steps: [
-        { id: 'CU1', title: 'Unwrap', detail: '' },
-        { id: 'CU2', title: 'Public trade', detail: '' },
-        { id: 'CU3', title: 'Wrap', detail: '' },
-      ],
-    };
-    const stSlow = applyBuildSuccess(st, st.generation, slowBuild, wall0 + 46_000, mono0 + 46_000);
-    assert.equal(stSlow.phase, 'refresh_required');
-    assert.equal(deriveDecisionView(stSlow).comparable, false);
+    st = applyBuildBatchResult(
+      st,
+      { generation: st.generation, results: { fynd: { ok: true, summary: fyndB } } },
+      REF_RECEIVED_SEC * 1000,
+      100_000,
+    );
 
-    // At +45s (exactly 15s remaining): allowed to become comparable
-    const stOk = applyBuildSuccess(st, st.generation, slowBuild, wall0 + 45_000, mono0 + 45_000);
-    assert.equal(stOk.phase, 'comparable');
-    assert.equal(deriveDecisionView(stOk).comparable, true);
+    assert.equal(st.phase, 'single_provider');
+    assert.notEqual(st.undoHistory, null);
+    assert.equal(st.undoHistory!.previousIntent.asset, 'SPYB');
+    assert.equal(st.undoHistory!.previousIntent.preferredProvider, 'bebop');
+
+    const view = deriveCompareView(st, REF_RECEIVED_SEC * 1000, 100_000);
+    assert.equal(view.mode, 'single');
+    assert.equal(view.singleProviderTitle, 'Fynd only for AAPLB');
+    assert.equal(view.switchLocked, true);
+    assert.equal(view.comparison, null);
   });
 
-  it('T30: Remaining 6s -> 5s -> 0s transitions comparable -> refresh_required -> quote_expired', () => {
-    const wall0 = Q1_RECEIVED_SEC * 1000;
-    const mono0 = 10_000;
-    const bsc: PublicBscSummary = {
-      blockNumber: 139_908_258,
-      blockHash: '0x7b164e01e31253fe660a0cf21dd4f67c9d052f79b641f6efa4470132b7378858',
-      blockTimestampSec: Q1_RECEIVED_SEC - 1,
-      commitmentCount: 11_416n,
-      latestCommitmentTreeRoot: '0x4520a790be0388cf49e9b0e1c6e7050effc3c6cbd87ebbea373683897c7bc27a',
-      paused: false,
-      codeSizes: { protocolAdapter: 100, forwarder: 100, genericCallForwarder: 3829 },
-      observedAtSec: Q1_RECEIVED_SEC,
-      observedWallMs: wall0,
-      observedMonoMs: mono0,
-    };
-    const quote: PublicQuoteSummary = {
-      route: 'spyb',
-      pairLabel: '10 USDT → SPYB',
-      sellSymbol: 'USDT',
-      buySymbol: 'SPYB',
-      sellAmount: PINS.fixedSellAmount,
-      buyAmount: Q1_BEBOP_AMOUNT,
-      minBuyAmount: Q1_BEBOP_AMOUNT,
-      provider: 'bebop',
-      receivedAtSec: Q1_RECEIVED_SEC,
-      expirySec: Q1_EXPIRY_SEC, // +60s
-      receivedWallMs: wall0,
-      receivedMonoMs: mono0,
-      transportMode: 'direct',
-      hooksCount: 1,
-      binding: makeSyntheticBinding({ generation: 1, minBuyAmount: Q1_BEBOP_AMOUNT, expirySec: Q1_EXPIRY_SEC }),
-      fyndReference: null,
-    };
-    const build: PublicBuildSummary = {
-      outputM: Q1_BEBOP_AMOUNT,
-      consumedCount: 3,
-      createdCount: 2,
-      ownedPersistentBCount: 1,
-      callCount: 3,
-      checksPassed: true,
-      binding: makeSyntheticBinding({ generation: 1, minBuyAmount: Q1_BEBOP_AMOUNT, expirySec: Q1_EXPIRY_SEC }),
-      feesExcluded: true,
-      sampleOnly: true,
-      noOrderSent: true,
-      steps: [
-        { id: 'CU1', title: 'Unwrap', detail: '' },
-        { id: 'CU2', title: 'Public trade', detail: '' },
-        { id: 'CU3', title: 'Wrap', detail: '' },
-      ],
-    };
+  it('T10: When config supports both providers but one is missing from response, marks "One quote unavailable" distinct from single-provider support', () => {
+    const cfgRes = projectBscConfiguration(makeSyntheticConfigAll(), 'SPYB');
+    assert.equal(cfgRes.ok, true);
 
-    let st = startNewGeneration(createInitialState('spyb'), 'spyb');
-    st = applyBscAndQuote(st, st.generation, bsc, quote, wall0, mono0);
-    st = applyBuildSuccess(st, st.generation, build, wall0, mono0);
-
-    // At +54s (6s remaining): still comparable
-    st = applyTimingTick(st, wall0 + 54_000, mono0 + 54_000);
-    assert.equal(st.phase, 'comparable');
-
-    // At +55s (5s remaining): refresh_required — meta line shows Expires, NOT Expired (P2-1)
-    st = applyTimingTick(st, wall0 + 55_000, mono0 + 55_000);
-    assert.equal(st.phase, 'refresh_required');
-    const metaAt55 = formatMetaLine(st, wall0 + 55_000, mono0 + 55_000);
-    assert.ok(metaAt55.includes('Expires '), metaAt55);
-    assert.equal(metaAt55.includes('Expired'), false, metaAt55);
-
-    // At +60s (0s remaining): quote_expired — meta line now shows Expired
-    st = applyTimingTick(st, wall0 + 60_000, mono0 + 60_000);
-    assert.equal(st.phase, 'quote_expired');
-    const metaAt60 = formatMetaLine(st, wall0 + 60_000, mono0 + 60_000);
-    assert.ok(metaAt60.includes('Expired '), metaAt60);
+    const raw = makeSyntheticQuoteResponse({ asset: 'SPYB', preset: 250, includeFynd: true, includeBebop: false });
+    const batch = verifyQuoteBatchResponse(raw, cfgRes.config, 250, REF_RECEIVED_SEC);
+    assert.equal(batch.ok, true);
+    assert.equal(batch.providers.fynd.status, 'verified');
+    assert.equal(batch.providers.bebop.status, 'unavailable');
+    if (batch.providers.bebop.status === 'unavailable') {
+      assert.equal(batch.providers.bebop.detail, 'One quote unavailable');
+    }
   });
 
-  it('T31: Backward wall-clock jump does not resurrect expiry; >15s block drift holds as check_device_time; >60s H staleness expires', () => {
-    const wall0 = Q1_RECEIVED_SEC * 1000;
-    const mono0 = 5_000;
-    const bscOk: PublicBscSummary = {
-      blockNumber: 139_908_258,
-      blockHash: '0x7b164e01e31253fe660a0cf21dd4f67c9d052f79b641f6efa4470132b7378858',
-      blockTimestampSec: Q1_RECEIVED_SEC - 1,
-      commitmentCount: 11_416n,
-      latestCommitmentTreeRoot: '0x4520a790be0388cf49e9b0e1c6e7050effc3c6cbd87ebbea373683897c7bc27a',
-      paused: false,
-      codeSizes: { protocolAdapter: 100, forwarder: 100, genericCallForwarder: 3829 },
-      observedAtSec: Q1_RECEIVED_SEC,
-      observedWallMs: wall0,
-      observedMonoMs: mono0,
-    };
-    const quote: PublicQuoteSummary = {
-      route: 'spyb',
-      pairLabel: '10 USDT → SPYB',
-      sellSymbol: 'USDT',
-      buySymbol: 'SPYB',
-      sellAmount: PINS.fixedSellAmount,
-      buyAmount: Q1_BEBOP_AMOUNT,
-      minBuyAmount: Q1_BEBOP_AMOUNT,
-      provider: 'bebop',
-      receivedAtSec: Q1_RECEIVED_SEC,
-      expirySec: Q1_EXPIRY_SEC,
-      receivedWallMs: wall0,
-      receivedMonoMs: mono0,
-      transportMode: 'direct',
-      hooksCount: 1,
-      binding: makeSyntheticBinding({ generation: 1, minBuyAmount: Q1_BEBOP_AMOUNT, expirySec: Q1_EXPIRY_SEC }),
-      fyndReference: null,
-    };
-    const build: PublicBuildSummary = {
-      outputM: Q1_BEBOP_AMOUNT,
-      consumedCount: 3,
-      createdCount: 2,
-      ownedPersistentBCount: 1,
-      callCount: 3,
-      checksPassed: true,
-      binding: makeSyntheticBinding({ generation: 1, minBuyAmount: Q1_BEBOP_AMOUNT, expirySec: Q1_EXPIRY_SEC }),
-      feesExcluded: true,
-      sampleOnly: true,
-      noOrderSent: true,
-      steps: [
-        { id: 'CU1', title: 'Unwrap', detail: '' },
-        { id: 'CU2', title: 'Public trade', detail: '' },
-        { id: 'CU3', title: 'Wrap', detail: '' },
+  it('T11: Duplicate provider entry is rejected as ambiguous and unknown providers are isolated and unselectable', () => {
+    const cfgRes = projectBscConfiguration(makeSyntheticConfigAll(), 'SPYB');
+    assert.equal(cfgRes.ok, true);
+
+    const dupBebop = makeSyntheticQuoteResponse({ includeFynd: true, includeBebop: true });
+    const bebopCopy = { ...(dupBebop.quotes[1] as Record<string, unknown>) };
+    const raw = makeSyntheticQuoteResponse({
+      includeFynd: true,
+      includeBebop: true,
+      extraQuotes: [
+        bebopCopy,
+        {
+          provider: 'mystery-dex',
+          quoteId: 'x',
+          expiry: REF_BEBOP_EXPIRY_SEC,
+          sellToken: PINS.usdtAddress,
+          buyToken: PINS.spybAddress,
+          sellAmount: presetToSellAmount(250).toString(),
+          buyAmount: REF_BEBOP_AMOUNT.toString(),
+          minBuyAmount: REF_BEBOP_AMOUNT.toString(),
+        },
       ],
-    };
-
-    let st = startNewGeneration(createInitialState('spyb'), 'spyb');
-    st = applyBscAndQuote(st, st.generation, bscOk, quote, wall0, mono0);
-    st = applyBuildSuccess(st, st.generation, build, wall0, mono0);
-
-    // User rolls wall clock backward by 30 seconds, while monotonic clock advanced 61s (tab suspended/resumed)
-    st = applyTimingTick(st, wall0 - 30_000, mono0 + 61_000);
-    assert.equal(st.phase, 'quote_expired');
-
-    // Separate check: block timestamp drifted > 15s from local UTC
-    const bscDrift: PublicBscSummary = { ...bscOk, blockTimestampSec: Q1_RECEIVED_SEC - 16 };
-    let stDrift = startNewGeneration(createInitialState('spyb'), 'spyb');
-    stDrift = applyBscAndQuote(stDrift, stDrift.generation, bscDrift, quote, wall0, mono0);
-    assert.equal(stDrift.phase, 'check_device_time');
-
-    // Separate check: H > 60s old expires even if quote expiry is 90s away (P1-3)
-    const longQuote: PublicQuoteSummary = {
-      ...quote,
-      expirySec: Q1_RECEIVED_SEC + 90,
-      binding: makeSyntheticBinding({ generation: 1, minBuyAmount: Q1_BEBOP_AMOUNT, expirySec: Q1_RECEIVED_SEC + 90 }),
-    };
-    const longBuild: PublicBuildSummary = {
-      ...build,
-      binding: longQuote.binding,
-    };
-    let stHStale = startNewGeneration(createInitialState('spyb'), 'spyb');
-    stHStale = applyBscAndQuote(stHStale, stHStale.generation, bscOk, longQuote, wall0, mono0);
-    stHStale = applyBuildSuccess(stHStale, stHStale.generation, longBuild, wall0, mono0);
-    assert.equal(stHStale.phase, 'comparable');
-    stHStale = applyTimingTick(stHStale, wall0 + 61_000, mono0 + 61_000);
-    assert.equal(stHStale.phase, 'quote_expired');
-    assert.equal(stHStale.expiryReason, 'block_stale');
-    assert.equal(stHStale.statusMessage, 'Block state stale');
-    stHStale = applyTimingTick(stHStale, wall0 + 91_000, mono0 + 91_000);
-    assert.equal(stHStale.phase, 'quote_expired');
-    assert.equal(stHStale.expiryReason, 'quote');
-    assert.equal(stHStale.statusMessage, 'Quote expired');
-  });
-
-  it('T32: Late cross-generation Q1 discarded; same-generation out-of-order build_ok before read_ready converges; mismatched route/binding rejected (P1-2)', () => {
-    const wall1 = Q1_RECEIVED_SEC * 1000;
-    const wall2 = Q2_RECEIVED_SEC * 1000;
-    let st = startNewGeneration(createInitialState('spyb'), 'spyb'); // gen 1
-    const gen1 = st.generation;
-    st = startNewGeneration(st, 'spyb'); // gen 2
-    const gen2 = st.generation;
-
-    const bsc2: PublicBscSummary = {
-      blockNumber: 139_908_300,
-      blockHash: '0x7b164e01e31253fe660a0cf21dd4f67c9d052f79b641f6efa4470132b7378858',
-      blockTimestampSec: Q2_RECEIVED_SEC - 1,
-      commitmentCount: 11_417n,
-      latestCommitmentTreeRoot: '0x4520a790be0388cf49e9b0e1c6e7050effc3c6cbd87ebbea373683897c7bc27a',
-      paused: false,
-      codeSizes: { protocolAdapter: 100, forwarder: 100, genericCallForwarder: 3829 },
-      observedAtSec: Q2_RECEIVED_SEC,
-      observedWallMs: wall2,
-      observedMonoMs: 2000,
-    };
-    const binding2 = makeSyntheticBinding({
-      generation: gen2,
-      route: 'spyb',
-      minBuyAmount: Q2_BEBOP_AMOUNT,
-      expirySec: Q2_EXPIRY_SEC,
-      bindingToken: 'gen2-unique-token-0000111122223333',
     });
-    const quote2: PublicQuoteSummary = {
-      route: 'spyb',
-      pairLabel: '10 USDT → SPYB',
-      sellSymbol: 'USDT',
-      buySymbol: 'SPYB',
-      sellAmount: PINS.fixedSellAmount,
-      buyAmount: Q2_BEBOP_AMOUNT,
-      minBuyAmount: Q2_BEBOP_AMOUNT,
-      provider: 'bebop',
-      receivedAtSec: Q2_RECEIVED_SEC,
-      expirySec: Q2_EXPIRY_SEC,
-      receivedWallMs: wall2,
-      receivedMonoMs: 2000,
-      transportMode: 'direct',
-      hooksCount: 1,
-      binding: binding2,
-      fyndReference: null,
-    };
-    const build2: PublicBuildSummary = {
-      outputM: Q2_BEBOP_AMOUNT,
-      consumedCount: 3,
-      createdCount: 2,
-      ownedPersistentBCount: 1,
-      callCount: 3,
-      checksPassed: true,
-      binding: binding2,
-      feesExcluded: true,
-      sampleOnly: true,
-      noOrderSent: true,
-      steps: [
-        { id: 'CU1', title: 'Unwrap', detail: '' },
-        { id: 'CU2', title: 'Public trade', detail: '' },
-        { id: 'CU3', title: 'Wrap', detail: '' },
-      ],
-    };
 
-    st = applyBscAndQuote(st, gen2, bsc2, quote2, wall2, 2000);
-    st = applyBuildSuccess(st, gen2, build2, wall2, 2000);
-    assert.equal(st.phase, 'comparable');
+    const batch = verifyQuoteBatchResponse(raw, cfgRes.config, 250, REF_RECEIVED_SEC);
+    assert.equal(batch.ok, true);
+    assert.equal(batch.providers.bebop.status, 'rejected');
+    if (batch.providers.bebop.status === 'rejected') {
+      assert.equal(batch.providers.bebop.code, 'ambiguous_quote');
+    }
+    assert.equal(batch.providers.fynd.status, 'verified');
+    assert.deepEqual(batch.unknownProviders, ['mystery-dex']);
+    assert.equal(batch.verifiedQuotes.length, 1);
+  });
 
-    // 1. Late gen1 build arrives with Q1_BEBOP_AMOUNT -> MUST be ignored!
-    const build1Late: PublicBuildSummary = {
-      ...build2,
-      outputM: Q1_BEBOP_AMOUNT,
-      binding: makeSyntheticBinding({ generation: gen1, minBuyAmount: Q1_BEBOP_AMOUNT }),
-    };
-    const afterLate = applyBuildSuccess(st, gen1, build1Late, wall1, 1000);
-    assert.equal(afterLate.snapshot.build?.outputM, Q2_BEBOP_AMOUNT);
-    assert.equal(afterLate.generation, gen2);
+  it('T12: Wrong network, mismatched pair, or wrong sellAmount cannot be accepted', () => {
+    const cfgRes = projectBscConfiguration(makeSyntheticConfigAll(), 'SPYB');
+    assert.equal(cfgRes.ok, true);
 
-    // 2. P1-2: Same-generation build_ok arrives BEFORE read_ready -> MUST converge to comparable!
-    let stOutOfOrder = startNewGeneration(createInitialState('spyb'), 'spyb'); // gen 1
-    const bindingOoo = makeSyntheticBinding({
-      generation: stOutOfOrder.generation,
-      route: 'spyb',
-      minBuyAmount: Q2_BEBOP_AMOUNT,
-      expirySec: Q2_EXPIRY_SEC,
-      bindingToken: 'ooo-token-abcdef0123456789abcdef',
+    const badNet = verifyQuoteBatchResponse(
+      makeSyntheticQuoteResponse({ network: 'ethereum' }),
+      cfgRes.config,
+      250,
+      REF_RECEIVED_SEC,
+    );
+    assert.equal(badNet.ok, false);
+
+    const badSell = verifyQuoteBatchResponse(
+      makeSyntheticQuoteResponse({ sellAmountOverride: presetToSellAmount(50).toString() }),
+      cfgRes.config,
+      250,
+      REF_RECEIVED_SEC,
+    );
+    assert.equal(badSell.ok, true);
+    assert.equal(badSell.verifiedQuotes.length, 0);
+
+    const badPair = makeSyntheticQuoteResponse({ asset: 'WBNB', preset: 250 });
+    const resPair = verifyQuoteBatchResponse(badPair, cfgRes.config, 250, REF_RECEIVED_SEC);
+    assert.equal(resPair.ok, true);
+    assert.equal(resPair.verifiedQuotes.length, 0);
+  });
+
+  it('T13: 0, negative, scientific notation, >u128, and minBuyAmount > buyAmount fail integer validation', () => {
+    const cfgRes = projectBscConfiguration(makeSyntheticConfigAll(), 'SPYB');
+    assert.equal(cfgRes.ok, true);
+
+    const badAmounts = ['0', '-5', '1e18', (1n << 128n).toString(), '0123'];
+    for (const bad of badAmounts) {
+      const raw = makeSyntheticQuoteResponse({ includeBebop: false, includeFynd: true });
+      (raw.quotes[0] as Record<string, unknown>)['buyAmount'] = bad;
+      const res = verifyQuoteBatchResponse(raw, cfgRes.config, 250, REF_RECEIVED_SEC);
+      assert.equal(res.ok, true);
+      assert.equal(res.providers.fynd.status, 'rejected', `Expected rejection for buyAmount=${bad}`);
+    }
+
+    const minGtBuy = verifyQuoteBatchResponse(
+      makeSyntheticQuoteResponse({
+        includeBebop: false,
+        includeFynd: true,
+        fyndBuy: 100n,
+        fyndMin: 101n,
+      }),
+      cfgRes.config,
+      250,
+      REF_RECEIVED_SEC,
+    );
+    assert.equal(minGtBuy.ok, true);
+    assert.equal(minGtBuy.providers.fynd.status, 'rejected');
+  });
+
+  it('T14: Empty quoteId or non-second expiry (ms, float, negative) rejects provider', () => {
+    const cfgRes = projectBscConfiguration(makeSyntheticConfigAll(), 'SPYB');
+    assert.equal(cfgRes.ok, true);
+
+    const emptyId = verifyQuoteBatchResponse(
+      makeSyntheticQuoteResponse({ fyndQuoteId: '   ', includeBebop: false }),
+      cfgRes.config,
+      250,
+      REF_RECEIVED_SEC,
+    );
+    assert.equal(emptyId.ok, true);
+    assert.equal(emptyId.providers.fynd.status, 'rejected');
+
+    const msExpiry = verifyQuoteBatchResponse(
+      makeSyntheticQuoteResponse({ fyndExpirySec: REF_FYND_EXPIRY_SEC * 1000, includeBebop: false }),
+      cfgRes.config,
+      250,
+      REF_RECEIVED_SEC,
+    );
+    assert.equal(msExpiry.ok, true);
+    assert.equal(msExpiry.providers.fynd.status, 'rejected');
+
+    const floatExpiry = verifyQuoteBatchResponse(
+      makeSyntheticQuoteResponse({ fyndExpirySec: REF_FYND_EXPIRY_SEC + 0.5, includeBebop: false }),
+      cfgRes.config,
+      250,
+      REF_RECEIVED_SEC,
+    );
+    assert.equal(floatExpiry.ok, true);
+    assert.equal(floatExpiry.providers.fynd.status, 'rejected');
+  });
+
+  it('T15: tx.value "0" and "0x0" pass; "1" or "0x1" fail', () => {
+    const cfgRes = projectBscConfiguration(makeSyntheticConfigAll(), 'SPYB');
+    assert.equal(cfgRes.ok, true);
+
+    for (const okVal of ['0', '0x0']) {
+      const res = verifyQuoteBatchResponse(
+        makeSyntheticQuoteResponse({ bebopTxValue: okVal, fyndTxValue: okVal }),
+        cfgRes.config,
+        250,
+        REF_RECEIVED_SEC,
+      );
+      assert.equal(res.ok, true);
+      assert.equal(res.verifiedQuotes.length, 2, `Expected pass for tx.value=${okVal}`);
+    }
+
+    for (const badVal of ['1', '0x1', '0x00']) {
+      const res = verifyQuoteBatchResponse(
+        makeSyntheticQuoteResponse({ bebopTxValue: badVal, fyndTxValue: badVal }),
+        cfgRes.config,
+        250,
+        REF_RECEIVED_SEC,
+      );
+      assert.equal(res.ok, true);
+      assert.equal(res.verifiedQuotes.length, 0, `Expected fail for tx.value=${badVal}`);
+    }
+  });
+
+  it('T16: Bebop baseline order with 1 hook re-encodes byte-identically and surfaces only hook count', () => {
+    const cfgRes = projectBscConfiguration(makeSyntheticConfigAll(), 'SPYB');
+    assert.equal(cfgRes.ok, true);
+
+    const res = verifyQuoteBatchResponse(
+      makeSyntheticQuoteResponse({ includeFynd: false, includeBebop: true, bebopHooksCount: 1 }),
+      cfgRes.config,
+      250,
+      REF_RECEIVED_SEC,
+    );
+    assert.equal(res.ok, true);
+    assert.equal(res.providers.bebop.status, 'verified');
+    if (res.providers.bebop.status === 'verified' && res.providers.bebop.quote.provider === 'bebop') {
+      assert.equal(res.providers.bebop.quote.hooksCount, 1);
+      assert.equal(res.providers.bebop.quote.verificationScope, 'Bebop order fields checked');
+    }
+  });
+
+  it('T17: Mutated Bebop selector, trailing bytes, or truncated length fails ABI verification', () => {
+    const cfgRes = projectBscConfiguration(makeSyntheticConfigAll(), 'SPYB');
+    assert.equal(cfgRes.ok, true);
+    const valid = encodeSyntheticBebopSwapData({
+      toAmount: REF_BEBOP_AMOUNT,
+      toToken: PINS.spybAddress,
+      expirySec: REF_BEBOP_EXPIRY_SEC,
     });
-    stOutOfOrder = applyBuildSuccess(
-      stOutOfOrder,
-      stOutOfOrder.generation,
-      { ...build2, binding: bindingOoo },
-      wall2,
-      2000,
-    );
-    assert.equal(stOutOfOrder.phase, 'reading_chain');
-    stOutOfOrder = applyBscAndQuote(
-      stOutOfOrder,
-      stOutOfOrder.generation,
-      bsc2,
-      { ...quote2, binding: bindingOoo },
-      wall2,
-      2000,
-    );
-    assert.equal(stOutOfOrder.phase, 'comparable');
-    assert.equal(deriveDecisionView(stOutOfOrder).comparable, true);
 
-    // 3. P1-2: Same-generation route mismatch (wbnb quote with spyb build of equal outputM) -> MUST fail as output_mismatch!
-    let stMismatch = startNewGeneration(createInitialState('wbnb'), 'wbnb');
-    const wbnbQuote: PublicQuoteSummary = {
-      ...quote2,
-      route: 'wbnb',
-      pairLabel: '10 USDT → WBNB',
-      buySymbol: 'WBNB',
-      binding: { ...bindingOoo, generation: stMismatch.generation, route: 'wbnb' },
-    };
-    const spybBuildSameAmount: PublicBuildSummary = {
-      ...build2,
-      binding: { ...bindingOoo, generation: stMismatch.generation, route: 'spyb' },
-    };
-    stMismatch = applyBscAndQuote(stMismatch, stMismatch.generation, bsc2, wbnbQuote, wall2, 2000);
-    stMismatch = applyBuildSuccess(stMismatch, stMismatch.generation, spybBuildSameAmount, wall2, 2000);
-    assert.equal(stMismatch.phase, 'output_mismatch');
-    assert.equal(deriveDecisionView(stMismatch).comparable, false);
+    const badSel = (`0x11223344${valid.slice(10)}`) as Hex;
+    const trailing = (`${valid}deadbeef`) as Hex;
+    const truncated = valid.slice(0, valid.length - 4) as Hex;
 
-    // 4. P1-2: Same-generation mismatched bindingToken -> MUST fail as output_mismatch!
-    let stBadToken = startNewGeneration(createInitialState('spyb'), 'spyb');
-    const qTok = { ...quote2, binding: { ...bindingOoo, generation: stBadToken.generation, bindingToken: 'token-a-1111111111111111' } };
-    const bTok = { ...build2, binding: { ...bindingOoo, generation: stBadToken.generation, bindingToken: 'token-b-2222222222222222' } };
-    stBadToken = applyBscAndQuote(stBadToken, stBadToken.generation, bsc2, qTok, wall2, 2000);
-    stBadToken = applyBuildSuccess(stBadToken, stBadToken.generation, bTok, wall2, 2000);
-    assert.equal(stBadToken.phase, 'output_mismatch');
-    assert.equal(deriveDecisionView(stBadToken).comparable, false);
+    for (const badData of [badSel, trailing, truncated]) {
+      const res = verifyQuoteBatchResponse(
+        makeSyntheticQuoteResponse({ includeFynd: false, includeBebop: true, bebopTxData: badData }),
+        cfgRes.config,
+        250,
+        REF_RECEIVED_SEC,
+      );
+      assert.equal(res.ok, true);
+      assert.equal(res.providers.bebop.status, 'rejected');
+    }
+  });
+
+  it('T18: Bebop exactAmount, fromAmount, toAmount mismatch, or buyAmount !== minBuyAmount is rejected', () => {
+    const cfgRes = projectBscConfiguration(makeSyntheticConfigAll(), 'SPYB');
+    assert.equal(cfgRes.ok, true);
+
+    const badExact = encodeSyntheticBebopSwapData({
+      exactAmount: presetToSellAmount(250) + 1n,
+      fromAmount: presetToSellAmount(250),
+      toAmount: REF_BEBOP_AMOUNT,
+      toToken: PINS.spybAddress,
+      expirySec: REF_BEBOP_EXPIRY_SEC,
+    });
+    const badFrom = encodeSyntheticBebopSwapData({
+      exactAmount: presetToSellAmount(250),
+      fromAmount: presetToSellAmount(250) - 1n,
+      toAmount: REF_BEBOP_AMOUNT,
+      toToken: PINS.spybAddress,
+      expirySec: REF_BEBOP_EXPIRY_SEC,
+    });
+    const badTo = encodeSyntheticBebopSwapData({
+      toAmount: REF_BEBOP_AMOUNT - 1n,
+      toToken: PINS.spybAddress,
+      expirySec: REF_BEBOP_EXPIRY_SEC,
+    });
+
+    for (const badData of [badExact, badFrom, badTo]) {
+      const res = verifyQuoteBatchResponse(
+        makeSyntheticQuoteResponse({ includeFynd: false, includeBebop: true, bebopTxData: badData }),
+        cfgRes.config,
+        250,
+        REF_RECEIVED_SEC,
+      );
+      assert.equal(res.ok, true);
+      assert.equal(res.providers.bebop.status, 'rejected');
+    }
+
+    const buyNeMin = verifyQuoteBatchResponse(
+      makeSyntheticQuoteResponse({
+        includeFynd: false,
+        includeBebop: true,
+        bebopBuy: REF_BEBOP_AMOUNT,
+        bebopMin: REF_BEBOP_AMOUNT - 1n,
+      }),
+      cfgRes.config,
+      250,
+      REF_RECEIVED_SEC,
+    );
+    assert.equal(buyNeMin.ok, true);
+    assert.equal(buyNeMin.providers.bebop.status, 'rejected');
+  });
+
+  it('T19: Mutated Bebop PMM tokens, tokensOwner, or receiver fails recipient verification', () => {
+    const cfgRes = projectBscConfiguration(makeSyntheticConfigAll(), 'SPYB');
+    assert.equal(cfgRes.ok, true);
+    const attacker = '0x000000000000000000000000000000000000beef' as const;
+
+    const cases = [
+      encodeSyntheticBebopSwapData({ toAmount: REF_BEBOP_AMOUNT, toToken: PINS.spybAddress, pmmFromToken: attacker, expirySec: REF_BEBOP_EXPIRY_SEC }),
+      encodeSyntheticBebopSwapData({ toAmount: REF_BEBOP_AMOUNT, toToken: PINS.spybAddress, pmmToToken: attacker, expirySec: REF_BEBOP_EXPIRY_SEC }),
+      encodeSyntheticBebopSwapData({ toAmount: REF_BEBOP_AMOUNT, toToken: PINS.spybAddress, tokensOwner: attacker, expirySec: REF_BEBOP_EXPIRY_SEC }),
+      encodeSyntheticBebopSwapData({ toAmount: REF_BEBOP_AMOUNT, toToken: PINS.spybAddress, receiver: attacker, expirySec: REF_BEBOP_EXPIRY_SEC }),
+    ];
+
+    for (const badData of cases) {
+      const res = verifyQuoteBatchResponse(
+        makeSyntheticQuoteResponse({ includeFynd: false, includeBebop: true, bebopTxData: badData }),
+        cfgRes.config,
+        250,
+        REF_RECEIVED_SEC,
+      );
+      assert.equal(res.ok, true);
+      assert.equal(res.providers.bebop.status, 'rejected');
+    }
+  });
+
+  it('T20: Mutated Bebop info expiry, non-zero limitAmount, or unsignedFlags rejects order', () => {
+    const cfgRes = projectBscConfiguration(makeSyntheticConfigAll(), 'SPYB');
+    assert.equal(cfgRes.ok, true);
+
+    const cases = [
+      encodeSyntheticBebopSwapData({ toAmount: REF_BEBOP_AMOUNT, toToken: PINS.spybAddress, expirySec: REF_BEBOP_EXPIRY_SEC + 1 }),
+      encodeSyntheticBebopSwapData({ toAmount: REF_BEBOP_AMOUNT, toToken: PINS.spybAddress, expirySec: REF_BEBOP_EXPIRY_SEC, limitAmount: 1n }),
+      encodeSyntheticBebopSwapData({ toAmount: REF_BEBOP_AMOUNT, toToken: PINS.spybAddress, expirySec: REF_BEBOP_EXPIRY_SEC, unsignedFlags: 2n }),
+    ];
+
+    for (const badData of cases) {
+      const res = verifyQuoteBatchResponse(
+        makeSyntheticQuoteResponse({ includeFynd: false, includeBebop: true, bebopTxData: badData }),
+        cfgRes.config,
+        250,
+        REF_RECEIVED_SEC,
+      );
+      assert.equal(res.ok, true);
+      assert.equal(res.providers.bebop.status, 'rejected');
+    }
+  });
+
+  it('T21: All 3 observed Fynd selectors pass allowlist with opaque call scope and zero internal decode claims', () => {
+    const cfgRes = projectBscConfiguration(makeSyntheticConfigAll(), 'SPYB');
+    assert.equal(cfgRes.ok, true);
+
+    for (const sel of FYND_OBSERVED_SELECTORS) {
+      const res = verifyQuoteBatchResponse(
+        makeSyntheticQuoteResponse({ includeBebop: false, includeFynd: true, fyndSelector: sel }),
+        cfgRes.config,
+        250,
+        REF_RECEIVED_SEC,
+      );
+      assert.equal(res.ok, true);
+      assert.equal(res.providers.fynd.status, 'verified');
+      if (res.providers.fynd.status === 'verified') {
+        assert.equal(res.providers.fynd.quote.selector, sel);
+        assert.equal(res.providers.fynd.quote.verificationScope, 'Fynd router checked · call contents opaque');
+      }
+    }
+  });
+
+  it('T22: Mutating only Fynd tx.to or only approvalTarget rejects route', () => {
+    const cfgRes = projectBscConfiguration(makeSyntheticConfigAll(), 'SPYB');
+    assert.equal(cfgRes.ok, true);
+    const other = '0x000000000000000000000000000000000000f1ad';
+
+    const badTo = verifyQuoteBatchResponse(
+      makeSyntheticQuoteResponse({ includeBebop: false, includeFynd: true, fyndTxTo: other }),
+      cfgRes.config,
+      250,
+      REF_RECEIVED_SEC,
+    );
+    assert.equal(badTo.ok, true);
+    assert.equal(badTo.providers.fynd.status, 'rejected');
+
+    const badApproval = verifyQuoteBatchResponse(
+      makeSyntheticQuoteResponse({ includeBebop: false, includeFynd: true, fyndApprovalTarget: other }),
+      cfgRes.config,
+      250,
+      REF_RECEIVED_SEC,
+    );
+    assert.equal(badApproval.ok, true);
+    assert.equal(badApproval.providers.fynd.status, 'rejected');
+  });
+
+  it('T23: Fynd unknown selector, odd-length hex, or 32,769-byte calldata is excluded with explicit cause', () => {
+    const cfgRes = projectBscConfiguration(makeSyntheticConfigAll(), 'SPYB');
+    assert.equal(cfgRes.ok, true);
+
+    const unknownSel = verifyQuoteBatchResponse(
+      makeSyntheticQuoteResponse({ includeBebop: false, includeFynd: true, fyndTxData: '0xdeadbeef00112233' }),
+      cfgRes.config,
+      250,
+      REF_RECEIVED_SEC,
+    );
+    assert.equal(unknownSel.ok, true);
+    assert.equal(unknownSel.providers.fynd.status, 'rejected');
+    if (unknownSel.providers.fynd.status === 'rejected') {
+      assert.equal(unknownSel.providers.fynd.code, 'unknown_route_format');
+      assert.equal(unknownSel.providers.fynd.selector, '0xdeadbeef');
+    }
+
+    const oddHex = verifyQuoteBatchResponse(
+      makeSyntheticQuoteResponse({ includeBebop: false, includeFynd: true, fyndTxData: '0x0c1a0ee7123' as Hex }),
+      cfgRes.config,
+      250,
+      REF_RECEIVED_SEC,
+    );
+    assert.equal(oddHex.ok, true);
+    assert.equal(oddHex.providers.fynd.status, 'rejected');
+
+    const oversize = (`0x0c1a0ee7${'ab'.repeat(32_765)}`) as Hex; // 4 + 32765 = 32769 bytes
+    const overRes = verifyQuoteBatchResponse(
+      makeSyntheticQuoteResponse({ includeBebop: false, includeFynd: true, fyndTxData: oversize }),
+      cfgRes.config,
+      250,
+      REF_RECEIVED_SEC,
+    );
+    assert.equal(overRes.ok, true);
+    assert.equal(overRes.providers.fynd.status, 'rejected');
   });
 });

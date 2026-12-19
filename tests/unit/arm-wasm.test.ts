@@ -2,102 +2,105 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   LEGACY_TRANSFER_LOGIC_REF,
-  NullifierKey,
   PayloadBuilder,
   PublicKey,
-  Resource,
   SwapResolver,
-  calculateGenericCallLabelRef,
-  calculateGenericCallValueRef,
   createUserKeyring,
-  deriveNonceFromNullifiers,
   getConsumedResources,
   getCreatedResources,
 } from '@anomaorg/anoma-app-sdk';
-import { fromBase64, fromHex, toBase64, toHex } from '@anomaorg/anoma-app-sdk/primitives';
-import { decodeFunctionData, encodeFunctionData, type Hex } from 'viem';
+import { toBase64 } from '@anomaorg/anoma-app-sdk/primitives';
+import { encodeFunctionData, type Hex } from 'viem';
 import { ERC20_APPROVE_ABI } from '../../src/read/abi.ts';
-import { PINS, projectBscConfiguration, verifyQuoteResponse } from '../../src/read/registry.ts';
+import {
+  PINS,
+  computeSwapCallsDigest,
+  projectBscConfiguration,
+  verifyQuoteBatchResponse,
+} from '../../src/read/registry.ts';
 import {
   assertValidWasmResponse,
   buildSampleSwapLocally,
   createSamplePersistentResource,
   getOrInitTransferBuilder,
   resetTransferBuilderForTests,
+  toSdkTokenRegistry,
   toSupportedChainConfig,
 } from '../../src/build/route.ts';
 import {
-  decodeStrictBase64,
   validateSampleAppResources,
   verifyGenericCallResourceBinding,
   verifySdkPlaceholderPermit2,
   verifySwapEvmCalls,
   verifySwapParametersInvariants,
 } from '../../src/build/invariants.ts';
-import { createInitialState, startNewGeneration } from '../../src/decision/state.ts';
+import { validateArmPortPayload } from '../../src/build/arm.worker.ts';
 import {
-  Q1_BEBOP_AMOUNT,
-  Q1_RECEIVED_SEC,
+  applyBuildBatchResult,
+  applyCompareReadReady,
+  createInitialState,
+  deriveCompareView,
+  startRefreshGeneration,
+} from '../../src/decision/state.ts';
+import {
+  REF_BEBOP_AMOUNT,
+  REF_FYND_BUY,
+  REF_FYND_MIN,
+  REF_RECEIVED_SEC,
   installOfflineWasmOnlyFetch,
   makeSyntheticConfigAll,
+  makeSyntheticPublicBsc,
+  makeSyntheticPublicBuild,
+  makeSyntheticPublicQuote,
   makeSyntheticQuoteResponse,
 } from '../fixtures/synthetic.ts';
 
 installOfflineWasmOnlyFetch();
 
-const TEST_SEED = new Uint8Array(32).fill(7) as Uint8Array<ArrayBuffer>;
-const OTHER_SEED = new Uint8Array(32).fill(9) as Uint8Array<ArrayBuffer>;
+const TEST_SEED_A = new Uint8Array(32).fill(7) as Uint8Array<ArrayBuffer>;
+const TEST_SEED_B = new Uint8Array(32).fill(9) as Uint8Array<ArrayBuffer>;
 
-function getVerifiedConfigAndQ1() {
-  const cfgRes = projectBscConfiguration(makeSyntheticConfigAll(), 'spyb');
+function getVerifiedDualConfigAndQuotes() {
+  const cfgRes = projectBscConfiguration(makeSyntheticConfigAll(), 'SPYB');
   assert.equal(cfgRes.ok, true);
-  const qRes = verifyQuoteResponse(makeSyntheticQuoteResponse({ includeFynd: true }), 'spyb', Q1_RECEIVED_SEC);
-  assert.equal(qRes.ok, true);
-  return { config: cfgRes.config, quote: qRes.quote };
+  const batch = verifyQuoteBatchResponse(
+    makeSyntheticQuoteResponse({ asset: 'SPYB', preset: 250, includeFynd: true, includeBebop: true }),
+    cfgRes.config,
+    250,
+    REF_RECEIVED_SEC,
+  );
+  assert.equal(batch.ok, true);
+  assert.equal(batch.providers.fynd.status, 'verified');
+  assert.equal(batch.providers.bebop.status, 'verified');
+  return {
+    config: cfgRes.config,
+    fyndQuote: batch.providers.fynd.quote,
+    bebopQuote: batch.providers.bebop.quote,
+  };
 }
 
-describe('Real ARM WASM build & invariants (T33–T45)', () => {
-  it('T33: HTML 200, application/octet-stream MIME, init failure cache (1 fetch), and single-retry flag preservation (P1-4)', async () => {
-    const { config, quote } = getVerifiedConfigAndQ1();
+describe('Real ARM WASM Build, Invariants & Port Isolation (T29–T44)', () => {
+  it('T29: SDK token conversion omits optional swapProviders without casting Fynd to Bebop while preserving API providers', () => {
+    const { config } = getVerifiedDualConfigAndQuotes();
+    const sdkA = toSdkTokenRegistry(config.tokenA);
+    const sdkB = toSdkTokenRegistry(config.tokenB);
+    assert.equal('swapProviders' in sdkA, false);
+    assert.equal('swapProviders' in sdkB, false);
+
+    const chainCfg = toSupportedChainConfig(config);
+    for (const tok of chainCfg.tokens) {
+      assert.equal('swapProviders' in tok, false);
+    }
+    assert.deepEqual(config.supportedProviders, ['fynd', 'bebop']);
+    assert.ok(config.tokenBMeta.observedProviders.includes('fynd'));
+  });
+
+  it('T30: Cross-origin URL, redirect, HTML 200, or wrong WASM MIME fails init without mock fallback', async () => {
+    const { config, fyndQuote } = getVerifiedDualConfigAndQuotes();
     const savedFetch = globalThis.fetch;
 
     try {
-      // 1. HTML 200 SPA fallback: rejected by real getOrInitTransferBuilder AND failure promise is cached (1 fetch total across warmup + build)
-      resetTransferBuilderForTests();
-      let htmlFetches = 0;
-      globalThis.fetch = (async () => {
-        htmlFetches++;
-        return new Response('<!doctype html><html></html>', {
-          status: 200,
-          headers: { 'Content-Type': 'text/html; charset=utf-8' },
-        });
-      }) as typeof fetch;
-
-      await assert.rejects(() => getOrInitTransferBuilder(config.transferLogicVerifyingKey), /WASM MIME mismatch/);
-      const resHtml = await buildSampleSwapLocally({ config, quote, seed: TEST_SEED });
-      assert.equal(resHtml.ok, false);
-      assert.equal(resHtml.code, 'local_build_unavailable');
-      assert.equal(htmlFetches, 1, 'Failed WASM init promise must be cached so warmup + build never double-fetch');
-
-      // 2. Real WASM bytes served with wrong MIME application/octet-stream: MUST be rejected before instantiate fallback!
-      resetTransferBuilderForTests();
-      let octetFetches = 0;
-      globalThis.fetch = (async (input: RequestInfo | URL) => {
-        octetFetches++;
-        const realResp = await savedFetch(input);
-        const bytes = await realResp.arrayBuffer();
-        return new Response(bytes, {
-          status: 200,
-          headers: { 'Content-Type': 'application/octet-stream' },
-        });
-      }) as typeof fetch;
-
-      const resOctet = await buildSampleSwapLocally({ config, quote, seed: TEST_SEED });
-      assert.equal(resOctet.ok, false);
-      assert.equal(resOctet.code, 'local_build_unavailable');
-      assert.equal(octetFetches, 1);
-
-      // 3. Cross-origin WASM URL check in assertValidWasmResponse
+      // Cross-origin check
       await assert.rejects(
         () =>
           assertValidWasmResponse(
@@ -105,508 +108,517 @@ describe('Real ARM WASM build & invariants (T33–T45)', () => {
               status: 200,
               headers: { 'Content-Type': 'application/wasm' },
             }),
-            'https://cdn.evil.example/assets/index_bg.wasm',
+            'https://evil.example/assets/index_bg.wasm',
             'https://cutline.example',
           ),
         /same-origin/,
       );
 
-      // 4. Single-retry flag preserved across startNewGeneration (P1-4)
-      let st = startNewGeneration(createInitialState('spyb'), 'spyb');
-      assert.equal(st.wasmRetryUsed, false);
-      st = { ...st, wasmRetryUsed: true };
-      const retryGen = startNewGeneration(st, 'spyb');
-      assert.equal(retryGen.wasmRetryUsed, true);
+      // Redirect 302
+      await assert.rejects(
+        () =>
+          assertValidWasmResponse(
+            new Response(null, { status: 302, headers: { Location: '/other.wasm' } }),
+            'https://cutline.example/assets/index_bg.wasm',
+            'https://cutline.example',
+          ),
+        /WASM HTTP error/,
+      );
+
+      // HTML 200 fallback
+      resetTransferBuilderForTests();
+      globalThis.fetch = (async () =>
+        new Response('<!doctype html>', { status: 200, headers: { 'Content-Type': 'text/html' } })) as typeof fetch;
+      const htmlBuild = await buildSampleSwapLocally({ config, quote: fyndQuote, seed: TEST_SEED_A });
+      assert.equal(htmlBuild.ok, false);
+      assert.equal(htmlBuild.code, 'local_build_unavailable');
+
+      // application/octet-stream MIME rejected
+      resetTransferBuilderForTests();
+      globalThis.fetch = (async (input: RequestInfo | URL) => {
+        const real = await savedFetch(input);
+        return new Response(await real.arrayBuffer(), {
+          status: 200,
+          headers: { 'Content-Type': 'application/octet-stream' },
+        });
+      }) as typeof fetch;
+      const octetBuild = await buildSampleSwapLocally({ config, quote: fyndQuote, seed: TEST_SEED_A });
+      assert.equal(octetBuild.ok, false);
+      assert.equal(octetBuild.code, 'local_build_unavailable');
     } finally {
       globalThis.fetch = savedFetch;
       resetTransferBuilderForTests();
     }
-
-    // 5. Invalid verifying key also returns local_build_unavailable cleanly
-    const badConfig = { ...config, transferLogicVerifyingKey: 'zz-not-valid-key' };
-    const result = await buildSampleSwapLocally({ config: badConfig, quote, seed: TEST_SEED });
-    assert.equal(result.ok, false);
-    assert.equal(result.code, 'local_build_unavailable');
-    resetTransferBuilderForTests();
   });
 
-  it('T34: Single sample persistent A resource covers fixed sellAmount without including companion mint pair', async () => {
-    const { config, quote } = getVerifiedConfigAndQ1();
-    const builder = await getOrInitTransferBuilder(config.transferLogicVerifyingKey);
-    const keyring = createUserKeyring(TEST_SEED);
-    const sample = createSamplePersistentResource({
-      builder,
-      keyring,
-      config,
-      quantity: quote.sellAmount,
-    });
+  it('T31: Concurrent warmup + build initializes WASM once per generation; failure is cached until fresh retry', async () => {
+    const { config, fyndQuote } = getVerifiedDualConfigAndQuotes();
+    const savedFetch = globalThis.fetch;
 
-    assert.equal(sample.isEphemeral, false);
-    assert.equal(sample.quantity, PINS.fixedSellAmount);
-    assert.equal(sample.chainId, 56);
+    try {
+      resetTransferBuilderForTests();
+      let fetchCalls = 0;
+      globalThis.fetch = (async () => {
+        fetchCalls++;
+        return new Response('bad', { status: 500, headers: { 'Content-Type': 'application/wasm' } });
+      }) as typeof fetch;
 
-    const built = await buildSampleSwapLocally({
-      config,
-      quote,
-      seed: TEST_SEED,
-      sampleResourcesOverride: [sample],
-    });
-    assert.equal(built.ok, true);
-    assert.equal(built.artifacts.summary.outputM, Q1_BEBOP_AMOUNT);
-  });
+      const p1 = getOrInitTransferBuilder(config.transferLogicVerifyingKey);
+      const p2 = getOrInitTransferBuilder(config.transferLogicVerifyingKey);
+      assert.equal(p1, p2);
+      await assert.rejects(() => p1);
+      const bFail = await buildSampleSwapLocally({ config, quote: fyndQuote, seed: TEST_SEED_A });
+      assert.equal(bFail.ok, false);
+      assert.equal(fetchCalls, 1, 'Concurrent warmup + build must not double-fetch failed WASM');
 
-  it('T35: Pre-selection gate rejects wrong chain, wrong forwarder, ephemeral, legacy v1 logic, and duplicate inputs', async () => {
-    const { config, quote } = getVerifiedConfigAndQ1();
-    const builder = await getOrInitTransferBuilder(config.transferLogicVerifyingKey);
-    const keyring = createUserKeyring(TEST_SEED);
-    const valid = createSamplePersistentResource({ builder, keyring, config, quantity: quote.sellAmount });
-
-    assert.equal(validateSampleAppResources([{ ...valid, chainId: 1 }], config).ok, false);
-    assert.equal(
-      validateSampleAppResources(
-        [{ ...valid, forwarder: '0x1111111111111111111111111111111111111111' }],
-        config,
-      ).ok,
-      false,
-    );
-    assert.equal(validateSampleAppResources([{ ...valid, isEphemeral: true }], config).ok, false);
-    assert.equal(
-      validateSampleAppResources(
-        [{ ...valid, logicRef: toBase64(fromHex(LEGACY_TRANSFER_LOGIC_REF)) }],
-        config,
-      ).ok,
-      false,
-    );
-    assert.equal(validateSampleAppResources([valid, { ...valid }], config).ok, false);
-  });
-
-  it('T36: Synthetic input 1 atomic unit short stops with insufficient_sample_resources and never tops up', async () => {
-    const { config, quote } = getVerifiedConfigAndQ1();
-    const builder = await getOrInitTransferBuilder(config.transferLogicVerifyingKey);
-    const keyring = createUserKeyring(TEST_SEED);
-    const shortSample = createSamplePersistentResource({
-      builder,
-      keyring,
-      config,
-      quantity: quote.sellAmount - 1n,
-    });
-
-    const result = await buildSampleSwapLocally({
-      config,
-      quote,
-      seed: TEST_SEED,
-      sampleResourcesOverride: [shortSample],
-    });
-    assert.equal(result.ok, false);
-    assert.equal(result.code, 'insufficient_sample_resources');
-  });
-
-  it('T37: Excess test input A=12, sell=10, synthetic fee=1 creates fee=1 and change=1 and is rejected by 5-resource production rule', async () => {
-    const { config, quote } = getVerifiedConfigAndQ1();
-    const builder = await getOrInitTransferBuilder(config.transferLogicVerifyingKey);
-    const keyring = createUserKeyring(TEST_SEED);
-    const twelveUsdt = 12_000_000_000_000_000_000n;
-    const oneUsdt = 1_000_000_000_000_000_000n;
-    const sample12 = createSamplePersistentResource({ builder, keyring, config, quantity: twelveUsdt });
-
-    // Resolver itself produces fee (1) + change (1) extra created outputs
-    const built = await buildSampleSwapLocally({ config, quote, seed: TEST_SEED });
-    assert.equal(built.ok, true);
-
-    const resolver = new SwapResolver(builder, keyring, toSupportedChainConfig(config));
-    const resolvedWithFee = resolver.resolve({
-      senderResources: [sample12],
-      tokenA: { ...config.tokenA, swapProviders: ['bebop'] },
-      tokenB: { ...config.tokenB, swapProviders: ['bebop'] },
-      swapAmount: quote.sellAmount,
-      minBuyAmount: quote.minBuyAmount,
-      calls: built.artifacts.calls,
-      fee: oneUsdt,
-    });
-    const paramsWithFee = new PayloadBuilder(resolvedWithFee).build();
-    const created = getCreatedResources(paramsWithFee);
-    const aPersistentOutputs = created.filter(
-      (c) =>
-        !c.resource.isEphemeral &&
-        c.witnessData.TokenTransferPersistent?.tokenContractAddress?.toLowerCase() === config.tokenA.address.toLowerCase(),
-    );
-    // Must contain fee output (1 USDT) + change output (1 USDT)
-    assert.equal(aPersistentOutputs.length, 2);
-    assert.deepEqual(
-      aPersistentOutputs.map((x) => x.resource.quantity),
-      [oneUsdt, oneUsdt],
-    );
-
-    // Production 5-resource invariant MUST reject this 7-resource payload
-    const inv = verifySwapParametersInvariants({
-      parameters: paramsWithFee,
-      calls: built.artifacts.calls,
-      config,
-      quote,
-      keyring,
-    });
-    assert.equal(inv.ok, false);
-    assert.equal(inv.code, 'resource_count_mismatch');
-  });
-
-  it('T38: Decodes the 3 EvmCalls with ERC-20 ABI in exact order (A->R, R raw, B->P) with all value=0', async () => {
-    const { config, quote } = getVerifiedConfigAndQ1();
-    const built = await buildSampleSwapLocally({ config, quote, seed: TEST_SEED });
-    assert.equal(built.ok, true);
-
-    const calls = built.artifacts.calls;
-    assert.equal(calls.length, 3);
-    assert.equal(verifySwapEvmCalls(calls, config, quote).ok, true);
-
-    const d0 = decodeFunctionData({ abi: ERC20_APPROVE_ABI, data: calls[0]!.data });
-    assert.equal(d0.functionName, 'approve');
-    assert.equal(d0.args[0].toLowerCase(), PINS.bebopRouterAddress.toLowerCase());
-    assert.equal(d0.args[1], quote.sellAmount);
-
-    assert.equal(calls[1]!.to.toLowerCase(), PINS.bebopRouterAddress.toLowerCase());
-    assert.equal(calls[1]!.data.toLowerCase(), quote.txData.toLowerCase());
-
-    const d2 = decodeFunctionData({ abi: ERC20_APPROVE_ABI, data: calls[2]!.data });
-    assert.equal(d2.functionName, 'approve');
-    assert.equal(d2.args[0].toLowerCase(), PINS.permit2Address.toLowerCase());
-    assert.equal(d2.args[1], quote.minBuyAmount);
-    assert.deepEqual(
-      calls.map((c) => c.value),
-      [0n, 0n, 0n],
-    );
-  });
-
-  it('T39: 1-byte mutation in generic call keeps labelRef identical, changes valueRef, and fails binding check', async () => {
-    const { config, quote } = getVerifiedConfigAndQ1();
-    const built = await buildSampleSwapLocally({ config, quote, seed: TEST_SEED });
-    assert.equal(built.ok, true);
-
-    const calls = built.artifacts.calls;
-    const origLabel = calculateGenericCallLabelRef(config.genericCallForwarderAddress).toBytes();
-    const origValue = calculateGenericCallValueRef(calls).toBytes();
-
-    const lastByte = parseInt(calls[1]!.data.slice(-2), 16) ^ 0x01;
-    const mutatedData = `${calls[1]!.data.slice(0, -2)}${lastByte.toString(16).padStart(2, '0')}` as Hex;
-    const mutatedCalls = [calls[0]!, { ...calls[1]!, data: mutatedData }, calls[2]!];
-
-    const newLabel = calculateGenericCallLabelRef(config.genericCallForwarderAddress).toBytes();
-    const newValue = calculateGenericCallValueRef(mutatedCalls).toBytes();
-
-    assert.deepEqual(origLabel, newLabel);
-    assert.notDeepEqual(origValue, newValue);
-
-    const gcItem = built.artifacts.parameters.resources[2]!;
-    assert.ok('consumed' in gcItem);
-    const bindingCheck = verifyGenericCallResourceBinding(
-      gcItem.consumed,
-      mutatedCalls,
-      config.genericCallForwarderAddress,
-    );
-    assert.equal(bindingCheck.ok, false);
-    assert.equal(bindingCheck.code, 'generic_call_value_mismatch');
-  });
-
-  it('T40: Base64 witness call data restores exact original bytes in order; hex/base64 mixing fails', async () => {
-    const { config, quote } = getVerifiedConfigAndQ1();
-    const built = await buildSampleSwapLocally({ config, quote, seed: TEST_SEED });
-    assert.equal(built.ok, true);
-
-    const gcItem = built.artifacts.parameters.resources[2]!;
-    assert.ok('consumed' in gcItem);
-    const witnessCalls = gcItem.consumed.witnessData.GenericCallEphemeral!.calls;
-    for (let i = 0; i < 3; i++) {
-      const restored = toHex(fromBase64(witnessCalls[i]!.data)).toLowerCase();
-      assert.equal(restored, built.artifacts.calls[i]!.data.toLowerCase());
+      // Fresh worker retry (reset + restore valid WASM fetch) succeeds once
+      resetTransferBuilderForTests();
+      globalThis.fetch = savedFetch;
+      const bOk = await buildSampleSwapLocally({ config, quote: fyndQuote, seed: TEST_SEED_A });
+      assert.equal(bOk.ok, true);
+    } finally {
+      globalThis.fetch = savedFetch;
+      resetTransferBuilderForTests();
     }
-
-    // Mutate witness call[0].data to raw hex string instead of base64 -> must fail
-    const badWitness = structuredClone(gcItem.consumed);
-    badWitness.witnessData.GenericCallEphemeral!.calls[0]!.data = built.artifacts.calls[0]!.data;
-    const check = verifyGenericCallResourceBinding(
-      badWitness,
-      built.artifacts.calls,
-      config.genericCallForwarderAddress,
-    );
-    assert.equal(check.ok, false);
-    assert.equal(check.code, 'generic_call_witness_base64');
   });
 
-  it('T41: Real ARM WASM Q1 build produces exact 5-resource sequence (consumed, created, consumed, consumed, created), 3+2=5, 1 owned B', async () => {
-    const { config, quote } = getVerifiedConfigAndQ1();
-    const built = await buildSampleSwapLocally({ config, quote, seed: TEST_SEED });
-    assert.equal(built.ok, true);
+  it('T32: Bad chain/network, legacy logicRef, duplicate, or ephemeral sample resource is rejected pre-selection', async () => {
+    const { config, fyndQuote } = getVerifiedDualConfigAndQuotes();
+    const builder = await getOrInitTransferBuilder(config.transferLogicVerifyingKey);
+    const keyring = createUserKeyring(TEST_SEED_A);
+    const good = createSamplePersistentResource({ builder, keyring, config, quantity: fyndQuote.sellAmount });
 
-    const kinds = built.artifacts.parameters.resources.map((r) => ('consumed' in r ? 'consumed' : 'created'));
-    assert.deepEqual(kinds, ['consumed', 'created', 'consumed', 'consumed', 'created']);
-    assert.equal(built.artifacts.summary.consumedCount, 3);
-    assert.equal(built.artifacts.summary.createdCount, 2);
-    assert.equal(built.artifacts.summary.ownedPersistentBCount, 1);
-    assert.equal(built.artifacts.summary.outputM, Q1_BEBOP_AMOUNT);
+    assert.equal(validateSampleAppResources([{ ...good, chainId: 1 }], config).ok, false);
+    assert.equal(validateSampleAppResources([{ ...good, logicRef: LEGACY_TRANSFER_LOGIC_REF }], config).ok, false);
+    assert.equal(validateSampleAppResources([{ ...good, isEphemeral: true }], config).ok, false);
+    assert.equal(validateSampleAppResources([good, { ...good }], config).ok, false);
   });
 
-  it('T42: Reordering consumed resources or created resources fails action order invariant', async () => {
-    const { config, quote } = getVerifiedConfigAndQ1();
-    const built = await buildSampleSwapLocally({ config, quote, seed: TEST_SEED });
-    assert.equal(built.ok, true);
-
-    // Swap consumed [0] and [2]
-    const swappedConsumed = [...built.artifacts.parameters.resources];
-    [swappedConsumed[0], swappedConsumed[2]] = [swappedConsumed[2]!, swappedConsumed[0]!];
-    const r1 = verifySwapParametersInvariants({
-      parameters: { resources: swappedConsumed },
-      calls: built.artifacts.calls,
+  it('T33: Insufficient sell balance or positive fee shortage blocks output creation', async () => {
+    const { config, fyndQuote } = getVerifiedDualConfigAndQuotes();
+    const builder = await getOrInitTransferBuilder(config.transferLogicVerifyingKey);
+    const keyring = createUserKeyring(TEST_SEED_A);
+    const shortRes = createSamplePersistentResource({
+      builder,
+      keyring,
       config,
-      quote,
-      keyring: built.artifacts.keyring,
+      quantity: fyndQuote.sellAmount - 1n,
+    });
+
+    const r1 = await buildSampleSwapLocally({
+      config,
+      quote: fyndQuote,
+      seed: TEST_SEED_A,
+      sampleResourcesOverride: [shortRes],
     });
     assert.equal(r1.ok, false);
+    assert.equal(r1.code, 'insufficient_sample_resources');
 
-    // Swap created [1] and [4]
-    const swappedCreated = [...built.artifacts.parameters.resources];
-    [swappedCreated[1], swappedCreated[4]] = [swappedCreated[4]!, swappedCreated[1]!];
-    const r2 = verifySwapParametersInvariants({
-      parameters: { resources: swappedCreated },
-      calls: built.artifacts.calls,
+    const exactRes = createSamplePersistentResource({
+      builder,
+      keyring,
       config,
-      quote,
-      keyring: built.artifacts.keyring,
+      quantity: fyndQuote.sellAmount,
+    });
+    const r2 = await buildSampleSwapLocally({
+      config,
+      quote: fyndQuote,
+      seed: TEST_SEED_A,
+      sampleResourcesOverride: [exactRes],
+      feeOverride: 1n,
     });
     assert.equal(r2.ok, false);
+    assert.equal(r2.code, 'insufficient_sample_resources');
   });
 
-  it('T43: Using overall action index instead of created index for created nonce disagrees with official derivation', async () => {
-    const { config, quote } = getVerifiedConfigAndQ1();
-    const built = await buildSampleSwapLocally({ config, quote, seed: TEST_SEED });
-    assert.equal(built.ok, true);
+  it('T34: Real SDK + WASM builds both Fynd and Bebop into 3 calls & 5 resources (consumed, created, consumed, consumed, created) with matching callDigest', async () => {
+    const { config, fyndQuote, bebopQuote } = getVerifiedDualConfigAndQuotes();
 
-    const consumed = getConsumedResources(built.artifacts.parameters);
-    const nullifiers = consumed.map((c) => Resource.decode(c.resource).nullifier(NullifierKey.fromBase64(c.nullifierKey)));
-    const officialCreated1 = deriveNonceFromNullifiers(1, nullifiers).toBytes();
-    const wrongOverallIndex4 = deriveNonceFromNullifiers(4, nullifiers).toBytes();
-    assert.notDeepEqual(officialCreated1, wrongOverallIndex4);
-
-    // Inject wrong overall-index nonce into created[1] (action index 4) and verify invariant rejects it
-    const tampered = structuredClone(built.artifacts.parameters);
-    const last = tampered.resources[4]!;
-    assert.ok('created' in last);
-    last.created.resource.nonce = toBase64(wrongOverallIndex4);
-
-    const check = verifySwapParametersInvariants({
-      parameters: tampered,
-      calls: built.artifacts.calls,
-      config,
-      quote,
-      keyring: built.artifacts.keyring,
-    });
-    assert.equal(check.ok, false);
-    assert.equal(check.code, 'created_nonce_mismatch');
+    for (const [quote, seed] of [
+      [fyndQuote, TEST_SEED_A],
+      [bebopQuote, TEST_SEED_B],
+    ] as const) {
+      const expectedDigest = await computeSwapCallsDigest(config, quote);
+      const built = await buildSampleSwapLocally({
+        config,
+        quote,
+        seed,
+        binding: {
+          generation: 1,
+          chainId: 56,
+          asset: 'SPYB',
+          provider: quote.provider,
+          sellAmount: quote.sellAmount,
+          buyAmount: quote.buyAmount,
+          minBuyAmount: quote.minBuyAmount,
+          expirySec: quote.expirySec,
+          router: quote.txTo,
+          selector: quote.selector,
+          callDigest: expectedDigest,
+          bindingToken: `tok-${quote.provider}-0123456789abcdef`,
+        },
+      });
+      assert.equal(built.ok, true, built.ok ? '' : `${quote.provider}: ${built.code} ${built.detail}`);
+      assert.equal(built.artifacts.calls.length, 3);
+      const res = built.artifacts.parameters.resources;
+      assert.equal(res.length, 5);
+      assert.ok('consumed' in res[0]!);
+      assert.ok('created' in res[1]!);
+      assert.ok('consumed' in res[2]!);
+      assert.ok('consumed' in res[3]!);
+      assert.ok('created' in res[4]!);
+      assert.equal(built.artifacts.summary.outputM, quote.minBuyAmount);
+      assert.equal(built.artifacts.summary.binding.callDigest, expectedDigest);
+      if (quote.provider === 'fynd') {
+        assert.equal(built.artifacts.summary.outputM, REF_FYND_MIN);
+      } else {
+        assert.equal(built.artifacts.summary.outputM, REF_BEBOP_AMOUNT);
+      }
+    }
   });
 
-  it('T44: Mutating call[2] approve, ④ wrap, ⑤ output, keys, refs, or Permit2 placeholder yields rejection (P1-1)', async () => {
-    const { config, quote } = getVerifiedConfigAndQ1();
-    const built = await buildSampleSwapLocally({ config, quote, seed: TEST_SEED });
+  it('T35: Mutating first approve spender or sellAmount fails call verification', async () => {
+    const { config, fyndQuote } = getVerifiedDualConfigAndQuotes();
+    const built = await buildSampleSwapLocally({ config, quote: fyndQuote, seed: TEST_SEED_A });
     assert.equal(built.ok, true);
 
-    // 0. Mutate call[2] Permit2 approve amount by +1 -> output_mismatch
-    const mutatedApproveBData = encodeFunctionData({
-      abi: ERC20_APPROVE_ABI,
-      functionName: 'approve',
-      args: [PINS.permit2Address, quote.minBuyAmount + 1n],
-    });
-    const badCalls = [
+    const badSpenderCalls = [...built.artifacts.calls];
+    badSpenderCalls[0] = {
+      ...badSpenderCalls[0]!,
+      data: encodeFunctionData({
+        abi: ERC20_APPROVE_ABI,
+        functionName: 'approve',
+        args: [PINS.bebopRouterAddress, fyndQuote.sellAmount], // wrong spender for Fynd!
+      }),
+    };
+    assert.equal(verifySwapEvmCalls(badSpenderCalls, config, fyndQuote).ok, false);
+
+    const badSellCalls = [...built.artifacts.calls];
+    badSellCalls[0] = {
+      ...badSellCalls[0]!,
+      data: encodeFunctionData({
+        abi: ERC20_APPROVE_ABI,
+        functionName: 'approve',
+        args: [PINS.fyndRouterAddress, fyndQuote.sellAmount + 1n],
+      }),
+    };
+    assert.equal(verifySwapEvmCalls(badSellCalls, config, fyndQuote).ok, false);
+  });
+
+  it('T36: Mutating 1 byte or native value of middle router call fails preservation check', async () => {
+    const { config, fyndQuote } = getVerifiedDualConfigAndQuotes();
+    const built = await buildSampleSwapLocally({ config, quote: fyndQuote, seed: TEST_SEED_A });
+    assert.equal(built.ok, true);
+
+    const origData = built.artifacts.calls[1]!.data;
+    const flipped = (`${origData.slice(0, -2)}ff`) as Hex;
+    const badByteCalls = [built.artifacts.calls[0]!, { ...built.artifacts.calls[1]!, data: flipped }, built.artifacts.calls[2]!];
+    assert.equal(verifySwapEvmCalls(badByteCalls, config, fyndQuote).ok, false);
+
+    const badValCalls = [built.artifacts.calls[0]!, { ...built.artifacts.calls[1]!, value: 1n }, built.artifacts.calls[2]!];
+    assert.equal(verifySwapEvmCalls(badValCalls, config, fyndQuote).ok, false);
+  });
+
+  it('T37: Using Fynd buyAmount instead of minBuyAmount or replacing Permit2 in call[2] fails output_mismatch', async () => {
+    const { config, fyndQuote } = getVerifiedDualConfigAndQuotes();
+    const built = await buildSampleSwapLocally({ config, quote: fyndQuote, seed: TEST_SEED_A });
+    assert.equal(built.ok, true);
+
+    const buyInsteadOfMin = [
       built.artifacts.calls[0]!,
       built.artifacts.calls[1]!,
-      { ...built.artifacts.calls[2]!, data: mutatedApproveBData },
+      {
+        ...built.artifacts.calls[2]!,
+        data: encodeFunctionData({
+          abi: ERC20_APPROVE_ABI,
+          functionName: 'approve',
+          args: [PINS.permit2Address, REF_FYND_BUY], // buy != min!
+        }),
+      },
     ];
-    const resCall2 = verifySwapParametersInvariants({
-      parameters: built.artifacts.parameters,
-      calls: badCalls,
+    const r1 = verifySwapEvmCalls(buyInsteadOfMin, config, fyndQuote);
+    assert.equal(r1.ok, false);
+    assert.equal(r1.code, 'output_mismatch');
+
+    const badPermit2 = [
+      built.artifacts.calls[0]!,
+      built.artifacts.calls[1]!,
+      {
+        ...built.artifacts.calls[2]!,
+        data: encodeFunctionData({
+          abi: ERC20_APPROVE_ABI,
+          functionName: 'approve',
+          args: [PINS.fyndRouterAddress, REF_FYND_MIN],
+        }),
+      },
+    ];
+    assert.equal(verifySwapEvmCalls(badPermit2, config, fyndQuote).ok, false);
+  });
+
+  it('T38: Mutating generic call labelRef, valueRef, or witness fails binding verification', async () => {
+    const { config, fyndQuote } = getVerifiedDualConfigAndQuotes();
+    const built = await buildSampleSwapLocally({ config, quote: fyndQuote, seed: TEST_SEED_A });
+    assert.equal(built.ok, true);
+
+    const gcConsumed = getConsumedResources(built.artifacts.parameters)[1]!;
+    const badLabel = {
+      ...gcConsumed,
+      resource: { ...gcConsumed.resource, labelRef: toBase64(new Uint8Array(32).fill(1)) },
+    };
+    assert.equal(verifyGenericCallResourceBinding(badLabel, built.artifacts.calls, config.genericCallForwarderAddress).ok, false);
+
+    const badValue = {
+      ...gcConsumed,
+      resource: { ...gcConsumed.resource, valueRef: toBase64(new Uint8Array(32).fill(2)) },
+    };
+    assert.equal(verifyGenericCallResourceBinding(badValue, built.artifacts.calls, config.genericCallForwarderAddress).ok, false);
+
+    const badWitness = {
+      ...gcConsumed,
+      witnessData: {
+        GenericCallEphemeral: {
+          ...gcConsumed.witnessData.GenericCallEphemeral!,
+          forwarderAddress: PINS.forwarderAddress,
+        },
+      },
+    };
+    assert.equal(verifyGenericCallResourceBinding(badWitness, built.artifacts.calls, config.genericCallForwarderAddress).ok, false);
+  });
+
+  it('T39: Mutated Permit2 placeholder signature, nonce length, or expired deadline is rejected', () => {
+    const validNonce = toBase64(new Uint8Array(32).fill(3));
+    const sigBytes = new Uint8Array(65);
+    sigBytes[64] = 27;
+    const validSig = toBase64(sigBytes);
+
+    assert.equal(verifySdkPlaceholderPermit2({ deadline: 2_000_000_000, nonce: validNonce, signature: validSig }, { nowSec: 1_999_999_900 }), true);
+
+    // Expired deadline
+    assert.equal(verifySdkPlaceholderPermit2({ deadline: 1_999_999_900, nonce: validNonce, signature: validSig }, { nowSec: 1_999_999_900 }), false);
+
+    // Wrong nonce length (16 bytes)
+    assert.equal(verifySdkPlaceholderPermit2({ deadline: 2_000_000_000, nonce: toBase64(new Uint8Array(16)), signature: validSig }), false);
+
+    // Non-zero byte in first 64 bytes of dummy signature
+    const badSig1 = new Uint8Array(65);
+    badSig1[0] = 1;
+    badSig1[64] = 27;
+    assert.equal(verifySdkPlaceholderPermit2({ deadline: 2_000_000_000, nonce: validNonce, signature: toBase64(badSig1) }), false);
+
+    // Trailing byte !== 27
+    const badSig2 = new Uint8Array(65);
+    badSig2[64] = 28;
+    assert.equal(verifySdkPlaceholderPermit2({ deadline: 2_000_000_000, nonce: validNonce, signature: toBase64(badSig2) }), false);
+  });
+
+  it('T40: Non-empty senderAuthorizationSignature refuses unsigned summary publication', async () => {
+    const { config, bebopQuote } = getVerifiedDualConfigAndQuotes();
+    const built = await buildSampleSwapLocally({ config, quote: bebopQuote, seed: TEST_SEED_A });
+    assert.equal(built.ok, true);
+
+    // Re-build WITH authorization signature -> invariants must reject as non-unsigned!
+    const signedParams = new PayloadBuilder(built.artifacts.resolved)
+      .withAuthorization(built.artifacts.keyring.authorityKeyPair.privateKey)
+      .build();
+
+    const inv = verifySwapParametersInvariants({
+      parameters: signedParams,
+      calls: built.artifacts.calls,
       config,
-      quote,
+      quote: bebopQuote,
       keyring: built.artifacts.keyring,
     });
-    assert.equal(resCall2.ok, false);
-    assert.equal(resCall2.code, 'output_mismatch');
+    assert.equal(inv.ok, false);
+    assert.equal(inv.code, 'unexpected_authorization_signature');
+  });
 
-    // 1. Mutate ④ wrap quantity by -1
-    const mut4 = structuredClone(built.artifacts.parameters);
-    const r3 = mut4.resources[3]!;
+  it('T41: Mutating CU3 consumed/created quantity or receiver owner key fails conservation/ownership checks', async () => {
+    const { config, bebopQuote } = getVerifiedDualConfigAndQuotes();
+    const built = await buildSampleSwapLocally({ config, quote: bebopQuote, seed: TEST_SEED_A });
+    assert.equal(built.ok, true);
+
+    const otherKeyring = createUserKeyring(TEST_SEED_B);
+    const otherEncB64 = new PublicKey(otherKeyring.encryptionKeyPair.publicKey).toBase64();
+
+    // Mutate CU3 consumed quantity
+    const p1 = structuredClone(built.artifacts.parameters);
+    const r3 = p1.resources[3]!;
     assert.ok('consumed' in r3);
-    r3.consumed.resource.quantity = quote.minBuyAmount - 1n;
-    const res4 = verifySwapParametersInvariants({
-      parameters: mut4,
-      calls: built.artifacts.calls,
-      config,
-      quote,
-      keyring: built.artifacts.keyring,
-    });
-    assert.equal(res4.ok, false);
-    assert.equal(res4.code, 'output_mismatch');
+    r3.consumed.resource.quantity = bebopQuote.minBuyAmount - 1n;
+    assert.equal(
+      verifySwapParametersInvariants({
+        parameters: p1,
+        calls: built.artifacts.calls,
+        config,
+        quote: bebopQuote,
+        keyring: built.artifacts.keyring,
+      }).ok,
+      false,
+    );
 
-    // 2. Mutate ⑤ created quantity by +1
-    const mut5 = structuredClone(built.artifacts.parameters);
-    const r4 = mut5.resources[4]!;
+    // Mutate CU3 created receiver owner key
+    const p2 = structuredClone(built.artifacts.parameters);
+    const r4 = p2.resources[4]!;
     assert.ok('created' in r4);
-    r4.created.resource.quantity = quote.minBuyAmount + 1n;
-    const res5 = verifySwapParametersInvariants({
-      parameters: mut5,
-      calls: built.artifacts.calls,
-      config,
-      quote,
-      keyring: built.artifacts.keyring,
-    });
-    assert.equal(res5.ok, false);
-    assert.equal(res5.code, 'output_mismatch');
-
-    // 3. Swap recipient encryption public key to another keyring
-    const otherKeyring = createUserKeyring(OTHER_SEED);
-    const mutKey = structuredClone(built.artifacts.parameters);
-    const r4k = mutKey.resources[4]!;
-    assert.ok('created' in r4k);
-    r4k.created.witnessData.TokenTransferPersistent!.receiverEncryptionPublicKey = new PublicKey(
-      otherKeyring.encryptionKeyPair.publicKey,
-    ).toBase64();
-    const resKey = verifySwapParametersInvariants({
-      parameters: mutKey,
-      calls: built.artifacts.calls,
-      config,
-      quote,
-      keyring: built.artifacts.keyring,
-    });
-    assert.equal(resKey.ok, false);
-    assert.equal(resKey.code, 'output_mismatch');
-
-    // 4. P1-1 single-field mutations: ① remove senderAuthorizationVerifyingKey
-    const mutNoSenderAuth = structuredClone(built.artifacts.parameters);
-    const r0a = mutNoSenderAuth.resources[0]!;
-    assert.ok('consumed' in r0a);
-    delete (r0a.consumed.witnessData.TokenTransferPersistent as Record<string, unknown>)['senderAuthorizationVerifyingKey'];
+    r4.created.witnessData.TokenTransferPersistent!.receiverEncryptionPublicKey = otherEncB64;
     assert.equal(
       verifySwapParametersInvariants({
-        parameters: mutNoSenderAuth,
+        parameters: p2,
         calls: built.artifacts.calls,
         config,
-        quote,
-        keyring: built.artifacts.keyring,
-      }).ok,
-      false,
-    );
-
-    // 5. P1-1 single-field mutations: ① remove senderEncryptionPublicKey
-    const mutNoSenderEnc = structuredClone(built.artifacts.parameters);
-    const r0e = mutNoSenderEnc.resources[0]!;
-    assert.ok('consumed' in r0e);
-    delete (r0e.consumed.witnessData.TokenTransferPersistent as Record<string, unknown>)['senderEncryptionPublicKey'];
-    assert.equal(
-      verifySwapParametersInvariants({
-        parameters: mutNoSenderEnc,
-        calls: built.artifacts.calls,
-        config,
-        quote,
-        keyring: built.artifacts.keyring,
-      }).ok,
-      false,
-    );
-
-    // 6. P1-1 single-field mutations: ⑤ replace logicRef with ③'s genericCall logicRef
-    const mutLogic = structuredClone(built.artifacts.parameters);
-    const r2orig = mutLogic.resources[2]!;
-    const r4l = mutLogic.resources[4]!;
-    assert.ok('consumed' in r2orig && 'created' in r4l);
-    r4l.created.resource.logicRef = r2orig.consumed.resource.logicRef;
-    assert.equal(
-      verifySwapParametersInvariants({
-        parameters: mutLogic,
-        calls: built.artifacts.calls,
-        config,
-        quote,
-        keyring: built.artifacts.keyring,
-      }).ok,
-      false,
-    );
-
-    // 7. P1-1 single-field mutations: ⑤ replace labelRef with ②'s labelRef
-    const mutLabel = structuredClone(built.artifacts.parameters);
-    const r1orig = mutLabel.resources[1]!;
-    const r4lb = mutLabel.resources[4]!;
-    assert.ok('created' in r1orig && 'created' in r4lb);
-    r4lb.created.resource.labelRef = r1orig.created.resource.labelRef;
-    assert.equal(
-      verifySwapParametersInvariants({
-        parameters: mutLabel,
-        calls: built.artifacts.calls,
-        config,
-        quote,
-        keyring: built.artifacts.keyring,
-      }).ok,
-      false,
-    );
-
-    // 8. P1-1 single-field mutations: ⑤ replace valueRef with ②'s valueRef
-    const mutVal = structuredClone(built.artifacts.parameters);
-    const r1v = mutVal.resources[1]!;
-    const r4v = mutVal.resources[4]!;
-    assert.ok('created' in r1v && 'created' in r4v);
-    r4v.created.resource.valueRef = r1v.created.resource.valueRef;
-    assert.equal(
-      verifySwapParametersInvariants({
-        parameters: mutVal,
-        calls: built.artifacts.calls,
-        config,
-        quote,
-        keyring: built.artifacts.keyring,
-      }).ok,
-      false,
-    );
-
-    // 9. P1-1 single-field mutations: ④ set permit2Data.signature to ''
-    const mutPermitEmpty = structuredClone(built.artifacts.parameters);
-    const r3p = mutPermitEmpty.resources[3]!;
-    assert.ok('consumed' in r3p);
-    r3p.consumed.witnessData.TokenTransferEphemeralWrap!.permit2Data.signature = '';
-    assert.equal(
-      verifySwapParametersInvariants({
-        parameters: mutPermitEmpty,
-        calls: built.artifacts.calls,
-        config,
-        quote,
+        quote: bebopQuote,
         keyring: built.artifacts.keyring,
       }).ok,
       false,
     );
   });
 
-  it('T45: Unsigned sample payload has empty senderAuthorizationSignature and verified 65-byte SDK Permit2 ERC-1271 placeholder', async () => {
-    const { config, quote } = getVerifiedConfigAndQ1();
-    const built = await buildSampleSwapLocally({ config, quote, seed: TEST_SEED });
+  it('T42: Swapping created resource nonces is detected by official two-index nonce recomputation', async () => {
+    const { config, fyndQuote } = getVerifiedDualConfigAndQuotes();
+    const built = await buildSampleSwapLocally({ config, quote: fyndQuote, seed: TEST_SEED_A });
     assert.equal(built.ok, true);
 
-    const r0 = built.artifacts.parameters.resources[0]!;
-    const r3 = built.artifacts.parameters.resources[3]!;
-    assert.ok('consumed' in r0 && 'consumed' in r3);
-    assert.equal(r0.consumed.witnessData.TokenTransferPersistent?.senderAuthorizationSignature, '');
+    const mutated = structuredClone(built.artifacts.parameters);
+    const created = getCreatedResources(mutated);
+    const tmpNonce = created[0]!.resource.nonce;
+    created[0]!.resource.nonce = created[1]!.resource.nonce;
+    created[1]!.resource.nonce = tmpNonce;
 
-    const permit2 = r3.consumed.witnessData.TokenTransferEphemeralWrap?.permit2Data;
-    assert.ok(permit2);
-    assert.equal(verifySdkPlaceholderPermit2(permit2), true);
-    const nonceBytes = decodeStrictBase64(permit2.nonce);
-    const sigBytes = decodeStrictBase64(permit2.signature);
-    assert.equal(nonceBytes?.byteLength, 32);
-    assert.equal(sigBytes?.byteLength, 65);
-    assert.equal(sigBytes![64], 27);
-    assert.equal(sigBytes!.slice(0, 64).every((b) => b === 0), true);
+    const inv = verifySwapParametersInvariants({
+      parameters: mutated,
+      calls: built.artifacts.calls,
+      config,
+      quote: fyndQuote,
+      keyring: built.artifacts.keyring,
+    });
+    assert.equal(inv.ok, false);
+    assert.equal(inv.code, 'created_nonce_mismatch');
+  });
 
-    // Non-placeholder signature (non-zero byte in first 64 bytes) must be rejected
-    const nonPlaceholderSig = new Uint8Array(65);
-    nonPlaceholderSig[0] = 0xab;
-    nonPlaceholderSig[64] = 27;
-    assert.equal(
-      verifySdkPlaceholderPermit2({ ...permit2, signature: toBase64(nonPlaceholderSig) }),
-      false,
+  it('T43: ARM port strict schema rejects extra nested fields, duplicate providers, and generation mismatch', async () => {
+    const { config, fyndQuote } = getVerifiedDualConfigAndQuotes();
+    const callDigest = await computeSwapCallsDigest(config, fyndQuote);
+
+    const validPayload = {
+      type: 'build_swap_batch',
+      generation: 3,
+      config,
+      items: [
+        {
+          bindingToken: 'valid-token-0123456789abcdef',
+          callDigest,
+          quote: fyndQuote,
+        },
+      ],
+    };
+    assert.equal(validateArmPortPayload(validPayload, 3).ok, true);
+
+    // Wrong generation
+    assert.equal(validateArmPortPayload(validPayload, 4).ok, false);
+
+    // Extra nested field inside config
+    const extraInConfig = {
+      ...validPayload,
+      config: { ...config, injectedField: 'leak' },
+    };
+    assert.equal(validateArmPortPayload(extraInConfig, 3).ok, false);
+
+    // Extra nested field inside quote
+    const extraInQuote = {
+      ...validPayload,
+      items: [
+        {
+          ...validPayload.items[0]!,
+          quote: { ...fyndQuote, targetT: '999' },
+        },
+      ],
+    };
+    assert.equal(validateArmPortPayload(extraInQuote, 3).ok, false);
+
+    // Duplicate provider in batch
+    const dupProvider = {
+      ...validPayload,
+      items: [validPayload.items[0]!, { ...validPayload.items[0]!, bindingToken: 'second-token-0123456789abcdef' }],
+    };
+    assert.equal(validateArmPortPayload(dupProvider, 3).ok, false);
+  });
+
+  it('T44: Reversed read/build arrival joins cleanly on full binding match, while swapped provider/digest/token blocks display', () => {
+    const wallMs = REF_RECEIVED_SEC * 1000;
+    const monoMs = 100_000;
+
+    let st = startRefreshGeneration(createInitialState(), wallMs);
+    const bsc = makeSyntheticPublicBsc({ observedWallMs: wallMs, observedMonoMs: monoMs });
+    const fyndQ = makeSyntheticPublicQuote('fynd', { receivedWallMs: wallMs, receivedMonoMs: monoMs });
+    const bebopQ = makeSyntheticPublicQuote('bebop', { receivedWallMs: wallMs, receivedMonoMs: monoMs });
+    const fyndB = makeSyntheticPublicBuild(fyndQ, { builtWallMs: wallMs, builtMonoMs: monoMs });
+    const bebopB = makeSyntheticPublicBuild(bebopQ, { builtWallMs: wallMs, builtMonoMs: monoMs });
+
+    // Build arrives BEFORE read_ready (reversed order!)
+    st = applyBuildBatchResult(
+      st,
+      { generation: st.generation, results: { fynd: { ok: true, summary: fyndB }, bebop: { ok: true, summary: bebopB } } },
+      wallMs,
+      monoMs,
     );
+    assert.equal(st.phase, 'loading', 'Must not display before read_ready also arrives');
 
-    assert.equal(built.artifacts.summary.noOrderSent, true);
-    assert.equal(built.artifacts.summary.sampleOnly, true);
-    assert.ok(built.artifacts.summary.steps[2].detail.includes('placeholder'));
+    st = applyCompareReadReady(
+      st,
+      {
+        generation: st.generation,
+        asset: 'SPYB',
+        preset: 250,
+        bsc,
+        price: null,
+        supportedProviders: ['fynd', 'bebop'],
+        providerStatuses: { fynd: { status: 'verified' }, bebop: { status: 'verified' } },
+        unknownProviders: [],
+        quotes: { fynd: fyndQ, bebop: bebopQ },
+      },
+      wallMs,
+      monoMs,
+    );
+    assert.equal(st.phase, 'ready');
+    assert.equal(deriveCompareView(st, wallMs, monoMs).mode, 'dual');
+
+    // Swapping bindingToken or callDigest prevents join
+    let badSt = startRefreshGeneration(createInitialState(), wallMs);
+    const badDigestBuild = makeSyntheticPublicBuild(fyndQ, {
+      binding: { ...fyndQ.binding, callDigest: `0x${'ff'.repeat(32)}` as Hex },
+    });
+    const badTokenBuild = makeSyntheticPublicBuild(bebopQ, {
+      binding: { ...bebopQ.binding, bindingToken: 'wrong-token-0123456789abcdef' },
+    });
+    badSt = applyCompareReadReady(
+      badSt,
+      {
+        generation: badSt.generation,
+        asset: 'SPYB',
+        preset: 250,
+        bsc,
+        price: null,
+        supportedProviders: ['fynd', 'bebop'],
+        providerStatuses: { fynd: { status: 'verified' }, bebop: { status: 'verified' } },
+        unknownProviders: [],
+        quotes: { fynd: fyndQ, bebop: bebopQ },
+      },
+      wallMs,
+      monoMs,
+    );
+    badSt = applyBuildBatchResult(
+      badSt,
+      {
+        generation: badSt.generation,
+        results: {
+          fynd: { ok: true, summary: badDigestBuild },
+          bebop: { ok: true, summary: badTokenBuild },
+        },
+      },
+      wallMs,
+      monoMs,
+    );
+    assert.equal(badSt.phase, 'local_preview_unavailable');
+    assert.equal(deriveCompareView(badSt, wallMs, monoMs).mode, 'inactive');
   });
 });

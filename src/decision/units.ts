@@ -1,12 +1,14 @@
 /**
- * Pure BigInt + ASCII string decimal math for Cutline.
- * Zero Number round-trips for token quantities, differences, or formatting.
+ * Pure BigInt + ASCII string decimal math for Cutline v2.
+ * Zero Number round-trips for token quantities, differences, or exact formatting.
+ * Ruler/drag calculations are removed in v2 (§3).
  */
 
 export const MAX_U128 = (1n << 128n) - 1n;
 export const MAX_U256 = (1n << 256n) - 1n;
 export const DEFAULT_DECIMALS = 18;
-export const TARGET_ERROR_MESSAGE = 'Enter a positive amount with up to 18 decimals.';
+export const DEFAULT_DISPLAY_DECIMALS = 6;
+export const MAX_DISPLAY_DECIMALS = 8;
 
 export type IntegerParseResult =
   | { readonly ok: true; readonly value: bigint }
@@ -33,50 +35,11 @@ export function parsePositiveIntegerString(
 /**
  * Only exact "0" or "0x0" is accepted for native tx.value in supported swaps.
  */
-export function parseZeroTxValue(raw: string): bigint | null {
+export function parseZeroTxValue(raw: string): 0n | null {
   if (raw === '0' || raw === '0x0') {
     return 0n;
   }
   return null;
-}
-
-export type TargetInputParseResult =
-  | { readonly kind: 'editing' }
-  | { readonly kind: 'invalid'; readonly reason: 'format' | 'zero' | 'precision' | 'overflow'; readonly message: string }
-  | { readonly kind: 'valid'; readonly value: bigint; readonly canonical: string };
-
-/**
- * Parse a user-entered target quantity T in decimal ASCII (integer part required, 0..18 fractional digits, 1..2^128-1).
- * Empty string or trailing dot after valid integer part returns 'editing' so UI waits without a verdict.
- */
-export function parseTargetInput(raw: string, decimals: number = DEFAULT_DECIMALS): TargetInputParseResult {
-  if (raw === '') {
-    return { kind: 'editing' };
-  }
-  // Trailing dot with valid integer part (e.g., "0." or "12.")
-  if (/^(0|[1-9][0-9]*)\.$/.test(raw)) {
-    return { kind: 'editing' };
-  }
-  // Check strict ASCII decimal with required integer part, no spaces/commas/signs/exponents
-  const match = /^(0|[1-9][0-9]*)(?:\.([0-9]+))?$/.exec(raw);
-  if (!match) {
-    return { kind: 'invalid', reason: 'format', message: TARGET_ERROR_MESSAGE };
-  }
-  const intPart = match[1]!;
-  const fracPart = match[2] ?? '';
-  if (fracPart.length > decimals) {
-    return { kind: 'invalid', reason: 'precision', message: TARGET_ERROR_MESSAGE };
-  }
-  const paddedFrac = fracPart.padEnd(decimals, '0');
-  const scale = 10n ** BigInt(decimals);
-  const value = BigInt(intPart) * scale + BigInt(paddedFrac || '0');
-  if (value === 0n) {
-    return { kind: 'invalid', reason: 'zero', message: TARGET_ERROR_MESSAGE };
-  }
-  if (value > MAX_U128) {
-    return { kind: 'invalid', reason: 'overflow', message: TARGET_ERROR_MESSAGE };
-  }
-  return { kind: 'valid', value, canonical: formatUnitsExact(value, decimals) };
 }
 
 /**
@@ -99,190 +62,373 @@ export function formatUnitsExact(amount: bigint, decimals: number = DEFAULT_DECI
   return `${negative ? '-' : ''}${whole.toString()}.${fracStr}`;
 }
 
+export interface RoundedUnitsResult {
+  readonly numericText: string;
+  readonly rounded: boolean;
+  readonly isZero: boolean;
+  readonly isTinyNonZero: boolean;
+  readonly sign: -1 | 0 | 1;
+  readonly usedDecimals: number;
+}
+
 /**
- * Format a unit quantity to a fixed minimum number of fractional digits (for ruler tick alignment).
- * Never truncates significant digits beyond minFracDigits.
+ * Pure BigInt half-up rounding to `maxDecimals` fractional digits (strips trailing zeros).
+ * Never returns "-0". If |amount| > 0 rounds to 0 at `maxDecimals`, flags `isTinyNonZero: true`.
  */
-export function formatUnitsPadded(
+export function roundUnitsHalfUp(
   amount: bigint,
   decimals: number = DEFAULT_DECIMALS,
-  minFracDigits: number = 0,
-): string {
-  const exact = formatUnitsExact(amount, decimals);
-  if (minFracDigits <= 0) {
-    return exact;
-  }
-  const dotIdx = exact.indexOf('.');
-  if (dotIdx === -1) {
-    return `${exact}.${'0'.repeat(minFracDigits)}`;
-  }
-  const currentFrac = exact.length - dotIdx - 1;
-  if (currentFrac >= minFracDigits) {
-    return exact;
-  }
-  return `${exact}${'0'.repeat(minFracDigits - currentFrac)}`;
-}
-
-export type VerdictKind = 'below' | 'above' | 'exact';
-
-export interface TargetComparison {
-  readonly verdict: VerdictKind;
-  readonly headline: 'Below target' | 'Above target' | 'Exact match';
-  readonly signedDelta: bigint;
-  readonly absDelta: bigint;
-  readonly exactDeltaText: string;
-}
-
-export function compareTarget(outputM: bigint, targetT: bigint, decimals: number = DEFAULT_DECIMALS): TargetComparison {
-  const signedDelta = outputM - targetT;
-  if (signedDelta < 0n) {
-    const absDelta = -signedDelta;
+  maxDecimals: number = DEFAULT_DISPLAY_DECIMALS,
+): RoundedUnitsResult {
+  if (amount === 0n) {
     return {
-      verdict: 'below',
-      headline: 'Below target',
-      signedDelta,
-      absDelta,
-      exactDeltaText: formatUnitsExact(absDelta, decimals),
+      numericText: '0',
+      rounded: false,
+      isZero: true,
+      isTinyNonZero: false,
+      sign: 0,
+      usedDecimals: 0,
     };
   }
-  if (signedDelta > 0n) {
+
+  const sign: -1 | 1 = amount < 0n ? -1 : 1;
+  const abs = sign < 0 ? -amount : amount;
+
+  if (decimals <= maxDecimals) {
     return {
-      verdict: 'above',
-      headline: 'Above target',
-      signedDelta,
-      absDelta: signedDelta,
-      exactDeltaText: formatUnitsExact(signedDelta, decimals),
+      numericText: formatUnitsExact(abs, decimals),
+      rounded: false,
+      isZero: false,
+      isTinyNonZero: false,
+      sign,
+      usedDecimals: decimals,
     };
   }
+
+  const drop = decimals - maxDecimals;
+  const divisor = 10n ** BigInt(drop);
+  const quotient = abs / divisor;
+  const rem = abs % divisor;
+  const roundedUp = rem * 2n >= divisor ? quotient + 1n : quotient;
+  const wasRounded = rem !== 0n;
+
+  if (roundedUp === 0n) {
+    return {
+      numericText: '0',
+      rounded: true,
+      isZero: false,
+      isTinyNonZero: true,
+      sign,
+      usedDecimals: maxDecimals,
+    };
+  }
+
+  const displayScale = 10n ** BigInt(maxDecimals);
+  const whole = roundedUp / displayScale;
+  const frac = roundedUp % displayScale;
+  const numericText =
+    frac === 0n
+      ? whole.toString()
+      : `${whole.toString()}.${frac.toString().padStart(maxDecimals, '0').replace(/0+$/, '')}`;
+
   return {
-    verdict: 'exact',
-    headline: 'Exact match',
-    signedDelta: 0n,
-    absDelta: 0n,
-    exactDeltaText: '0',
+    numericText,
+    rounded: wasRounded,
+    isZero: false,
+    isTinyNonZero: false,
+    sign,
+    usedDecimals: maxDecimals,
   };
 }
 
-export interface RulerScale {
-  readonly rulerEnabled: boolean;
-  readonly baseStepQ: bigint;
-  readonly stepQ: bigint;
-  readonly expansionMultiplier: bigint;
-  readonly centerC: bigint;
-  readonly min: bigint;
-  readonly max: bigint;
-  readonly defaultSampleTarget: bigint;
-  readonly tickFracDigits: number;
+/**
+ * Human-readable token amount display (§4):
+ * - Default up to 6 fractional digits, trailing zeros stripped, `≈` prefix when rounded.
+ * - Escalates up to 8 decimals if a non-zero value rounds to 0 at 6 decimals.
+ * - Preserves sign & unit for tiny non-zero values (<0.00000001) and NEVER produces "-0".
+ */
+export function formatTokenDisplay(
+  amount: bigint,
+  symbol: string,
+  options?: {
+    readonly decimals?: number;
+    readonly maxDecimals?: number;
+    readonly signed?: boolean;
+  },
+): string {
+  const decimals = options?.decimals ?? DEFAULT_DECIMALS;
+  const initialMax = Math.min(MAX_DISPLAY_DECIMALS, options?.maxDecimals ?? DEFAULT_DISPLAY_DECIMALS);
+  const signed = options?.signed ?? false;
+
+  if (amount === 0n) {
+    return `0 ${symbol}`;
+  }
+
+  let res = roundUnitsHalfUp(amount, decimals, initialMax);
+  if (res.isTinyNonZero && initialMax < MAX_DISPLAY_DECIMALS) {
+    res = roundUnitsHalfUp(amount, decimals, MAX_DISPLAY_DECIMALS);
+  }
+
+  const signPrefix = res.sign < 0 ? '-' : signed ? '+' : '';
+  if (res.isTinyNonZero) {
+    const threshold = `0.${'0'.repeat(MAX_DISPLAY_DECIMALS - 1)}1`;
+    return `${signPrefix}<${threshold} ${symbol}`;
+  }
+
+  const approx = res.rounded ? '≈' : '';
+  return `${signPrefix}${approx}${res.numericText} ${symbol}`;
 }
 
-function decimalDigitCount(value: bigint): number {
-  return value.toString().length;
-}
-
-function fractionDigitsForStep(step: bigint, decimals: number): number {
-  const str = formatUnitsExact(step, decimals);
-  const dot = str.indexOf('.');
-  return dot === -1 ? 0 : str.length - dot - 1;
+export interface FormattedDelta {
+  readonly atomic: bigint;
+  readonly sign: -1 | 0 | 1;
+  readonly exactText: string;
+  readonly absDisplay: string;
+  readonly signedDisplay: string;
+  readonly isTiny: boolean;
+  readonly differenceNote: string | null;
 }
 
 /**
- * Compute linear zoomed ruler parameters strictly in BigInt.
- * Spec §2.9:
- * - d = decimal digits of M
- * - Q = 10^max(0, d - 4) atomic units
- * - C = floor(M / Q) * Q
- * - Initial sample T = C + Q
- * - Default bounds [C - 4Q, C + 4Q]
- * - Out-of-range valid target expands symmetrically by integer multiplier k >= 1 while keeping C fixed.
- * - If C - 4*step <= 0 or C + 4*step > MAX_U128, rulerEnabled = false (input-only fallback).
+ * Format a BigInt route difference (Δwrap or Δquote) without losing direction or distorting tiny diffs to 0 (T26).
  */
-export function computeRulerScale(
-  outputM: bigint,
-  targetT?: bigint | null,
+export function formatComparisonDelta(
+  delta: bigint,
+  symbol: string,
   decimals: number = DEFAULT_DECIMALS,
-): RulerScale {
-  const d = decimalDigitCount(outputM);
-  const exp = Math.max(0, d - 4);
-  const baseStepQ = 10n ** BigInt(exp);
-  const centerC = (outputM / baseStepQ) * baseStepQ;
-  const defaultSampleTarget = centerC + baseStepQ <= MAX_U128 ? centerC + baseStepQ : outputM;
+): FormattedDelta {
+  if (delta === 0n) {
+    return {
+      atomic: 0n,
+      sign: 0,
+      exactText: '0',
+      absDisplay: `0 ${symbol}`,
+      signedDisplay: `0 ${symbol}`,
+      isTiny: false,
+      differenceNote: null,
+    };
+  }
 
-  let multiplier = 1n;
-  if (targetT !== undefined && targetT !== null && targetT > 0n) {
-    const dist = targetT >= centerC ? targetT - centerC : centerC - targetT;
-    const baseHalfSpan = 4n * baseStepQ;
-    if (dist > baseHalfSpan) {
-      multiplier = (dist + baseHalfSpan - 1n) / baseHalfSpan;
+  const sign: -1 | 1 = delta < 0n ? -1 : 1;
+  const abs = sign < 0 ? -delta : delta;
+  const exactText = formatUnitsExact(delta, decimals);
+
+  let res = roundUnitsHalfUp(abs, decimals, DEFAULT_DISPLAY_DECIMALS);
+  if (res.isTinyNonZero) {
+    res = roundUnitsHalfUp(abs, decimals, MAX_DISPLAY_DECIMALS);
+  }
+
+  if (res.isTinyNonZero) {
+    const threshold = `0.${'0'.repeat(MAX_DISPLAY_DECIMALS - 1)}1`;
+    const prefix = sign > 0 ? '+' : '-';
+    return {
+      atomic: delta,
+      sign,
+      exactText,
+      absDisplay: `<${threshold} ${symbol}`,
+      signedDisplay: `${prefix}<${threshold} ${symbol}`,
+      isTiny: true,
+      differenceNote: `Difference <${threshold} ${symbol}`,
+    };
+  }
+
+  const approx = res.rounded ? '≈' : '';
+  const prefix = sign > 0 ? '+' : '-';
+  return {
+    atomic: delta,
+    sign,
+    exactText,
+    absDisplay: `${approx}${res.numericText} ${symbol}`,
+    signedDisplay: `${prefix}${approx}${res.numericText} ${symbol}`,
+    isTiny: false,
+    differenceNote: null,
+  };
+}
+
+/**
+ * Format two distinct amounts for side-by-side display, expanding precision from 6 up to 8 decimals
+ * if rounded 6-decimal outputs collide (§4).
+ */
+export function formatDistinctPair(
+  a: bigint,
+  b: bigint,
+  symbol: string,
+  decimals: number = DEFAULT_DECIMALS,
+): {
+  readonly aText: string;
+  readonly bText: string;
+  readonly decimalsUsed: number;
+  readonly tieNote: string | null;
+} {
+  if (a === b) {
+    const t = formatTokenDisplay(a, symbol, { decimals, maxDecimals: DEFAULT_DISPLAY_DECIMALS });
+    return { aText: t, bText: t, decimalsUsed: DEFAULT_DISPLAY_DECIMALS, tieNote: null };
+  }
+
+  for (let d = DEFAULT_DISPLAY_DECIMALS; d <= MAX_DISPLAY_DECIMALS; d++) {
+    const aRound = roundUnitsHalfUp(a, decimals, d);
+    const bRound = roundUnitsHalfUp(b, decimals, d);
+    const sameDigits =
+      aRound.sign === bRound.sign &&
+      aRound.isTinyNonZero === bRound.isTinyNonZero &&
+      aRound.numericText === bRound.numericText;
+    if (!sameDigits) {
+      const aText = formatTokenDisplay(a, symbol, { decimals, maxDecimals: d });
+      const bText = formatTokenDisplay(b, symbol, { decimals, maxDecimals: d });
+      return { aText, bText, decimalsUsed: d, tieNote: null };
     }
   }
 
-  const stepQ = baseStepQ * multiplier;
-  const halfSpan = 4n * stepQ;
-  const min = centerC - halfSpan;
-  const max = centerC + halfSpan;
-  const rulerEnabled = min > 0n && max <= MAX_U128 && max > min;
-  const tickFracDigits = fractionDigitsForStep(baseStepQ, decimals);
+  const aText = formatTokenDisplay(a, symbol, { decimals, maxDecimals: MAX_DISPLAY_DECIMALS });
+  const bText = formatTokenDisplay(b, symbol, { decimals, maxDecimals: MAX_DISPLAY_DECIMALS });
+  const threshold = `0.${'0'.repeat(MAX_DISPLAY_DECIMALS - 1)}1`;
+  return {
+    aText,
+    bText,
+    decimalsUsed: MAX_DISPLAY_DECIMALS,
+    tieNote: `Difference <${threshold} ${symbol}`,
+  };
+}
+
+export type RouteRelation = 'higher' | 'lower' | 'same';
+
+export interface RouteComparisonMetrics {
+  readonly deltaWrap: bigint;
+  readonly deltaQuote: bigint;
+  readonly rankingInverted: boolean;
+  readonly otherWrapRelation: RouteRelation;
+  readonly otherQuoteRelation: RouteRelation;
+  readonly wrapDeltaFormatted: FormattedDelta;
+  readonly quoteDeltaFormatted: FormattedDelta;
+  readonly headlineReason: string;
+}
+
+function providerDisplayName(provider: 'fynd' | 'bebop'): string {
+  return provider === 'bebop' ? 'Bebop' : 'Fynd';
+}
+
+/**
+ * Compute pure BigInt route deltas before any rounding (§2.1 #6, T24–T26):
+ *   Δwrap  = other.minBuyAmount - selected.minBuyAmount
+ *   Δquote = other.buyAmount    - selected.buyAmount
+ * Ranking is inverted strictly when Δwrap and Δquote have opposite signs.
+ */
+export function computeRouteComparison(params: {
+  readonly selectedProvider: 'fynd' | 'bebop';
+  readonly otherProvider: 'fynd' | 'bebop';
+  readonly selected: { readonly buyAmount: bigint; readonly minBuyAmount: bigint };
+  readonly other: { readonly buyAmount: bigint; readonly minBuyAmount: bigint };
+  readonly symbol: string;
+  readonly decimals?: number;
+}): RouteComparisonMetrics {
+  const decimals = params.decimals ?? DEFAULT_DECIMALS;
+  const deltaWrap = params.other.minBuyAmount - params.selected.minBuyAmount;
+  const deltaQuote = params.other.buyAmount - params.selected.buyAmount;
+
+  const rankingInverted =
+    (deltaWrap > 0n && deltaQuote < 0n) || (deltaWrap < 0n && deltaQuote > 0n);
+
+  const otherWrapRelation: RouteRelation =
+    deltaWrap > 0n ? 'higher' : deltaWrap < 0n ? 'lower' : 'same';
+  const otherQuoteRelation: RouteRelation =
+    deltaQuote > 0n ? 'higher' : deltaQuote < 0n ? 'lower' : 'same';
+
+  const wrapDeltaFormatted = formatComparisonDelta(deltaWrap, params.symbol, decimals);
+  const quoteDeltaFormatted = formatComparisonDelta(deltaQuote, params.symbol, decimals);
+
+  const selectedName = providerDisplayName(params.selectedProvider);
+  const otherName = providerDisplayName(params.otherProvider);
+
+  let headlineReason: string;
+  if (deltaWrap > 0n && deltaQuote < 0n) {
+    headlineReason = `${otherName} wraps ${wrapDeltaFormatted.absDisplay} more, despite a lower quote.`;
+  } else if (deltaWrap < 0n && deltaQuote > 0n) {
+    headlineReason = `${selectedName} wraps ${wrapDeltaFormatted.absDisplay} more, despite a lower quote.`;
+  } else if (deltaWrap > 0n) {
+    headlineReason = `${otherName} wraps ${wrapDeltaFormatted.absDisplay} more.`;
+  } else if (deltaWrap < 0n) {
+    headlineReason = `${selectedName} wraps ${wrapDeltaFormatted.absDisplay} more.`;
+  } else if (deltaQuote === 0n) {
+    headlineReason = 'Same wrap amount and same quote.';
+  } else {
+    headlineReason = 'Same wrap amount despite different headline quotes.';
+  }
 
   return {
-    rulerEnabled,
-    baseStepQ,
-    stepQ,
-    expansionMultiplier: multiplier,
-    centerC,
-    min,
-    max,
-    defaultSampleTarget,
-    tickFracDigits,
+    deltaWrap,
+    deltaQuote,
+    rankingInverted,
+    otherWrapRelation,
+    otherQuoteRelation,
+    wrapDeltaFormatted,
+    quoteDeltaFormatted,
+    headlineReason,
   };
 }
 
 /**
- * Convert a BigInt quantity to a linear [0, 1] fraction on [min, max] without BigInt->Number overflow.
+ * Format a post-switch delta anchored to the previous provider (§2.1 #6):
+ * e.g. "+≈0.002914 SPYB vs Fynd" or "-<0.00000001 SPYB vs Bebop".
  */
-export function valueToRatio(value: bigint, min: bigint, max: bigint): number {
-  if (max <= min) {
-    return 0.5;
+export function formatDeltaVsBaseline(
+  currentMinBuy: bigint,
+  baselineMinBuy: bigint,
+  baselineProvider: 'fynd' | 'bebop',
+  symbol: string,
+  decimals: number = DEFAULT_DECIMALS,
+): string {
+  const delta = currentMinBuy - baselineMinBuy;
+  const formatted = formatComparisonDelta(delta, symbol, decimals);
+  const baseName = providerDisplayName(baselineProvider);
+  if (delta === 0n) {
+    return `Same wrap vs ${baseName}`;
   }
-  const clamped = value < min ? min : value > max ? max : value;
-  const PRECISION = 10_000_000n;
-  const scaled = ((clamped - min) * PRECISION) / (max - min);
-  return Number(scaled) / Number(PRECISION);
+  return `${formatted.signedDisplay} vs ${baseName}`;
 }
 
 /**
- * Exact x-coordinate in SVG user space [leftX, rightX] (default 240..1200 for 1440×900).
+ * Convert an atomic token quantity (or atomic delta) to an approximate USD display string
+ * by applying the unit USD price ONCE directly to the atomic BigInt (T27–T28).
+ * Never produces "-$0.00". Returns null if usdPrice is invalid/non-positive.
  */
-export function valueToSvgX(
-  value: bigint,
-  min: bigint,
-  max: bigint,
-  leftX: number = 240,
-  rightX: number = 1200,
-): number {
-  return leftX + valueToRatio(value, min, max) * (rightX - leftX);
-}
-
-/**
- * Snap a linear [0, 1] pointer ratio to a fine integer subdivision on the ruler (40 subdivisions = 0.2 * stepQ, or 1 atomic unit minimum).
- */
-export function ratioToSnappedValue(ratio: number, scale: RulerScale): bigint {
-  const clampedRatio = Math.max(0, Math.min(1, ratio));
-  const subDivisions = 40n; // 8 major Q intervals * 5 minor ticks per Q = 40 ticks across the ruler
-  const fineStep = scale.stepQ >= 5n ? scale.stepQ / 5n : 1n;
-  const totalSteps = (scale.max - scale.min) / fineStep;
-  const index = BigInt(Math.round(clampedRatio * Number(totalSteps > 0n ? totalSteps : subDivisions)));
-  const candidate = scale.min + index * fineStep;
-  if (candidate < scale.min) return scale.min;
-  if (candidate > scale.max) return scale.max;
-  return candidate;
-}
-
-/**
- * Compute one keyboard arrow nudge step (1 minor tick = Q/5, or shift = Q).
- */
-export function keyboardStepAmount(scale: RulerScale, shiftKey: boolean): bigint {
-  if (shiftKey) {
-    return scale.stepQ;
+export function formatUsdEquivalent(
+  atomicAmount: bigint,
+  usdPrice: number,
+  options?: {
+    readonly decimals?: number;
+    readonly signed?: boolean;
+  },
+): string | null {
+  if (!Number.isFinite(usdPrice) || usdPrice <= 0) {
+    return null;
   }
-  return scale.stepQ >= 5n ? scale.stepQ / 5n : 1n;
+  const decimals = options?.decimals ?? DEFAULT_DECIMALS;
+  const signed = options?.signed ?? false;
+
+  if (atomicAmount === 0n) {
+    return '≈$0.00';
+  }
+
+  // Scale USD price to 1e8 integer units (pure BigInt multiplication afterward, zero intermediate token rounding)
+  const PRICE_SCALE = 100_000_000n;
+  const priceScaled = BigInt(Math.round(usdPrice * 1e8));
+  if (priceScaled <= 0n) {
+    return null;
+  }
+
+  const sign = atomicAmount < 0n ? -1 : 1;
+  const abs = sign < 0 ? -atomicAmount : atomicAmount;
+  const numerator = abs * priceScaled * 100n; // in cents * (10^decimals * PRICE_SCALE)
+  const denominator = 10n ** BigInt(decimals) * PRICE_SCALE;
+  const cents = (numerator + denominator / 2n) / denominator;
+
+  const signPrefix = sign < 0 ? '-' : signed ? '+' : '';
+  if (cents === 0n) {
+    return `${signPrefix}≈<$0.01`;
+  }
+
+  const dollars = cents / 100n;
+  const remCents = (cents % 100n).toString().padStart(2, '0');
+  const dollarsStr = dollars.toString().replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+  return `${signPrefix}≈$${dollarsStr}.${remCents}`;
 }
