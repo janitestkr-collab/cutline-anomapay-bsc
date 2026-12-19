@@ -1,39 +1,38 @@
 /**
- * Headless Chrome E2E verification for Cutline (zero external browser packages; uses Node 24 WebSocket + CDP).
+ * Headless Chrome CDP verification suite for Cutline v2 (T60, L01, L03, L04, L06, L07, L08).
+ * Zero external browser packages — uses Node 24 built-in WebSocket + Chrome DevTools Protocol.
  * Verifies:
- * - Production dist/ served with APPENDED public/_headers CSP (like Cloudflare Pages/Workers Assets) & application/wasm MIME
- * - Worker auto-attach paused until Network/Runtime/Log enabled (deterministic first-run WASM capture)
- * - Real live quote + real browser ARM WASM build (same-origin 200 application/wasm)
- * - 0 network requests while dragging, focusing, typing, pressing Escape, testing Exact match, and clicking Reset
- * - Strict DOM/slider/verdict sync under focus + paste + Escape (P0-1)
- * - Trace disclosure assertions including Exact atomic match & No order sent (P1-9)
- * - 1440x900 zero vertical scrollbar + 0px horizontal overflow across 1440x900, 1366x768, 390x844, 360x800
- * - Mobile >=44x44 CSS px handle hit target on 390x844 and 360x800 (P2-1)
- * - Lifecycle: pagehide wipe -> pageshow(persisted=true) recovery -> post-restore expiry watchdog -> offline/online (P0-2)
- * - 0 console errors & 0 uncaught page errors
+ * - Production dist/ served with Cloudflare-style appended public/_headers CSP & application/wasm MIME
+ * - Zero .map source maps in dist/
+ * - Real live browser reads + real same-origin ARM WASM build (L01)
+ * - Ramp Split Boundary Ledger layout, tokens, weight 400, tabular-nums, hidden initial Undo,
+ *   detached off-chain quote + live expiry below closing ledger hairline, and 2-sentence Scope footer
+ * - Zero-network route switch (Fynd <-> Bebop) within <500ms + no aria-live tick spam + no DOM rebuild on tick (L03, L08)
+ * - Single-provider asset (AAPLB) + Undo restoration (L04)
+ * - Keyboard-accessible two-tab Proof Inspector (ArrowRight/Left, Escape focus return, Copy public summary,
+ *   Use example with 0 requests, Check receipt + Galileo cross-check) (T60, L06)
+ * - Responsive 1440x900, 1366x768, 390x844, 360x800 (0px overflow, >=44px targets), 200% zoom vertical pairs,
+ *   prefers-reduced-motion instant transitions (T60)
+ * - BFCache pagehide/pageshow wipe & recovery, expiry watchdog, offline/online lifecycle (L07)
+ * - 0 console errors & 0 uncaught page errors; deletes temp Chrome profile cleanly.
  */
 
 import http from 'node:http';
-import { createHash, createHmac } from 'node:crypto';
 import { spawn } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs';
 import { extname, join, resolve } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
-import { build as viteBuild } from 'vite';
-import { encodeFunctionData } from 'viem';
-import { handleReadonlyRelayRequest } from '../../edge/readonly.ts';
-import { BEBOP_ROUTER_SWAP_ABI } from '../../src/read/abi.ts';
 import { PINS } from '../../src/read/registry.ts';
-import {
-  Q1_BEBOP_AMOUNT,
-  Q2_BEBOP_AMOUNT,
-  makeSyntheticBscPinnedBatch,
-  makeSyntheticBscPostHeaderBatch,
-  makeSyntheticConfigAll,
-  makeSyntheticHistoricalFixtures,
-  makeSyntheticQuoteResponse,
-} from '../fixtures/synthetic.ts';
 
 const REPO_ROOT = resolve(fileURLToPath(new URL('../../', import.meta.url)));
 const DIST_DIR = join(REPO_ROOT, 'dist');
@@ -56,6 +55,20 @@ function findChrome() {
   throw new Error('Could not locate Chrome/Edge binary for headless verification.');
 }
 
+function findSourceMaps(dir) {
+  const maps = [];
+  for (const entry of readdirSync(dir)) {
+    const full = join(dir, entry);
+    const st = statSync(full);
+    if (st.isDirectory()) {
+      maps.push(...findSourceMaps(full));
+    } else if (entry.endsWith('.map')) {
+      maps.push(full);
+    }
+  }
+  return maps;
+}
+
 function parseHeadersFile(filePath) {
   const text = readFileSync(filePath, 'utf8');
   const rules = [];
@@ -67,6 +80,11 @@ function parseHeadersFile(filePath) {
       current = { pattern: line.trim(), headers: [] };
       rules.push(current);
     } else if (current) {
+      const trimmed = line.trim();
+      if (trimmed.startsWith('!')) {
+        current.headers.push(['!unset', trimmed.slice(1).trim()]);
+        continue;
+      }
       const idx = line.indexOf(':');
       if (idx !== -1) {
         current.headers.push([line.slice(0, idx).trim(), line.slice(idx + 1).trim()]);
@@ -81,6 +99,9 @@ function matchPattern(pattern, pathname) {
   if (pattern.endsWith('*.wasm')) {
     return pathname.startsWith(pattern.slice(0, -6)) && pathname.endsWith('.wasm');
   }
+  if (pattern.endsWith('*.html')) {
+    return pathname.endsWith('.html');
+  }
   return pattern === pathname;
 }
 
@@ -93,36 +114,12 @@ const MIME_MAP = {
   '.json': 'application/json',
 };
 
-function startStaticServer(distDir = DIST_DIR, options = {}) {
+function startStaticServer(distDir = DIST_DIR) {
   const headerRules = parseHeadersFile(join(distDir, '_headers'));
   return new Promise((resolveServer) => {
-    const server = http.createServer(async (req, res) => {
+    const server = http.createServer((req, res) => {
       try {
         const urlPath = (req.url || '/').split('?')[0];
-        if (urlPath === '/__bfcache-blank.html') {
-          res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-          res.end('<!doctype html><html><head><title>blank</title></head><body>blank</body></html>');
-          return;
-        }
-        if (options.relayHandler && urlPath.startsWith('/read/')) {
-          const addr = server.address();
-          const reqUrl = `http://127.0.0.1:${addr.port}${req.url || urlPath}`;
-          const webReq = new Request(reqUrl, {
-            method: req.method || 'GET',
-            headers: Object.entries(req.headers).flatMap(([k, v]) =>
-              Array.isArray(v) ? v.map((val) => [k, val]) : v !== undefined ? [[k, v]] : [],
-            ),
-          });
-          const webResp = await options.relayHandler(webReq);
-          const hdrs = {};
-          webResp.headers.forEach((v, k) => {
-            hdrs[k] = v;
-          });
-          res.writeHead(webResp.status, hdrs);
-          res.end(Buffer.from(await webResp.arrayBuffer()));
-          return;
-        }
-
         const rel = urlPath === '/' ? 'index.html' : urlPath.replace(/^\/+/, '');
         const fullPath = resolve(distDir, rel);
         if (!fullPath.startsWith(distDir) || !existsSync(fullPath)) {
@@ -131,11 +128,15 @@ function startStaticServer(distDir = DIST_DIR, options = {}) {
           return;
         }
 
-        // Append duplicate headers across matching rules exactly like Cloudflare Pages / Workers Assets (P1-6)
+        // Apply Cloudflare Pages / Workers Assets _headers semantics (supports `! Header` unset + append)
         const collected = new Map();
         for (const rule of headerRules) {
           if (matchPattern(rule.pattern, urlPath)) {
             for (const [k, v] of rule.headers) {
+              if (k === '!unset') {
+                collected.delete(v.toLowerCase());
+                continue;
+              }
               const lower = k.toLowerCase();
               const prev = collected.get(lower);
               if (!prev) {
@@ -216,7 +217,7 @@ class CdpClient {
   }
 }
 
-async function waitForJson(url, timeoutMs = 15000) {
+async function waitForJson(url, timeoutMs = 15_000) {
   const start = Date.now();
   while (Date.now() - start < timeoutMs) {
     try {
@@ -230,32 +231,52 @@ async function waitForJson(url, timeoutMs = 15000) {
   throw new Error(`Timed out waiting for ${url}`);
 }
 
-async function waitForComparable(evalJs, timeoutMs = 25_000) {
+async function waitForActiveState(evalJs, timeoutMs = 25_000) {
   const deadline = Date.now() + timeoutMs;
-  let state = null;
+  let snap = null;
   while (Date.now() < deadline) {
-    state = await evalJs(`(() => ({
-      verdict: document.getElementById('verdict-heading')?.textContent?.trim() || '',
-      state: document.getElementById('verdict-heading')?.dataset?.state || '',
-      delta: document.getElementById('delta-line')?.textContent?.trim() || '',
-      meta: document.getElementById('meta-line')?.textContent?.trim() || '',
-      wouldWrap: document.querySelector('.output-readout-value')?.textContent?.trim() || '',
-      targetVal: document.getElementById('cutline-target-input')?.value || '',
-      sliderText: document.querySelector('.ruler-handle-hit')?.getAttribute('aria-valuetext') || '',
-      scrollW: document.documentElement?.scrollWidth || 0,
+    snap = await evalJs(`(() => ({
+      state: document.getElementById('wrap-figure')?.dataset?.state || '',
+      wrapFigure: document.getElementById('wrap-figure')?.textContent?.trim() || '',
+      provider: document.getElementById('hero-provider')?.textContent?.trim() || '',
+      pair: document.getElementById('hero-pair')?.textContent?.trim() || '',
+      reason: document.getElementById('delta-reason')?.textContent?.trim() || '',
+      ctaText: document.getElementById('primary-cta')?.textContent?.trim() || '',
+      ctaDisabled: Boolean(document.getElementById('primary-cta')?.disabled),
+      undoHidden: Boolean(document.getElementById('undo-btn')?.hidden),
+      approvalNum: document.getElementById('ledger-approval-num')?.textContent?.trim() || '',
+      approvalUnit: document.getElementById('ledger-approval-unit')?.textContent?.trim() || '',
+      wrapNum: document.getElementById('ledger-wrap-num')?.textContent?.trim() || '',
+      wrapUnit: document.getElementById('ledger-wrap-unit')?.textContent?.trim() || '',
+      offchainQuote: document.getElementById('offchain-quote-line')?.textContent?.trim() || '',
+      offchainExpiry: document.getElementById('offchain-expiry-text')?.textContent?.trim() || '',
+      scrollW: document.documentElement.scrollWidth,
       innerW: window.innerWidth,
-      scrollH: document.documentElement?.scrollHeight || 0,
-      innerH: window.innerHeight
+      scrollH: document.documentElement.scrollHeight,
+      innerH: window.innerHeight,
     }))()`);
-    if (state.state === 'comparable') return state;
+    if (snap.state === 'dual' || snap.state === 'single') return snap;
     await new Promise((r) => setTimeout(r, 250));
   }
-  throw new Error(`App did not reach comparable state. Last state: ${JSON.stringify(state)}`);
+  throw new Error(`App did not reach active dual/single state. Last snapshot: ${JSON.stringify(snap)}`);
+}
+
+async function saveShot(cdp, name, options = {}) {
+  if (!QA_DIR) return;
+  const res = await cdp.send('Page.captureScreenshot', {
+    format: 'png',
+    ...(options.full ? { captureBeyondViewport: true } : {}),
+  });
+  writeFileSync(join(QA_DIR, name), Buffer.from(res.data, 'base64'));
 }
 
 async function main() {
   if (!existsSync(join(DIST_DIR, 'index.html'))) {
     throw new Error('dist/index.html missing. Run `npm run build` first.');
+  }
+  const sourceMaps = findSourceMaps(DIST_DIR);
+  if (sourceMaps.length > 0) {
+    throw new Error(`Unexpected .map files in dist/: ${sourceMaps.join(', ')}`);
   }
   if (QA_DIR) {
     mkdirSync(QA_DIR, { recursive: true });
@@ -263,11 +284,11 @@ async function main() {
 
   const { server, port } = await startStaticServer();
   const baseUrl = `http://127.0.0.1:${port}/`;
-  const userDataDir = mkdtempSync(join(tmpdir(), 'cutline-chrome-'));
+  const userDataDir = mkdtempSync(join(tmpdir(), 'cutline-v2-chrome-'));
   const debugPort = 9300 + Math.floor(Math.random() * 500);
   const chromeBin = findChrome();
 
-  // Verify non-overlapping single CSP header per route directly against the appending static server (P1-6)
+  // Verify non-overlapping single CSP header per route (L01)
   for (const pathCheck of ['/', '/index.html', '/assets/network.worker.js', '/assets/arm.worker.js']) {
     const resp = await fetch(`http://127.0.0.1:${port}${pathCheck}`);
     if (resp.status !== 200) {
@@ -276,6 +297,9 @@ async function main() {
     const rawCsp = resp.headers.get('content-security-policy') || '';
     if (!rawCsp || rawCsp.includes(',')) {
       throw new Error(`Expected single non-merged CSP header for ${pathCheck}, got: ${rawCsp}`);
+    }
+    if ((pathCheck === '/' || pathCheck === '/index.html') && !rawCsp.includes("connect-src 'none'")) {
+      throw new Error(`Expected connect-src 'none' on ${pathCheck}, got: ${rawCsp}`);
     }
     await resp.arrayBuffer();
   }
@@ -303,10 +327,14 @@ async function main() {
 
     const consoleErrors = [];
     const pageErrors = [];
-    const allRequests = [];
+    const mainThreadExternalRequests = [];
     const wasmResponses = [];
-    let recordingLocalEditRequests = false;
-    const localEditRequests = [];
+    let recordingSwitchRequests = false;
+    const switchRequests = [];
+    let recordingExampleFillRequests = false;
+    const exampleFillRequests = [];
+
+    const mainSessionId = undefined;
 
     cdp.on('Runtime.consoleAPICalled', (p) => {
       if (p.type === 'error') {
@@ -321,11 +349,29 @@ async function main() {
         consoleErrors.push(p.entry.text || 'Log error');
       }
     });
-    cdp.on('Network.requestWillBeSent', (p) => {
-      const entry = { url: p.request.url, method: p.request.method };
-      allRequests.push(entry);
-      if (recordingLocalEditRequests) {
-        localEditRequests.push(entry);
+    cdp.on('Network.requestWillBeSent', (p, sid) => {
+      const url = p.request.url;
+      const isExternal = !url.startsWith(baseUrl) && !url.startsWith('data:');
+      if (isExternal) {
+        const initiatorUrl =
+          p.initiator?.url ||
+          p.initiator?.stack?.callFrames?.[0]?.url ||
+          p.initiator?.stack?.parent?.callFrames?.[0]?.url ||
+          '';
+        const isPreflight = p.initiator?.type === 'preflight' || p.request.method === 'OPTIONS';
+        const isWorkerOrigin =
+          sid !== mainSessionId ||
+          isPreflight ||
+          initiatorUrl.includes('network.worker.js');
+        if (!isWorkerOrigin) {
+          mainThreadExternalRequests.push({ url, initiatorUrl, initiatorType: p.initiator?.type, type: p.type, sid });
+        }
+      }
+      if (recordingSwitchRequests) {
+        switchRequests.push({ url, method: p.request.method });
+      }
+      if (recordingExampleFillRequests) {
+        exampleFillRequests.push({ url, method: p.request.method });
       }
     });
     cdp.on('Network.responseReceived', (p) => {
@@ -337,19 +383,18 @@ async function main() {
         });
       }
     });
-    // Pause workers on start, attach Network/Runtime/Log first, then resume (P1-9)
     cdp.on('Target.attachedToTarget', async (p) => {
       try {
         await cdp.send('Network.enable', {}, p.sessionId);
         await cdp.send('Runtime.enable', {}, p.sessionId);
         await cdp.send('Log.enable', {}, p.sessionId);
       } catch {
-        // Ignore short-lived targets
+        // ignore short-lived workers
       } finally {
         try {
           await cdp.send('Runtime.runIfWaitingForDebugger', {}, p.sessionId);
         } catch {
-          // Ignore if target closed
+          // ignore if worker exited
         }
       }
     });
@@ -381,130 +426,268 @@ async function main() {
       return r.result?.value;
     };
 
-    // 1. Initial live load -> Below target
-    const initialState = await waitForComparable(evalJs, 25_000);
-    if (initialState.verdict !== 'Below target') {
-      throw new Error(`Expected initial Below target, got: ${JSON.stringify(initialState)}`);
+    // 1. Initial 1440x900 live load (250 USDT -> SPYB, Fynd)
+    const initial = await waitForActiveState(evalJs, 25_000);
+    await new Promise((r) => setTimeout(r, 220));
+    if (!initial.undoHidden) {
+      throw new Error('Stage 2.5 Carryover violation: Undo button must be hidden on initial load.');
     }
-    if (initialState.scrollH > initialState.innerH) {
-      throw new Error(`Expected collapsed 1440x900 view to fit without vertical scrollbar: scrollH=${initialState.scrollH} > innerH=${initialState.innerH}`);
+    if (initial.approvalNum !== initial.wrapNum || initial.approvalUnit !== 'SPYB' || initial.wrapUnit !== 'SPYB') {
+      throw new Error(`Ledger approval/wrap mismatch on initial load: ${JSON.stringify(initial)}`);
+    }
+    if (initial.scrollW > initial.innerW) {
+      throw new Error(`1440x900 horizontal overflow: scrollW=${initial.scrollW} > innerW=${initial.innerW}`);
+    }
+    if (initial.scrollH > 900) {
+      throw new Error(`1440x900 collapsed view overflowed vertically: scrollH=${initial.scrollH} > 900`);
     }
 
-    // Give isolated history request a moment to settle before starting zero-network interaction test
-    await new Promise((r) => setTimeout(r, 1500));
-
-    if (QA_DIR) {
-      const shot1 = await cdp.send('Page.captureScreenshot', { format: 'png' });
-      writeFileSync(join(QA_DIR, '01-below-1440.png'), Buffer.from(shot1.data, 'base64'));
-    }
-
-    // 2. Zero-network drag + focus/type/Escape + Exact match + Reset (P0-1 + P1-9)
-    recordingLocalEditRequests = true;
-
-    const handleBox = await evalJs(`(() => {
-      const el = document.querySelector('.ruler-handle-hit');
-      const r = el.getBoundingClientRect();
-      return { x: r.left + r.width / 2, y: r.top + r.height / 2, w: r.width, h: r.height };
+    // Verify Ramp tokens, weight 400, tabular-nums, detached off-chain quote, 2-sentence Scope footer
+    const craftCheck = await evalJs(`(() => {
+      const qStyle = getComputedStyle(document.getElementById('hero-question'));
+      const figStyle = getComputedStyle(document.getElementById('wrap-figure'));
+      const ctaEl = document.getElementById('primary-cta');
+      const ctaStyle = getComputedStyle(ctaEl);
+      const ctaRect = ctaEl.getBoundingClientRect();
+      const ledgerEl = document.getElementById('ledger-section');
+      const offchainEl = document.querySelector('.offchain-meta-row');
+      const scopePs = [...document.querySelectorAll('.scope-footer p')].map((p) => p.textContent?.trim() || '');
+      const takeaway = document.getElementById('takeaway-line')?.textContent?.trim() || '';
+      return {
+        qWeight: qStyle.fontWeight,
+        qSize: qStyle.fontSize,
+        figWeight: figStyle.fontWeight,
+        figSize: figStyle.fontSize,
+        figTabular: figStyle.fontVariantNumeric,
+        ctaBg: ctaStyle.backgroundColor,
+        ctaHeight: Math.round(ctaRect.height),
+        ctaRadius: ctaStyle.borderRadius,
+        ctaShadow: ctaStyle.boxShadow,
+        offchainInsideLedger: ledgerEl.contains(offchainEl),
+        takeaway,
+        scopeCount: scopePs.length,
+        scope1: scopePs[0] || '',
+        scope2: scopePs[1] || '',
+      };
     })()`);
-    if (handleBox.w < 44 || handleBox.h < 44) {
-      throw new Error(`Desktop handle hit target too small: ${JSON.stringify(handleBox)}`);
+
+    if (craftCheck.qWeight !== '400' || craftCheck.figWeight !== '400') {
+      throw new Error(`Global font-weight 400 violated: ${JSON.stringify(craftCheck)}`);
+    }
+    if (!craftCheck.figTabular.includes('tabular-nums')) {
+      throw new Error(`tabular-nums missing on wrap figure: ${JSON.stringify(craftCheck)}`);
+    }
+    if (craftCheck.ctaBg !== 'rgb(228, 242, 34)' || craftCheck.ctaHeight !== 52 || craftCheck.ctaRadius !== '8px' || craftCheck.ctaShadow !== 'none') {
+      throw new Error(`Ramp CTA token mismatch: ${JSON.stringify(craftCheck)}`);
+    }
+    if (craftCheck.offchainInsideLedger) {
+      throw new Error('Stage 2.5 Carryover #2 violated: Off-chain quote row must stay strictly outside #ledger-section.');
+    }
+    if (!craftCheck.takeaway.includes('The amount is visible. The owner is not named in these calls.')) {
+      throw new Error(`Missing required takeaway line: ${craftCheck.takeaway}`);
+    }
+    if (craftCheck.scopeCount !== 2) {
+      throw new Error(`Expected 2-sentence Scope footer, got ${craftCheck.scopeCount}`);
     }
 
-    await cdp.send('Input.dispatchMouseEvent', {
-      type: 'mousePressed',
-      x: handleBox.x,
-      y: handleBox.y,
-      button: 'left',
-      clickCount: 1,
-    });
-    for (let step = 1; step <= 12; step++) {
-      await cdp.send('Input.dispatchMouseEvent', {
-        type: 'mouseMoved',
-        x: handleBox.x - step * 30,
-        y: handleBox.y,
-        button: 'left',
-        buttons: 1,
-      });
-      await new Promise((r) => setTimeout(r, 16));
-    }
-    await cdp.send('Input.dispatchMouseEvent', {
-      type: 'mouseReleased',
-      x: handleBox.x - 360,
-      y: handleBox.y,
-      button: 'left',
-      clickCount: 1,
-    });
-    await new Promise((r) => setTimeout(r, 200));
+    await saveShot(cdp, '01-desktop-1440-initial.png');
 
-    const afterDragState = await evalJs(`(() => ({
-      verdict: document.getElementById('verdict-heading')?.textContent?.trim() || '',
-      delta: document.getElementById('delta-line')?.textContent?.trim() || '',
-      deltaVerdict: document.getElementById('delta-line')?.dataset?.verdict || '',
-      wouldWrap: document.querySelector('.output-readout-value')?.textContent?.trim() || '',
-      targetLabel: document.querySelector('.target-control-label')?.textContent?.trim() || '',
-      targetVal: document.getElementById('cutline-target-input')?.value || '',
-      sliderText: document.querySelector('.ruler-handle-hit')?.getAttribute('aria-valuetext') || '',
-      shortOpacity: document.querySelector('.ruler-gap-short')?.getAttribute('opacity'),
-      spareOpacity: document.querySelector('.ruler-gap-spare')?.getAttribute('opacity'),
+    // 2. Zero-network switch (Fynd -> Bebop) + <500ms latency + zero tick DOM rebuilds / aria-live spam (L03, L08, T60)
+    let switchLatencyMs = null;
+    let switchedSnap = null;
+    if (initial.state === 'dual') {
+      recordingSwitchRequests = true;
+      const t0 = Date.now();
+      await evalJs(`document.getElementById('primary-cta').click()`);
+      switchedSnap = await waitForActiveState(evalJs, 3_000);
+      switchLatencyMs = Date.now() - t0;
+      recordingSwitchRequests = false;
+
+      if (switchRequests.length !== 0) {
+        throw new Error(`Expected 0 outbound requests on route switch, got ${switchRequests.length}: ${JSON.stringify(switchRequests)}`);
+      }
+      if (switchLatencyMs > 500) {
+        throw new Error(`Local route switch exceeded 500ms L08 budget: ${switchLatencyMs}ms`);
+      }
+      if (switchedSnap.provider === initial.provider) {
+        throw new Error(`Provider did not switch: stayed ${switchedSnap.provider}`);
+      }
+      if (switchedSnap.undoHidden) {
+        throw new Error('Undo button should become visible after route switch.');
+      }
+      if (switchedSnap.approvalNum !== switchedSnap.wrapNum) {
+        throw new Error(`Switched approval/wrap mismatch: ${JSON.stringify(switchedSnap)}`);
+      }
+
+      await saveShot(cdp, '02-desktop-1440-switched.png');
+
+      // Verify 1s ticks update countdown text WITHOUT rebuilding DOM nodes or spamming aria-live
+      await evalJs(`(() => {
+        window.__amountRowRef = document.getElementById('ledger-amount-row');
+        window.__announcerBeforeTick = document.getElementById('live-announcer')?.textContent || '';
+        window.__expiryBeforeTick = document.getElementById('offchain-expiry-text')?.textContent || '';
+      })()`);
+      await new Promise((r) => setTimeout(r, 2200));
+      const tickCheck = await evalJs(`(() => ({
+        sameNode: document.getElementById('ledger-amount-row') === window.__amountRowRef,
+        announcerBefore: window.__announcerBeforeTick,
+        announcerAfter: document.getElementById('live-announcer')?.textContent || '',
+        expiryBefore: window.__expiryBeforeTick,
+        expiryAfter: document.getElementById('offchain-expiry-text')?.textContent || '',
+      }))()`);
+      if (!tickCheck.sameNode) {
+        throw new Error('Per-second tick rebuilt ledger DOM node!');
+      }
+      if (tickCheck.announcerBefore !== tickCheck.announcerAfter) {
+        throw new Error(`1s expiry tick spammed aria-live announcer: "${tickCheck.announcerBefore}" -> "${tickCheck.announcerAfter}"`);
+      }
+      if (tickCheck.expiryBefore === tickCheck.expiryAfter) {
+        throw new Error(`Live expiry countdown did not tick after 2.2s: stayed "${tickCheck.expiryAfter}"`);
+      }
+    }
+
+    // 3. AAPLB single-provider counterexample + Undo restoration (L04)
+    await evalJs(`(() => {
+      const inp = document.querySelector('#asset-group input[value="AAPLB"]');
+      inp.click();
+    })()`);
+    const aaplbSnap = await waitForActiveState(evalJs, 25_000);
+    if (!aaplbSnap.pair.includes('AAPLB')) {
+      throw new Error(`Expected AAPLB pair after switch, got: ${aaplbSnap.pair}`);
+    }
+    await saveShot(cdp, '03-desktop-1440-aaplb.png');
+
+    // Undo back to previous SPYB + Bebop (or SPYB + Fynd)
+    await evalJs(`(() => {
+      const cta = document.getElementById('primary-cta');
+      if (cta.dataset.action === 'undo') {
+        cta.click();
+      } else {
+        document.getElementById('undo-btn').click();
+      }
+    })()`);
+    const restoredSnap = await waitForActiveState(evalJs, 25_000);
+    if (!restoredSnap.pair.includes('SPYB')) {
+      throw new Error(`Undo failed to restore SPYB pair: ${JSON.stringify(restoredSnap)}`);
+    }
+
+    // 4. Proof Inspector keyboard navigation, Tab 1 copy check, Tab 2 Use example (0 req) + Check receipt (T60, L06)
+    await evalJs(`document.getElementById('inspector-toggle').click()`);
+    await new Promise((r) => setTimeout(r, 150));
+
+    const tab1Check = await evalJs(`(() => {
+      const panel = document.getElementById('inspector-panel');
+      const bundle = document.getElementById('panel-bundle');
+      const text = bundle?.textContent || '';
+      return {
+        open: !panel.hidden,
+        expanded: document.getElementById('inspector-toggle')?.getAttribute('aria-expanded'),
+        hasWasm: text.includes('Local WASM'),
+        hasCu1: text.includes('CU1'),
+        hasCu2: text.includes('CU2'),
+        hasCu3: text.includes('CU3'),
+        hasPermit2: text.includes('Permit2'),
+        hasCopyBtn: Boolean(document.getElementById('copy-summary-btn')),
+        hasRawTxLeak: text.includes('quoteId') || text.includes('txData'),
+      };
+    })()`);
+    if (
+      !tab1Check.open ||
+      tab1Check.expanded !== 'true' ||
+      !tab1Check.hasWasm ||
+      !tab1Check.hasCu1 ||
+      !tab1Check.hasCu2 ||
+      !tab1Check.hasCu3 ||
+      !tab1Check.hasPermit2 ||
+      !tab1Check.hasCopyBtn ||
+      tab1Check.hasRawTxLeak
+    ) {
+      throw new Error(`Proof Inspector Tab 1 check failed: ${JSON.stringify(tab1Check)}`);
+    }
+
+    await saveShot(cdp, '04-desktop-1440-inspector-bundle.png', { full: true });
+
+    // Keyboard ArrowRight from Tab 1 -> Tab 2
+    await evalJs(`document.getElementById('tab-bundle').focus()`);
+    await cdp.send('Input.dispatchKeyEvent', {
+      type: 'rawKeyDown',
+      key: 'ArrowRight',
+      code: 'ArrowRight',
+      windowsVirtualKeyCode: 39,
+      nativeVirtualKeyCode: 39,
+    });
+    await cdp.send('Input.dispatchKeyEvent', {
+      type: 'keyUp',
+      key: 'ArrowRight',
+      code: 'ArrowRight',
+      windowsVirtualKeyCode: 39,
+      nativeVirtualKeyCode: 39,
+    });
+    await new Promise((r) => setTimeout(r, 120));
+
+    const tab2Focus = await evalJs(`(() => ({
+      activeId: document.activeElement?.id || '',
+      tab2Selected: document.getElementById('tab-receipt')?.getAttribute('aria-selected'),
+      panel1Hidden: Boolean(document.getElementById('panel-bundle')?.hidden),
+      panel2Hidden: Boolean(document.getElementById('panel-receipt')?.hidden),
+      hasPaState: (document.getElementById('panel-receipt')?.textContent || '').includes('ProtocolAdapter'),
     }))()`);
-
-    if (afterDragState.verdict !== 'Above target' || afterDragState.deltaVerdict !== 'above') {
-      throw new Error(`Expected Above target after drag left, got: ${JSON.stringify(afterDragState)}`);
-    }
-    if (afterDragState.wouldWrap !== initialState.wouldWrap) {
-      throw new Error(`Fixed output M changed during drag: ${initialState.wouldWrap} -> ${afterDragState.wouldWrap}`);
-    }
-
-    if (QA_DIR) {
-      const shot2 = await cdp.send('Page.captureScreenshot', { format: 'png' });
-      writeFileSync(join(QA_DIR, '02-above-1440.png'), Buffer.from(shot2.data, 'base64'));
+    if (
+      tab2Focus.activeId !== 'tab-receipt' ||
+      tab2Focus.tab2Selected !== 'true' ||
+      !tab2Focus.panel1Hidden ||
+      tab2Focus.panel2Hidden ||
+      !tab2Focus.hasPaState
+    ) {
+      throw new Error(`Keyboard ArrowRight tab navigation failed: ${JSON.stringify(tab2Focus)}`);
     }
 
-    // Focus input -> paste belowM -> paste aboveM -> press Escape while focused -> assert ALL 3 match! (P0-1)
-    const exactMText = initialState.wouldWrap.split(' ')[0];
-    const [mInt, mFrac = ''] = exactMText.split('.');
-    const mAtomic = BigInt(mInt) * 10n ** 18n + BigInt(mFrac.padEnd(18, '0'));
-    const belowText = (() => {
-      const v = mAtomic - 50_000_000_000_000n; // M - 0.00005
-      const s = v.toString().padStart(19, '0');
-      return `${s.slice(0, -18)}.${s.slice(-18)}`.replace(/0+$/, '');
-    })();
-    const aboveText = (() => {
-      const v = mAtomic + 50_000_000_000_000n; // M + 0.00005
-      const s = v.toString().padStart(19, '0');
-      return `${s.slice(0, -18)}.${s.slice(-18)}`.replace(/0+$/, '');
-    })();
-
-    const focusTypeResult = await evalJs(`(() => {
-      const input = document.getElementById('cutline-target-input');
-      input.focus();
-      input.value = ${JSON.stringify(belowText)};
-      input.dispatchEvent(new Event('input', { bubbles: true }));
-      const step1 = {
-        focused: document.activeElement === input,
-        inputVal: input.value,
-        sliderText: document.querySelector('.ruler-handle-hit')?.getAttribute('aria-valuetext') || '',
-        verdict: document.getElementById('verdict-heading')?.textContent?.trim() || '',
-      };
-      input.value = ${JSON.stringify(aboveText)};
-      input.dispatchEvent(new Event('input', { bubbles: true }));
-      const step2 = {
-        focused: document.activeElement === input,
-        inputVal: input.value,
-        sliderText: document.querySelector('.ruler-handle-hit')?.getAttribute('aria-valuetext') || '',
-        verdict: document.getElementById('verdict-heading')?.textContent?.trim() || '',
-      };
-      return { step1, step2 };
-    })()`);
-
-    if (!focusTypeResult.step1.focused || focusTypeResult.step1.verdict !== 'Above target') {
-      throw new Error(`Step 1 focus/type failed: ${JSON.stringify(focusTypeResult.step1)}`);
-    }
-    if (!focusTypeResult.step2.focused || focusTypeResult.step2.verdict !== 'Below target') {
-      throw new Error(`Step 2 focus/type failed: ${JSON.stringify(focusTypeResult.step2)}`);
+    // Use example fills input ONLY with 0 outbound requests (T54)
+    recordingExampleFillRequests = true;
+    await evalJs(`document.getElementById('receipt-use-example').click()`);
+    await new Promise((r) => setTimeout(r, 300));
+    recordingExampleFillRequests = false;
+    if (exampleFillRequests.length !== 0) {
+      throw new Error(`Use example fired unexpected network requests: ${JSON.stringify(exampleFillRequests)}`);
     }
 
-    // Dispatch real Escape key via CDP while input keeps focus
+    const filledHash = await evalJs(`document.getElementById('receipt-hash-input')?.value || ''`);
+    if (filledHash.toLowerCase() !== PINS.exampleReceiptTxHash.toLowerCase()) {
+      throw new Error(`Use example did not populate pinned hash: got ${filledHash}`);
+    }
+
+    // Click Check receipt and wait for completion (L06)
+    await evalJs(`document.getElementById('receipt-check-btn').click()`);
+    const receiptDeadline = Date.now() + 20_000;
+    let receiptCheck = null;
+    while (Date.now() < receiptDeadline) {
+      receiptCheck = await evalJs(`(() => {
+        const region = document.getElementById('receipt-result-region');
+        const btn = document.getElementById('receipt-check-btn');
+        return {
+          hidden: Boolean(region?.hidden),
+          checking: btn?.textContent?.includes('Checking'),
+          text: region?.textContent?.trim() || '',
+        };
+      })()`);
+      if (!receiptCheck.hidden && !receiptCheck.checking && receiptCheck.text.length > 0) {
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 250));
+    }
+    if (!receiptCheck || receiptCheck.hidden || receiptCheck.checking) {
+      throw new Error(`Receipt lookup did not settle: ${JSON.stringify(receiptCheck)}`);
+    }
+    if (!receiptCheck.text.includes('Galileo matched 1/1')) {
+      throw new Error(`Expected Galileo matched 1/1 on pinned example receipt, got: ${receiptCheck.text}`);
+    }
+    if (!receiptCheck.text.includes('0xf0d4') || !receiptCheck.text.includes('0x9343')) {
+      throw new Error(`Expected separate nullifier 0xf0d4 and commitment 0x9343 rows: ${receiptCheck.text}`);
+    }
+
+    await saveShot(cdp, '05-desktop-1440-inspector-receipt.png', { full: true });
+
+    // Escape closes Proof Inspector and returns focus to #inspector-toggle
     await cdp.send('Input.dispatchKeyEvent', {
       type: 'rawKeyDown',
       key: 'Escape',
@@ -522,1483 +705,258 @@ async function main() {
     await new Promise((r) => setTimeout(r, 120));
 
     const afterEscape = await evalJs(`(() => ({
-      focused: document.activeElement === document.getElementById('cutline-target-input'),
-      inputVal: document.getElementById('cutline-target-input')?.value || '',
-      sliderText: document.querySelector('.ruler-handle-hit')?.getAttribute('aria-valuetext') || '',
-      verdict: document.getElementById('verdict-heading')?.textContent?.trim() || '',
+      panelHidden: Boolean(document.getElementById('inspector-panel')?.hidden),
+      expanded: document.getElementById('inspector-toggle')?.getAttribute('aria-expanded'),
+      activeId: document.activeElement?.id || '',
     }))()`);
-
-    if (
-      !afterEscape.focused ||
-      afterEscape.inputVal !== belowText ||
-      !afterEscape.sliderText.startsWith(belowText) ||
-      afterEscape.verdict !== 'Above target'
-    ) {
-      throw new Error(`P0-1 regression: focused Escape caused DOM/slider/verdict mismatch: expected ${belowText}, got ${JSON.stringify(afterEscape)}`);
+    if (!afterEscape.panelHidden || afterEscape.expanded !== 'false' || afterEscape.activeId !== 'inspector-toggle') {
+      throw new Error(`Escape failed to close Proof Inspector & restore focus: ${JSON.stringify(afterEscape)}`);
     }
 
-    // Test Exact match via direct input, then Reset
-    const exactMatchCheck = await evalJs(`(() => {
-      const input = document.getElementById('cutline-target-input');
-      input.value = ${JSON.stringify(exactMText)};
-      input.dispatchEvent(new Event('input', { bubbles: true }));
-      return {
-        verdict: document.getElementById('verdict-heading')?.textContent?.trim() || '',
-        delta: document.getElementById('delta-line')?.textContent?.trim() || '',
-      };
-    })()`);
-    if (exactMatchCheck.verdict !== 'Exact match' || !exactMatchCheck.delta.startsWith('0 ')) {
-      throw new Error(`Expected Exact match for T=M, got: ${JSON.stringify(exactMatchCheck)}`);
-    }
-
-    // Click Reset while zero-network tracking is still active -> assert sample target restored cleanly
-    const afterReset = await evalJs(`(() => {
-      const resetBtn = document.querySelector('.target-control-anchor .text-action-btn');
-      resetBtn?.click();
-      document.getElementById('cutline-target-input')?.blur();
-      return {
-        verdict: document.getElementById('verdict-heading')?.textContent?.trim() || '',
-        targetVal: document.getElementById('cutline-target-input')?.value || '',
-        label: document.querySelector('.target-control-label')?.textContent?.trim() || '',
-      };
-    })()`);
-    if (afterReset.verdict !== 'Below target' || afterReset.label !== 'Sample target') {
-      throw new Error(`Reset failed to restore sample target: ${JSON.stringify(afterReset)}`);
-    }
-
-    // P1-1 browser check: 0.01380 -> Reset -> focus handle -> Escape -> Refresh quote preserves 0.01380 & Your target
-    await evalJs(`(() => {
-      const input = document.getElementById('cutline-target-input');
-      input.focus();
-      input.value = '0.01380';
-      input.dispatchEvent(new Event('input', { bubbles: true }));
-      const resetBtn = document.querySelector('.target-control-anchor .text-action-btn');
-      resetBtn?.click();
-      const handle = document.querySelector('.ruler-handle-hit');
-      handle?.focus();
-    })()`);
-    await cdp.send('Input.dispatchKeyEvent', {
-      type: 'rawKeyDown',
-      key: 'Escape',
-      code: 'Escape',
-      windowsVirtualKeyCode: 27,
-      nativeVirtualKeyCode: 27,
-    });
-    await cdp.send('Input.dispatchKeyEvent', {
-      type: 'keyUp',
-      key: 'Escape',
-      code: 'Escape',
-      windowsVirtualKeyCode: 27,
-      nativeVirtualKeyCode: 27,
-    });
-    await new Promise((r) => setTimeout(r, 120));
-
-    const afterResetEscape = await evalJs(`(() => ({
-      targetVal: document.getElementById('cutline-target-input')?.value || '',
-      label: document.querySelector('.target-control-label')?.textContent?.trim() || '',
-      sliderText: document.querySelector('.ruler-handle-hit')?.getAttribute('aria-valuetext') || '',
-      verdict: document.getElementById('verdict-heading')?.textContent?.trim() || '',
-      resetHidden: Boolean(document.querySelector('.target-control-anchor .text-action-btn')?.hidden),
-    }))()`);
-    if (
-      afterResetEscape.targetVal !== '0.01380' ||
-      afterResetEscape.label !== 'Your target' ||
-      afterResetEscape.resetHidden !== false ||
-      !afterResetEscape.sliderText.startsWith('0.0138')
-    ) {
-      throw new Error(`P1-1 regression after Reset -> Escape: ${JSON.stringify(afterResetEscape)}`);
-    }
-
-    recordingLocalEditRequests = false;
-    if (localEditRequests.length !== 0) {
-      throw new Error(`Expected 0 network requests during drag/focus/type/Escape/exact-match/Reset-Escape, got ${localEditRequests.length}: ${JSON.stringify(localEditRequests)}`);
-    }
-
-    // Now click Refresh quote and verify 0.01380 & Your target survive the new generation without being reset to sample
-    await evalJs(`(() => {
-      const btn = [...document.querySelectorAll('#secondary-actions button')].find((b) => b.textContent?.trim() === 'Refresh quote');
-      if (!btn) throw new Error('Refresh quote button not found');
-      btn.click();
-    })()`);
-    const afterRefreshState = await waitForComparable(evalJs, 25_000);
-    const afterResetEscapeRefresh = await evalJs(`(() => ({
-      targetVal: document.getElementById('cutline-target-input')?.value || '',
-      label: document.querySelector('.target-control-label')?.textContent?.trim() || '',
-      sliderText: document.querySelector('.ruler-handle-hit')?.getAttribute('aria-valuetext') || '',
-      verdict: document.getElementById('verdict-heading')?.textContent?.trim() || '',
-      wouldWrap: document.querySelector('.output-readout-value')?.textContent?.trim() || '',
-    }))()`);
-    const refreshedMText = afterResetEscapeRefresh.wouldWrap.split(' ')[0];
-    const [rmInt, rmFrac = ''] = refreshedMText.split('.');
-    const refreshedMAtomic = BigInt(rmInt) * 10n ** 18n + BigInt(rmFrac.padEnd(18, '0'));
-    const expectedAfterRefreshVerdict =
-      refreshedMAtomic > 13_800_000_000_000_000n
-        ? 'Above target'
-        : refreshedMAtomic < 13_800_000_000_000_000n
-          ? 'Below target'
-          : 'Exact match';
-    if (
-      afterRefreshState.state !== 'comparable' ||
-      afterResetEscapeRefresh.targetVal !== '0.01380' ||
-      afterResetEscapeRefresh.label !== 'Your target' ||
-      afterResetEscapeRefresh.verdict !== expectedAfterRefreshVerdict
-    ) {
-      throw new Error(`P1-1 regression after Reset -> Escape -> Refresh quote: expected 0.01380 / Your target / ${expectedAfterRefreshVerdict}, got ${JSON.stringify(afterResetEscapeRefresh)}`);
-    }
-
-    // Restore sample target before opening trace/viewport screenshots
-    await evalJs(`document.querySelector('.target-control-anchor .text-action-btn')?.click()`);
-    await new Promise((r) => setTimeout(r, 120));
-
-    // 3. Open Trace this preview and ASSERT all required items including Exact atomic match & No order sent (P1-9)
-    await evalJs(`document.getElementById('primary-cta').click()`);
-    await new Promise((r) => setTimeout(r, 250));
-    const traceCheck = await evalJs(`(() => {
-      const text = document.getElementById('trace-region')?.textContent || '';
-      return {
-        visible: !document.getElementById('trace-region')?.hidden,
-        hasLiveQuote: text.includes('Live quote'),
-        hasBrowserBuild: text.includes('Built in this browser'),
-        hasSeparateBsc: text.includes('Separate BSC example'),
-        hasExactMatch: text.includes('Exact atomic match'),
-        hasNoOrder: text.includes('No order sent'),
-      };
-    })()`);
-
-    if (
-      !traceCheck.visible ||
-      !traceCheck.hasLiveQuote ||
-      !traceCheck.hasBrowserBuild ||
-      !traceCheck.hasSeparateBsc ||
-      !traceCheck.hasExactMatch ||
-      !traceCheck.hasNoOrder
-    ) {
-      throw new Error(`Trace panel assertion failed: ${JSON.stringify(traceCheck)}`);
-    }
-
-    if (QA_DIR) {
-      const shot3 = await cdp.send('Page.captureScreenshot', { format: 'png', captureBeyondViewport: true });
-      writeFileSync(join(QA_DIR, '03-trace-1440.png'), Buffer.from(shot3.data, 'base64'));
-    }
-
-    // Close trace and check responsive viewports + mobile >=44x44 CSS px handle (P2-1)
-    await evalJs(`document.getElementById('primary-cta').click()`);
-    await new Promise((r) => setTimeout(r, 150));
-
+    // 5. Responsive viewports: 1366x768, 390x844, 360x800, 200% zoom (720x450 dpr=2) (T60)
+    const viewportChecks = [];
     const viewports = [
-      { width: 1440, height: 900, mobile: false, shot: null },
-      { width: 1366, height: 768, mobile: false, shot: '04-desktop-1366.png' },
-      { width: 390, height: 844, mobile: true, shot: '05-mobile-390.png' },
-      { width: 360, height: 800, mobile: true, shot: '06-mobile-360.png' },
+      { width: 1366, height: 768, dpr: 1, mobile: false, shot: '06-desktop-1366.png', full: false, expectVertical: false },
+      { width: 390, height: 844, dpr: 1, mobile: true, shot: '07-mobile-390.png', full: true, expectVertical: false },
+      { width: 360, height: 800, dpr: 1, mobile: true, shot: '08-mobile-360.png', full: true, expectVertical: false },
+      { width: 720, height: 450, dpr: 2, mobile: false, shot: '09-zoom-200.png', full: true, expectVertical: true },
     ];
-    const overflowResults = [];
+
     for (const vp of viewports) {
       await cdp.send('Emulation.setDeviceMetricsOverride', {
         width: vp.width,
         height: vp.height,
-        deviceScaleFactor: 1,
+        deviceScaleFactor: vp.dpr,
         mobile: vp.mobile,
       });
-      await new Promise((r) => setTimeout(r, 140));
+      await new Promise((r) => setTimeout(r, 160));
+
       const metrics = await evalJs(`(() => {
-        const handle = document.querySelector('.ruler-handle-hit');
-        const hr = handle ? handle.getBoundingClientRect() : { width: 0, height: 0 };
-        const inputStyle = getComputedStyle(document.getElementById('cutline-target-input'));
+        const targets = [
+          ...document.querySelectorAll('.radio-opt'),
+          document.getElementById('primary-cta'),
+          document.getElementById('inspector-toggle'),
+        ].filter(Boolean);
+        let minTargetW = Infinity;
+        let minTargetH = Infinity;
+        for (const t of targets) {
+          const r = t.getBoundingClientRect();
+          if (r.width > 0 && r.height > 0) {
+            minTargetW = Math.min(minTargetW, r.width);
+            minTargetH = Math.min(minTargetH, r.height);
+          }
+        }
+        const headDisplay = getComputedStyle(document.querySelector('.ledger-head-row')).display;
+        const row1Pub = document.querySelectorAll('.ledger-pair-row')[0].querySelector('.ledger-cell-public').getBoundingClientRect();
+        const row1Sh = document.querySelectorAll('.ledger-pair-row')[0].querySelector('.ledger-cell-shielded').getBoundingClientRect();
+        const appNumRect = document.getElementById('ledger-approval-num').getBoundingClientRect();
+        const wrapNumRect = document.getElementById('ledger-wrap-num').getBoundingClientRect();
+        const scopePs = document.querySelectorAll('.scope-footer p').length;
         return {
           scrollW: document.documentElement.scrollWidth,
           innerW: window.innerWidth,
-          scrollH: document.documentElement.scrollHeight,
-          innerH: window.innerHeight,
           overflowPx: Math.max(0, document.documentElement.scrollWidth - window.innerWidth),
-          handleW: Math.round(hr.width),
-          handleH: Math.round(hr.height),
-          targetFontSize: inputStyle.fontSize,
-          targetLineHeight: inputStyle.lineHeight,
+          scrollH: document.documentElement.scrollHeight,
+          minTargetW: Math.round(minTargetW),
+          minTargetH: Math.round(minTargetH),
+          headDisplay,
+          stackedVertically: row1Pub.bottom <= row1Sh.top + 4,
+          amountTopDeltaPx: Math.round(Math.abs(appNumRect.top - wrapNumRect.top)),
+          scopePs,
         };
       })()`);
-      overflowResults.push({ viewport: `${vp.width}x${vp.height}`, ...metrics });
+
+      viewportChecks.push({ viewport: `${vp.width}x${vp.height}@${vp.dpr}x`, ...metrics });
+
       if (metrics.overflowPx > 0) {
-        throw new Error(`Horizontal overflow ${metrics.overflowPx}px at ${vp.width}x${vp.height}`);
+        throw new Error(`Horizontal overflow ${metrics.overflowPx}px at ${vp.width}x${vp.height}@${vp.dpr}x`);
       }
-      if (metrics.handleW < 44 || metrics.handleH < 44) {
-        throw new Error(`Handle hit target <44x44px at ${vp.width}x${vp.height}: ${metrics.handleW}x${metrics.handleH}`);
+      if (metrics.minTargetH < 44 || metrics.minTargetW < 44) {
+        throw new Error(`Touch target <44px at ${vp.width}x${vp.height}: min=${metrics.minTargetW}x${metrics.minTargetH}`);
       }
-      if (vp.width === 1440 && vp.height === 900) {
-        if (metrics.scrollH > 900) {
-          throw new Error(`1440x900 collapsed view overflowed vertically: scrollH=${metrics.scrollH}`);
-        }
-        if (metrics.targetFontSize !== '32px' || metrics.targetLineHeight !== '40px') {
-          throw new Error(`Expected 32px/40px desktop target typography, got ${metrics.targetFontSize}/${metrics.targetLineHeight}`);
-        }
+      if (vp.expectVertical && (!metrics.stackedVertically || metrics.headDisplay !== 'none')) {
+        throw new Error(`200% zoom did not stack ledger rows vertically per item: ${JSON.stringify(metrics)}`);
       }
-      if (QA_DIR && vp.shot) {
-        const s = await cdp.send('Page.captureScreenshot', { format: 'png' });
-        writeFileSync(join(QA_DIR, vp.shot), Buffer.from(s.data, 'base64'));
+      if (!vp.expectVertical && metrics.headDisplay === 'none') {
+        throw new Error(`Unexpected hidden ledger header at ${vp.width}x${vp.height}`);
       }
+      if (!vp.expectVertical && metrics.amountTopDeltaPx > 2) {
+        throw new Error(`Approval and Wrap amount baselines misaligned by ${metrics.amountTopDeltaPx}px at ${vp.width}x${vp.height}`);
+      }
+      if (metrics.scopePs !== 2) {
+        throw new Error(`Missing 2-sentence Scope footer at ${vp.width}x${vp.height}`);
+      }
+
+      await saveShot(cdp, vp.shot, { full: vp.full });
     }
 
-    // 4. Lifecycle: pagehide wipe -> pageshow(persisted=true) recovery -> post-restore expiry watchdog (P0-2 + P1-9)
+    // 6. Reduced motion verification (T60)
     await cdp.send('Emulation.setDeviceMetricsOverride', {
       width: 1440,
       height: 900,
       deviceScaleFactor: 1,
       mobile: false,
     });
+    await cdp.send('Emulation.setEmulatedMedia', {
+      features: [{ name: 'prefers-reduced-motion', value: 'reduce' }],
+    });
+    await new Promise((r) => setTimeout(r, 120));
 
+    const reducedMotionCheck = await evalJs(`(() => {
+      const mq = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      const cta = document.getElementById('primary-cta');
+      if (cta.dataset.action === 'switch' && !cta.disabled) {
+        cta.click();
+      }
+      const ctaDur = getComputedStyle(cta).transitionDuration;
+      const traceActive = document.getElementById('ledger-amount-row').classList.contains('trace-active');
+      return { mq, ctaDur, traceActive };
+    })()`);
+    if (!reducedMotionCheck.mq || reducedMotionCheck.ctaDur !== '0s' || reducedMotionCheck.traceActive) {
+      throw new Error(`prefers-reduced-motion check failed: ${JSON.stringify(reducedMotionCheck)}`);
+    }
+    await cdp.send('Emulation.setEmulatedMedia', { features: [] });
+
+    // 7. Lifecycle: pagehide wipe -> pageshow(persisted=true) recovery -> expiry watchdog -> offline/online (L07)
     const afterPagehide = await evalJs(`(() => {
       window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true }));
       return {
-        inputVal: document.getElementById('cutline-target-input')?.value || '',
-        sliderText: document.querySelector('.ruler-handle-hit')?.getAttribute('aria-valuetext') || '',
+        panelHidden: Boolean(document.getElementById('inspector-panel')?.hidden),
+        receiptInputVal: document.getElementById('receipt-hash-input')?.value || '',
         announcer: document.getElementById('live-announcer')?.textContent || '',
-        verdict: document.getElementById('verdict-heading')?.textContent?.trim() || '',
-        wouldWrap: document.querySelector('.output-readout-value')?.textContent?.trim() || '',
-        traceHidden: Boolean(document.getElementById('trace-region')?.hidden),
+        state: document.getElementById('wrap-figure')?.dataset?.state || '',
       };
     })()`);
-
     if (
-      afterPagehide.inputVal !== '' ||
-      afterPagehide.sliderText !== '' ||
+      !afterPagehide.panelHidden ||
+      afterPagehide.receiptInputVal !== '' ||
       afterPagehide.announcer !== '' ||
-      afterPagehide.wouldWrap !== '—' ||
-      !afterPagehide.traceHidden ||
-      afterPagehide.verdict === 'Above target' ||
-      afterPagehide.verdict === 'Below target' ||
-      afterPagehide.verdict === 'Exact match'
+      afterPagehide.state === 'dual' ||
+      afterPagehide.state === 'single'
     ) {
-      throw new Error(`P0-2 regression: pagehide did not wipe DOM cleanly: ${JSON.stringify(afterPagehide)}`);
+      throw new Error(`BFCache pagehide did not wipe DOM/inspector cleanly: ${JSON.stringify(afterPagehide)}`);
     }
 
     await evalJs(`window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }))`);
-    const afterPageshow = await waitForComparable(evalJs, 25_000);
+    await waitForActiveState(evalJs, 25_000);
 
-    // P2-1 check: advance Date.now by +56.5s -> refresh_required MUST show "Expires", NEVER premature "Expired"
+    // Advance Date.now into <=5s refresh_required window, then past expiry
     await evalJs(`(() => {
       window.__origDateNow = Date.now;
       Date.now = () => window.__origDateNow() + 56500;
     })()`);
     await new Promise((r) => setTimeout(r, 1300));
-
-    const afterRefreshWindow = await evalJs(`(() => ({
-      verdict: document.getElementById('verdict-heading')?.textContent?.trim() || '',
-      state: document.getElementById('verdict-heading')?.dataset?.state || '',
-      meta: document.getElementById('meta-line')?.textContent?.trim() || '',
-      wouldWrap: document.querySelector('.output-readout-value')?.textContent?.trim() || '',
-    }))()`);
-    if (
-      afterRefreshWindow.verdict !== 'Refresh quote' ||
-      afterRefreshWindow.wouldWrap !== '—' ||
-      !afterRefreshWindow.meta.includes('Expires ') ||
-      afterRefreshWindow.meta.includes('Expired')
-    ) {
-      throw new Error(`P2-1 regression: premature Expired during refresh_required: ${JSON.stringify(afterRefreshWindow)}`);
-    }
-
-    // Now advance Date.now to +65s after pageshow restore -> watchdog MUST fire Quote expired with "Expired"
-    await evalJs(`(() => {
-      Date.now = () => window.__origDateNow() + 65000;
-    })()`);
-    await new Promise((r) => setTimeout(r, 1500));
-
-    const afterPostRestoreExpiry = await evalJs(`(() => ({
-      verdict: document.getElementById('verdict-heading')?.textContent?.trim() || '',
-      state: document.getElementById('verdict-heading')?.dataset?.state || '',
-      meta: document.getElementById('meta-line')?.textContent?.trim() || '',
-      wouldWrap: document.querySelector('.output-readout-value')?.textContent?.trim() || '',
-    }))()`);
-
-    // Restore Date.now before proceeding
-    await evalJs(`(() => {
-      if (window.__origDateNow) {
-        Date.now = window.__origDateNow;
-        delete window.__origDateNow;
-      }
-    })()`);
-
-    if (
-      afterPostRestoreExpiry.verdict !== 'Quote expired' ||
-      afterPostRestoreExpiry.state !== 'inactive' ||
-      afterPostRestoreExpiry.wouldWrap !== '—' ||
-      !afterPostRestoreExpiry.meta.includes('Expired ')
-    ) {
-      throw new Error(`P0-2/P2-1 regression: expiry watchdog failed after pageshow restore: ${JSON.stringify(afterPostRestoreExpiry)}`);
-    }
-
-    // Refresh back to comparable, then test offline/online lifecycle (P0-2 + P1-9)
-    await evalJs(`document.getElementById('primary-cta').click()`);
-    await waitForComparable(evalJs, 25_000);
-
-    await cdp.send('Network.emulateNetworkConditions', {
-      offline: true,
-      latency: 0,
-      downloadThroughput: 0,
-      uploadThroughput: 0,
-    });
-    await new Promise((r) => setTimeout(r, 300));
-
-    const afterOffline = await evalJs(`(() => ({
-      onLine: navigator.onLine,
-      verdict: document.getElementById('verdict-heading')?.textContent?.trim() || '',
-      state: document.getElementById('verdict-heading')?.dataset?.state || '',
-      wouldWrap: document.querySelector('.output-readout-value')?.textContent?.trim() || '',
+    const refreshReqCheck = await evalJs(`(() => ({
+      figure: document.getElementById('wrap-figure')?.textContent?.trim() || '',
+      expiry: document.getElementById('offchain-expiry-text')?.textContent?.trim() || '',
       ctaText: document.getElementById('primary-cta')?.textContent?.trim() || '',
-      ctaDisabled: Boolean(document.getElementById('primary-cta')?.disabled),
     }))()`);
-
-    if (
-      afterOffline.onLine !== false ||
-      afterOffline.state === 'comparable' ||
-      afterOffline.wouldWrap !== '—' ||
-      afterOffline.verdict === 'Below target' ||
-      afterOffline.verdict === 'Above target' ||
-      afterOffline.verdict === 'Exact match'
-    ) {
-      throw new Error(`P0-2 regression: offline did not clear active comparison: ${JSON.stringify(afterOffline)}`);
+    if (refreshReqCheck.figure !== 'Refresh required' || !refreshReqCheck.expiry.includes('Expires in')) {
+      throw new Error(`Watchdog did not enter refresh_required cleanly: ${JSON.stringify(refreshReqCheck)}`);
     }
 
-    await cdp.send('Network.emulateNetworkConditions', {
-      offline: false,
-      latency: 0,
-      downloadThroughput: -1,
-      uploadThroughput: -1,
-    });
-    await new Promise((r) => setTimeout(r, 250));
-
-    const afterOnlineBeforeRefresh = await evalJs(`(() => ({
-      onLine: navigator.onLine,
-      state: document.getElementById('verdict-heading')?.dataset?.state || '',
-      meta: document.getElementById('meta-line')?.textContent?.trim() || '',
-      ctaDisabled: Boolean(document.getElementById('primary-cta')?.disabled),
+    await evalJs(`(() => { Date.now = () => window.__origDateNow() + 65000; })()`);
+    await new Promise((r) => setTimeout(r, 1300));
+    const expiredCheck = await evalJs(`(() => ({
+      figure: document.getElementById('wrap-figure')?.textContent?.trim() || '',
+      lastObservedHidden: Boolean(document.getElementById('last-observed-line')?.hidden),
+      lastObservedText: document.getElementById('last-observed-line')?.textContent?.trim() || '',
     }))()`);
     if (
-      afterOnlineBeforeRefresh.state === 'comparable' ||
-      afterOnlineBeforeRefresh.ctaDisabled ||
-      afterOnlineBeforeRefresh.meta.includes('Expired') ||
-      !afterOnlineBeforeRefresh.meta.includes('Expires ')
+      (!expiredCheck.figure.includes('expired') && !expiredCheck.figure.includes('stale')) ||
+      expiredCheck.lastObservedHidden
     ) {
-      throw new Error(`Expected non-comparable with Refresh enabled and non-Expired meta after reconnect: ${JSON.stringify(afterOnlineBeforeRefresh)}`);
+      throw new Error(`Watchdog did not enter expired/stale with Last observed: ${JSON.stringify(expiredCheck)}`);
     }
 
-    // 5. Fixed-mock-H browser checks for P1-4 (T58 two-session + T59 canary leaks) and P1-2 (history 429 cooldown)
-    const mockedChecks = await runMockedBrowserSuite(debugPort, baseUrl);
+    await evalJs(`(() => { Date.now = window.__origDateNow; })()`);
 
-    // 5. Validate real same-origin WASM load and zero forbidden endpoints
-    const validWasm = wasmResponses.find(
-      (w) => w.url.startsWith(baseUrl) && w.status === 200 && w.mimeType === 'application/wasm',
-    );
-    if (!validWasm) {
-      throw new Error(`Expected same-origin application/wasm load on first run, got: ${JSON.stringify(wasmResponses)}`);
+    // Offline -> Online (must NOT auto-resurrect past comparison)
+    const offlineCheck = await evalJs(`(() => {
+      window.dispatchEvent(new Event('offline'));
+      const off = {
+        figure: document.getElementById('wrap-figure')?.textContent?.trim() || '',
+        ctaDisabled: Boolean(document.getElementById('primary-cta')?.disabled),
+      };
+      window.dispatchEvent(new Event('online'));
+      const on = {
+        figure: document.getElementById('wrap-figure')?.textContent?.trim() || '',
+        ctaText: document.getElementById('primary-cta')?.textContent?.trim() || '',
+        ctaDisabled: Boolean(document.getElementById('primary-cta')?.disabled),
+      };
+      return { off, on };
+    })()`);
+    if (
+      offlineCheck.off.figure !== 'Offline' ||
+      !offlineCheck.off.ctaDisabled ||
+      offlineCheck.on.figure !== 'Refresh required' ||
+      offlineCheck.on.ctaText !== 'Refresh quotes' ||
+      offlineCheck.on.ctaDisabled
+    ) {
+      throw new Error(`Offline/online lifecycle check failed: ${JSON.stringify(offlineCheck)}`);
     }
 
-    const forbidden = allRequests.filter((r) => r.url.includes('/transfer'));
-    if (forbidden.length > 0) {
-      throw new Error(`Forbidden request observed: ${JSON.stringify(forbidden)}`);
+    // Final invariant checks (L01, 0 errors)
+    const validWasm = wasmResponses.filter((w) => w.status === 200 && w.mimeType === 'application/wasm');
+    if (validWasm.length === 0) {
+      throw new Error(`No HTTP 200 application/wasm response observed: ${JSON.stringify(wasmResponses)}`);
     }
-
+    if (mainThreadExternalRequests.length > 0) {
+      throw new Error(`Main thread attempted external requests despite connect-src 'none': ${JSON.stringify(mainThreadExternalRequests)}`);
+    }
     if (consoleErrors.length > 0 || pageErrors.length > 0) {
-      throw new Error(`Console/page errors detected: console=${JSON.stringify(consoleErrors)} page=${JSON.stringify(pageErrors)}`);
+      throw new Error(`Browser errors detected: console=${JSON.stringify(consoleErrors)} page=${JSON.stringify(pageErrors)}`);
     }
 
-    const report = {
-      ok: true,
-      initialState,
-      afterDragState,
-      afterEscape,
-      afterResetEscape,
-      afterResetEscapeRefresh,
-      exactMatchCheck,
-      localEditNetworkRequests: localEditRequests.length,
-      wasmLoad: validWasm,
-      traceCheck,
-      overflowResults,
-      lifecycleChecks: {
-        afterPagehide,
-        afterPageshowVerdict: afterPageshow.verdict,
-        afterRefreshWindow,
-        afterPostRestoreExpiry,
-        afterOffline,
-        afterOnlineBeforeRefresh,
-      },
-      mockedChecks,
-      consoleErrors: consoleErrors.length,
-      pageErrors: pageErrors.length,
-    };
-    console.log(JSON.stringify(report, null, 2));
+    console.log(
+      JSON.stringify(
+        {
+          ok: true,
+          initialState: initial.state,
+          initialProvider: initial.provider,
+          initialWrap: initial.wrapFigure,
+          switchedProvider: switchedSnap?.provider ?? null,
+          switchedWrap: switchedSnap?.wrapFigure ?? null,
+          switchLatencyMs,
+          aaplbState: aaplbSnap.state,
+          receiptStatus: 'Galileo matched 1/1',
+          wasmResponses: validWasm.length,
+          mainThreadExternalRequests: 0,
+          viewports: viewportChecks,
+          consoleErrors: 0,
+          pageErrors: 0,
+          qaDir: QA_DIR,
+        },
+        null,
+        2,
+      ),
+    );
   } finally {
-    if (cdp) cdp.close();
-    chrome.kill('SIGKILL');
+    if (cdp) {
+      try {
+        cdp.close();
+      } catch {
+        // ignore
+      }
+    }
+    chrome.kill();
     server.close();
-    for (let attempt = 0; attempt < 6; attempt++) {
+    await new Promise((r) => setTimeout(r, 400));
+    try {
+      rmSync(userDataDir, { recursive: true, force: true });
+    } catch {
+      // retry once on Windows file lock release
+      await new Promise((r) => setTimeout(r, 500));
       try {
         rmSync(userDataDir, { recursive: true, force: true });
-        break;
       } catch {
-        await new Promise((r) => setTimeout(r, 200));
+        // ignore if Chrome exited slowly
       }
     }
   }
-}
-
-async function openIsolatedPageCdp(debugPort) {
-  const createResp = await fetch(`http://127.0.0.1:${debugPort}/json/new?about:blank`, { method: 'PUT' });
-  const target = await createResp.json();
-  const pageCdp = new CdpClient(target.webSocketDebuggerUrl);
-  await pageCdp.ready;
-  return {
-    targetId: target.id,
-    cdp: pageCdp,
-    async close() {
-      try {
-        pageCdp.close();
-      } catch {
-        // ignore
-      }
-      try {
-        await fetch(`http://127.0.0.1:${debugPort}/json/close/${target.id}`);
-      } catch {
-        // ignore
-      }
-    },
-  };
-}
-
-function buildMockUpstreamResponder({
-  mockBaseSec,
-  quoteBodies,
-  quoteAmounts = [Q1_BEBOP_AMOUNT, Q2_BEBOP_AMOUNT],
-  quoteWindowSec = 60,
-  historyRpcStatus = 200,
-  historyRetryAfter = '7200',
-  primaryQuoteStatus = 200,
-  primaryRetryAfter = '4',
-}) {
-  const configBody = JSON.stringify(makeSyntheticConfigAll());
-  const bscHeadBody = JSON.stringify([
-    { jsonrpc: '2.0', id: 1, result: '0x38' },
-    { jsonrpc: '2.0', id: 2, result: '0x856d4a2' },
-  ]);
-  const fxHist = makeSyntheticHistoricalFixtures();
-  const histRpcBody = JSON.stringify([
-    { jsonrpc: '2.0', id: 101, result: '0x38' },
-    { jsonrpc: '2.0', id: 102, result: fxHist.receipt },
-    { jsonrpc: '2.0', id: 103, result: fxHist.block },
-  ]);
-  const galileoHealthBody = JSON.stringify(fxHist.galileoHealth);
-  const galileoTagBody = JSON.stringify(fxHist.galileoNullifiers);
-
-  let quoteIdx = 0;
-  let historyRpcCalls = 0;
-  let primaryQuoteCalls = 0;
-  let clockOffsetSec = 0;
-  let currentHistoryRpcStatus = historyRpcStatus;
-  let currentPrimaryQuoteStatus = primaryQuoteStatus;
-
-  return {
-    getHistoryRpcCalls: () => historyRpcCalls,
-    getPrimaryQuoteCalls: () => primaryQuoteCalls,
-    setClockOffsetSec: (sec) => {
-      clockOffsetSec = sec;
-    },
-    setHistoryRpcStatus: (status) => {
-      currentHistoryRpcStatus = status;
-    },
-    setPrimaryQuoteStatus: (status) => {
-      currentPrimaryQuoteStatus = status;
-    },
-    respond(url, method, postData) {
-      if (method === 'OPTIONS') {
-        return {
-          status: 204,
-          headers: [
-            { name: 'Access-Control-Allow-Origin', value: '*' },
-            { name: 'Access-Control-Allow-Methods', value: 'GET, POST, OPTIONS' },
-            { name: 'Access-Control-Allow-Headers', value: 'Content-Type, Accept' },
-          ],
-          body: '',
-        };
-      }
-      const corsHeaders = [
-        { name: 'Access-Control-Allow-Origin', value: '*' },
-        { name: 'Access-Control-Expose-Headers', value: 'Retry-After' },
-        { name: 'Content-Type', value: 'application/json' },
-      ];
-      const nowSec = mockBaseSec + clockOffsetSec;
-      if (url.includes('/configuration/all')) {
-        return { status: 200, headers: corsHeaders, body: configBody };
-      }
-      if (url.includes('/swap/bsc/quote')) {
-        primaryQuoteCalls++;
-        if (currentPrimaryQuoteStatus === 429) {
-          return {
-            status: 429,
-            headers: [...corsHeaders, { name: 'Retry-After', value: primaryRetryAfter }],
-            body: '',
-          };
-        }
-        const body =
-          quoteBodies && clockOffsetSec === 0
-            ? quoteBodies[Math.min(quoteIdx, quoteBodies.length - 1)]
-            : JSON.stringify(
-                makeSyntheticQuoteResponse({
-                  buyAmount: quoteAmounts[Math.min(quoteIdx, quoteAmounts.length - 1)],
-                  expirySec: nowSec + quoteWindowSec,
-                  quoteId: `syn-q-${quoteIdx + 1}-${clockOffsetSec}`,
-                }),
-              );
-        quoteIdx++;
-        return { status: 200, headers: corsHeaders, body };
-      }
-      if (url.includes('/health')) {
-        return { status: 200, headers: corsHeaders, body: galileoHealthBody };
-      }
-      if (url.includes('/nullifying-transactions')) {
-        return { status: 200, headers: corsHeaders, body: galileoTagBody };
-      }
-      const reqs = JSON.parse(postData || '[]');
-      if (reqs.some((r) => r.id === 101)) {
-        historyRpcCalls++;
-        if (currentHistoryRpcStatus === 429) {
-          return {
-            status: 429,
-            headers: [...corsHeaders, { name: 'Retry-After', value: historyRetryAfter }],
-            body: '',
-          };
-        }
-        return { status: 200, headers: corsHeaders, body: histRpcBody };
-      }
-      if (reqs.some((r) => r.id === 1)) {
-        return { status: 200, headers: corsHeaders, body: bscHeadBody };
-      }
-      if (reqs.some((r) => r.id === 10)) {
-        return {
-          status: 200,
-          headers: corsHeaders,
-          body: JSON.stringify(makeSyntheticBscPinnedBatch({ blockTimestampSec: nowSec - 1 })),
-        };
-      }
-      return {
-        status: 200,
-        headers: corsHeaders,
-        body: JSON.stringify(makeSyntheticBscPostHeaderBatch({ blockTimestampSec: nowSec - 1 })),
-      };
-    },
-  };
-}
-
-async function runSingleMockedSession({
-  debugPort,
-  baseUrl,
-  responder,
-  armWorkerCanaryHook = false,
-  enableHttpsInterception = true,
-  getWorkerClockOffsetMs = () => 0,
-  runBody,
-}) {
-  const handle = await openIsolatedPageCdp(debugPort);
-  const pageCdp = handle.cdp;
-  const outbound = [];
-  const consoleMessages = [];
-  const pageExceptions = [];
-  const armHookState = {
-    attachedCount: 0,
-    injectedCount: 0,
-    invocations: 0,
-    injectionErrors: [],
-  };
-
-  try {
-    pageCdp.on('Runtime.consoleAPICalled', (p) => {
-      consoleMessages.push({
-        type: p.type,
-        text: p.args.map((a) => a.value ?? a.description ?? '').join(' '),
-      });
-    });
-    pageCdp.on('Runtime.exceptionThrown', (p) => {
-      pageExceptions.push(p.exceptionDetails?.text || 'Uncaught exception');
-    });
-    pageCdp.on('Runtime.bindingCalled', (p) => {
-      if (p.name === '__cutlineRngTick') {
-        armHookState.invocations++;
-      }
-    });
-    if (enableHttpsInterception) {
-      pageCdp.on('Fetch.requestPaused', async (p, sessionId) => {
-        try {
-          if (p.request.method !== 'OPTIONS') {
-            outbound.push({
-              url: p.request.url,
-              method: p.request.method,
-              body: p.request.postData ?? null,
-            });
-          }
-          const reply = responder.respond(p.request.url, p.request.method, p.request.postData ?? null);
-          await pageCdp.send(
-            'Fetch.fulfillRequest',
-            {
-              requestId: p.requestId,
-              responseCode: reply.status,
-              responseHeaders: reply.headers,
-              body: Buffer.from(reply.body, 'utf8').toString('base64'),
-            },
-            sessionId,
-          );
-        } catch {
-          // Ignore if session closed mid-flight
-        }
-      });
-    }
-    pageCdp.on('Target.attachedToTarget', async (p) => {
-      const isArmWorker = (p.targetInfo?.url || '').includes('arm.worker');
-      try {
-        await pageCdp.send('Runtime.enable', {}, p.sessionId);
-        await pageCdp.send('Log.enable', {}, p.sessionId);
-        const workerClockOffsetMs = getWorkerClockOffsetMs();
-        if (workerClockOffsetMs > 0) {
-          await pageCdp.send(
-            'Runtime.evaluate',
-            {
-              expression: `(() => {
-                const origNow = Date.now.bind(Date);
-                Date.now = () => origNow() + ${workerClockOffsetMs};
-              })();`,
-            },
-            p.sessionId,
-          );
-        }
-        // Do NOT call unsupported Fetch.enable on DedicatedWorker sessions; page-level Fetch.enable intercepts worker https requests (R3 P1-2)
-        if (armWorkerCanaryHook && isArmWorker) {
-          armHookState.attachedCount++;
-          await pageCdp.send('Runtime.addBinding', { name: '__cutlineRngTick' }, p.sessionId);
-          const injectRes = await pageCdp.send(
-            'Runtime.evaluate',
-            {
-              expression: `(() => {
-                let callIdx = 0;
-                const origGetRandom = crypto.getRandomValues.bind(crypto);
-                crypto.getRandomValues = (arr) => {
-                  const out = origGetRandom(arr);
-                  if (arr instanceof Uint8Array && arr.length === 32) {
-                    callIdx++;
-                    arr.fill((0x50 + callIdx) & 0xff);
-                    if (typeof self.__cutlineRngTick === 'function') {
-                      self.__cutlineRngTick(String(callIdx));
-                    }
-                  }
-                  return out;
-                };
-                return true;
-              })();`,
-              returnByValue: true,
-            },
-            p.sessionId,
-          );
-          if (injectRes.exceptionDetails) {
-            armHookState.injectionErrors.push(
-              injectRes.exceptionDetails.exception?.description ||
-                injectRes.exceptionDetails.text ||
-                'ARM RNG injection exception',
-            );
-          } else if (injectRes.result?.value !== true) {
-            armHookState.injectionErrors.push(
-              `ARM RNG injection returned unexpected value: ${JSON.stringify(injectRes.result)}`,
-            );
-          } else {
-            armHookState.injectedCount++;
-          }
-        }
-      } catch (err) {
-        if (armWorkerCanaryHook && isArmWorker) {
-          armHookState.injectionErrors.push(err instanceof Error ? err.message : String(err));
-        }
-      } finally {
-        try {
-          await pageCdp.send('Runtime.runIfWaitingForDebugger', {}, p.sessionId);
-        } catch {
-          // Ignore
-        }
-      }
-    });
-
-    await pageCdp.send('Page.enable');
-    await pageCdp.send('Runtime.enable');
-    await pageCdp.send('Log.enable');
-    if (enableHttpsInterception) {
-      await pageCdp.send('Fetch.enable', { patterns: [{ urlPattern: 'https://*' }] });
-    }
-    await pageCdp.send('Target.setAutoAttach', {
-      autoAttach: true,
-      waitForDebuggerOnStart: true,
-      flatten: true,
-    });
-
-    // Instrument Worker.postMessage (both page -> worker and worker -> page) and pageshow inside test harness only
-    await pageCdp.send('Page.addScriptToEvaluateOnNewDocument', {
-      source: `(() => {
-        const serializeSafe = (v) => JSON.parse(JSON.stringify(v, (_k, val) => (typeof val === 'bigint' ? val.toString() : val)));
-        window.__workerSent = [];
-        window.__workerReceived = [];
-        window.__pageshowEvents = [];
-        window.addEventListener('pageshow', (ev) => {
-          window.__pageshowEvents.push({ persisted: Boolean(ev.persisted) });
-        });
-        const OrigWorker = window.Worker;
-        window.Worker = class InstrumentedWorker extends OrigWorker {
-          constructor(url, opts) {
-            super(url, opts);
-            const name = opts?.name || String(url);
-            this.addEventListener('message', (ev) => {
-              try {
-                window.__workerReceived.push({ name, data: serializeSafe(ev.data) });
-              } catch {
-                window.__workerReceived.push({ name, data: String(ev.data) });
-              }
-            });
-            const origPost = this.postMessage.bind(this);
-            this.postMessage = (msg, transfer) => {
-              window.__workerSent.push({
-                name,
-                msg: serializeSafe(msg),
-                transferCount: Array.isArray(transfer) ? transfer.length : 0,
-              });
-              return origPost(msg, transfer);
-            };
-          }
-        };
-      })();`,
-    });
-
-    await pageCdp.send('Page.navigate', { url: baseUrl });
-    await new Promise((r) => setTimeout(r, 150));
-    const evalJs = async (expression) => {
-      const r = await pageCdp.send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true });
-      if (r.exceptionDetails) {
-        const desc = r.exceptionDetails.exception?.description || r.exceptionDetails.text;
-        throw new Error(`Mocked eval error: ${desc}`);
-      }
-      return r.result?.value;
-    };
-
-    const result = await runBody({ pageCdp, evalJs, outbound, consoleMessages, pageExceptions, armHookState });
-    if (pageExceptions.length > 0) {
-      throw new Error(`Page exceptions in mocked check: ${JSON.stringify(pageExceptions)}`);
-    }
-    if (armWorkerCanaryHook) {
-      if (
-        armHookState.attachedCount < 1 ||
-        armHookState.injectedCount < 1 ||
-        armHookState.injectionErrors.length > 0 ||
-        armHookState.invocations <= 0
-      ) {
-        throw new Error(
-          `R3 P1-2 ARM RNG injection hard-assertion failed: ${JSON.stringify(armHookState)}`,
-        );
-      }
-    }
-    return { result, outbound, consoleMessages, pageExceptions, armHookState };
-  } finally {
-    await handle.close();
-  }
-}
-
-async function waitUntil(predicate, timeoutMs = 15_000, label = 'condition') {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (predicate()) return;
-    await new Promise((r) => setTimeout(r, 80));
-  }
-  throw new Error(`Timed out waiting for ${label}`);
-}
-
-async function runMockedBrowserSuite(debugPort, baseUrl) {
-  const mockBaseSec = Math.floor(Date.now() / 1000);
-  const mockExpirySec = mockBaseSec + 60;
-
-  // --- (A) T58: Fixed-mock-H two-session browser check with distinct T edited BEFORE Refresh quote ---
-  const t58QuoteBodies = [
-    JSON.stringify(makeSyntheticQuoteResponse({ buyAmount: Q1_BEBOP_AMOUNT, expirySec: mockExpirySec, quoteId: 't58-q1' })),
-    JSON.stringify(makeSyntheticQuoteResponse({ buyAmount: Q2_BEBOP_AMOUNT, expirySec: mockExpirySec, quoteId: 't58-q2' })),
-  ];
-
-  async function runT58Session(targetText) {
-    const responder = buildMockUpstreamResponder({ mockBaseSec, quoteBodies: t58QuoteBodies });
-    return await runSingleMockedSession({
-      debugPort,
-      baseUrl,
-      responder,
-      async runBody({ evalJs, outbound }) {
-        await waitForComparable(evalJs, 20_000);
-        await waitUntil(() => outbound.length >= 8, 10_000, 'T58 gen1 all 8 requests incl history');
-        const gen1Snapshot = outbound.slice();
-        const preEditWorkerCount = await evalJs(`window.__workerSent.length`);
-
-        // Edit T multiple times and settle on distinct targetText BEFORE Refresh quote
-        await evalJs(`(() => {
-          const input = document.getElementById('cutline-target-input');
-          input.focus();
-          for (const val of ['0.01395', '0.01385', ${JSON.stringify(targetText)}]) {
-            input.value = val;
-            input.dispatchEvent(new Event('input', { bubbles: true }));
-          }
-          input.blur();
-        })()`);
-        await new Promise((r) => setTimeout(r, 150));
-
-        const postEditWorkerCount = await evalJs(`window.__workerSent.length`);
-        if (outbound.length !== gen1Snapshot.length || postEditWorkerCount !== preEditWorkerCount) {
-          throw new Error(`T58 edit leaked outbound/worker traffic: req ${gen1Snapshot.length}->${outbound.length}, worker ${preEditWorkerCount}->${postEditWorkerCount}`);
-        }
-
-        // Click Refresh quote (Gen 2) WITH distinct T already set
-        await evalJs(`(() => {
-          const btn = [...document.querySelectorAll('#secondary-actions button')].find((b) => b.textContent?.trim() === 'Refresh quote');
-          if (!btn) throw new Error('Refresh quote button missing in T58');
-          btn.click();
-        })()`);
-        await waitUntil(() => outbound.length >= 16, 15_000, 'T58 gen2 all 8 requests incl history');
-        await waitForComparable(evalJs, 20_000);
-
-        const finalState = await evalJs(`(() => ({
-          verdict: document.getElementById('verdict-heading')?.textContent?.trim() || '',
-          targetVal: document.getElementById('cutline-target-input')?.value || '',
-          wouldWrap: document.querySelector('.output-readout-value')?.textContent?.trim() || '',
-          workerSent: window.__workerSent,
-        }))()`);
-        return { gen1Count: gen1Snapshot.length, finalState };
-      },
-    });
-  }
-
-  const sA = await runT58Session('0.013987654321098765');
-  const sB = await runT58Session('0.013812345678901234');
-
-  const canonicalize = (reqs) => {
-    const sortKey = (r) => `${r.url}\0${r.method}\0${r.body ?? ''}`;
-    const g1 = reqs.slice(0, 8).slice().sort((a, b) => sortKey(a).localeCompare(sortKey(b)));
-    const g2 = reqs.slice(8).slice().sort((a, b) => sortKey(a).localeCompare(sortKey(b)));
-    return [...g1, ...g2];
-  };
-  const canonA = canonicalize(sA.outbound);
-  const canonB = canonicalize(sB.outbound);
-  if (canonA.length !== 16 || JSON.stringify(canonA) !== JSON.stringify(canonB)) {
-    throw new Error(`T58 browser mismatch between distinct-T sessions: A=${JSON.stringify(canonA)} B=${JSON.stringify(canonB)}`);
-  }
-  if (JSON.stringify(sA.result.finalState.workerSent) !== JSON.stringify(sB.result.finalState.workerSent)) {
-    throw new Error(`T58 browser worker postMessage mismatch between distinct-T sessions`);
-  }
-  if (
-    sA.result.finalState.verdict !== 'Below target' ||
-    sB.result.finalState.verdict !== 'Above target' ||
-    sA.result.finalState.targetVal !== '0.013987654321098765' ||
-    sB.result.finalState.targetVal !== '0.013812345678901234'
-  ) {
-    throw new Error(`T58 browser final state unexpected: A=${JSON.stringify(sA.result.finalState)} B=${JSON.stringify(sB.result.finalState)}`);
-  }
-
-  // --- (B) T59: Browser synthetic canary leak check across ALL surfaces ---
-  const t59BaseSec = Math.floor(Date.now() / 1000);
-  const t59ExpirySec = t59BaseSec + 60;
-  const canaryTarget = '0.013977777777777777';
-  const canaryQuoteId = 'CANARY-QUOTE-ID-T59';
-  const canaryHookHex = 'cafebabe00112233445566778899aabbccddeeff';
-  const canaryHookBase64 = Buffer.from(canaryHookHex, 'hex').toString('base64').slice(0, 20);
-  const canaryTxData = encodeFunctionData({
-    abi: BEBOP_ROUTER_SWAP_ABI,
-    functionName: 'swap',
-    args: [
-      PINS.fixedSellAmount,
-      {
-        fromAmount: PINS.fixedSellAmount,
-        toAmount: Q1_BEBOP_AMOUNT,
-        limitAmount: 0n,
-        fromToken: PINS.usdtAddress,
-        toToken: PINS.spybAddress,
-        pmmFromToken: PINS.usdtAddress,
-        pmmToToken: PINS.spybAddress,
-        tokensOwner: PINS.genericCallForwarderAddress,
-        receiver: PINS.genericCallForwarderAddress,
-        originAddress: PINS.genericCallForwarderAddress,
-        oracle: '0x0000000000000000000000000000000000000000',
-        checker: '0x0000000000000000000000000000000000000000',
-        info: (BigInt(t59ExpirySec) << 64n) | 1n,
-        routerNonce: 1n,
-        unsignedFlags: 0n,
-      },
-      '0x',
-      '0x00000000000000000000000000000000',
-      '0x0000000000000000',
-      [
-        {
-          targetContract: PINS.bebopRouterAddress,
-          data: `0x${canaryHookHex}`,
-          hookSignature: '0x00',
-          flags: 0n,
-        },
-      ],
-    ],
-  });
-
-  // Compute exact deterministic keys derived from arm.worker's canary crypto.getRandomValues hook
-  const seedAuth = Buffer.alloc(32, 0x51);
-  const seedNull = Buffer.alloc(32, 0x52);
-  const seedEnc = Buffer.alloc(32, 0x53);
-  const seedDisc = Buffer.alloc(32, 0x54);
-  const nkBytes = createHmac('sha256', seedNull).update(Buffer.alloc(0)).digest();
-  const cnkBytes = createHash('sha256').update(nkBytes).digest();
-  const authPriv = createHmac('sha256', seedAuth).update(Buffer.alloc(0)).digest();
-  const encPriv = createHmac('sha256', seedEnc).update(Buffer.alloc(0)).digest();
-  const discPriv = createHmac('sha256', seedDisc).update(Buffer.alloc(0)).digest();
-
-  const nonTargetCanaries = [
-    canaryQuoteId,
-    canaryHookHex,
-    canaryHookBase64,
-    seedAuth.toString('hex').slice(0, 24),
-    seedNull.toString('hex').slice(0, 24),
-    seedEnc.toString('hex').slice(0, 24),
-    nkBytes.toString('hex'),
-    nkBytes.toString('base64'),
-    cnkBytes.toString('hex'),
-    authPriv.toString('hex'),
-    encPriv.toString('hex'),
-    discPriv.toString('hex'),
-    Buffer.alloc(32, 0x56).toString('base64').slice(0, 24),
-  ];
-  const targetCanaries = [canaryTarget, '77777777', '13977777777777777'];
-
-  const t59Responder = buildMockUpstreamResponder({
-    mockBaseSec: t59BaseSec,
-    quoteBodies: [
-      JSON.stringify(
-        makeSyntheticQuoteResponse({
-          buyAmount: Q1_BEBOP_AMOUNT,
-          expirySec: t59ExpirySec,
-          quoteId: canaryQuoteId,
-          txData: canaryTxData,
-        }),
-      ),
-    ],
-  });
-
-  const t59Run = await runSingleMockedSession({
-    debugPort,
-    baseUrl,
-    responder: t59Responder,
-    armWorkerCanaryHook: true,
-    async runBody({ evalJs, outbound, consoleMessages, armHookState }) {
-      await waitForComparable(evalJs, 20_000);
-      await waitUntil(() => outbound.length >= 8, 10_000, 'T59 all 8 requests');
-
-      // Hard-assert ARM worker attached, RNG injected exception-free, and invocations > 0 (R3 P1-2)
-      if (
-        armHookState.attachedCount < 1 ||
-        armHookState.injectedCount < 1 ||
-        armHookState.injectionErrors.length > 0 ||
-        armHookState.invocations <= 0
-      ) {
-        throw new Error(
-          `T59 ARM synthetic RNG hook was not exercised: ${JSON.stringify(armHookState)}`,
-        );
-      }
-
-      // Enter canary T, trigger invalid input, capture inline error WHILE VISIBLE (before Escape), restore, and open Trace
-      const inlineErrorCapture = await evalJs(`(() => {
-        const input = document.getElementById('cutline-target-input');
-        input.focus();
-        input.value = ${JSON.stringify(canaryTarget)};
-        input.dispatchEvent(new Event('input', { bubbles: true }));
-        input.value = ${JSON.stringify(`${canaryTarget}bad`)};
-        input.dispatchEvent(new Event('input', { bubbles: true }));
-        const errEl = document.getElementById('target-error');
-        const captured = {
-          hidden: Boolean(errEl?.hidden),
-          text: errEl?.textContent || '',
-        };
-        input.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
-        input.blur();
-        document.getElementById('primary-cta').click();
-        return captured;
-      })()`);
-      if (inlineErrorCapture.hidden || inlineErrorCapture.text.trim().length === 0) {
-        throw new Error(
-          `T59 expected visible non-empty inline error before Escape, got: ${JSON.stringify(inlineErrorCapture)}`,
-        );
-      }
-      await new Promise((r) => setTimeout(r, 250));
-
-      const snapshot = await evalJs(`(() => {
-        const clone = document.documentElement.cloneNode(true);
-        const cloneInput = clone.querySelector('#cutline-target-input');
-        if (cloneInput) {
-          cloneInput.value = '';
-          cloneInput.removeAttribute('value');
-        }
-        const cloneHandle = clone.querySelector('.ruler-handle-hit');
-        if (cloneHandle) {
-          cloneHandle.removeAttribute('aria-valuetext');
-        }
-        return {
-          localStorage: Object.entries(localStorage),
-          sessionStorage: Object.entries(sessionStorage),
-          cookie: document.cookie,
-          href: location.href,
-          fullDom: document.documentElement.outerHTML + '\\n' + (document.body.textContent || ''),
-          domExcludingAllowedTarget: clone.outerHTML + '\\n' + (clone.textContent || ''),
-          workerSent: window.__workerSent,
-          workerReceived: window.__workerReceived,
-        };
-      })()`);
-
-      const surfacesForAllCanaries = {
-        localStorage: JSON.stringify(snapshot.localStorage),
-        sessionStorage: JSON.stringify(snapshot.sessionStorage),
-        cookie: snapshot.cookie,
-        url: snapshot.href,
-        domExcludingAllowedTarget: snapshot.domExcludingAllowedTarget,
-        errors: inlineErrorCapture.text,
-        console: JSON.stringify(consoleMessages),
-        workerSent: JSON.stringify(snapshot.workerSent),
-        workerReceivedAndPublicSummary: JSON.stringify(snapshot.workerReceived),
-        outboundRequests: JSON.stringify(outbound),
-      };
-
-      for (const [surfaceName, dump] of Object.entries(surfacesForAllCanaries)) {
-        for (const canary of [...targetCanaries, ...nonTargetCanaries]) {
-          if (dump.includes(canary)) {
-            throw new Error(`T59 browser leak detected in ${surfaceName}`);
-          }
-        }
-      }
-      // Non-target canaries (keys, nullifierKey, witness, quoteId) MUST NOT appear anywhere in fullDom either
-      for (const canary of nonTargetCanaries) {
-        if (snapshot.fullDom.includes(canary)) {
-          throw new Error(`T59 browser leak detected in fullDom`);
-        }
-      }
-      if (snapshot.localStorage.length !== 0 || snapshot.sessionStorage.length !== 0 || snapshot.cookie !== '') {
-        throw new Error(`T59 browser expected empty storage/cookie`);
-      }
-      return {
-        canariesChecked: targetCanaries.length + nonTargetCanaries.length,
-        surfacesChecked: Object.keys(surfacesForAllCanaries).length + 1,
-        consoleCount: consoleMessages.length,
-        armWorkerAttached: armHookState.attachedCount,
-        armRngInjected: armHookState.injectedCount,
-        armRngInvocations: armHookState.invocations,
-        inlineErrorLength: inlineErrorCapture.text.length,
-      };
-    },
-  });
-
-  async function navigateBlankAndHistoryBack(evalJs, pageBaseUrl) {
-    const blankUrl = `${pageBaseUrl}__bfcache-blank.html`;
-    await evalJs(`(() => { window.location.assign(${JSON.stringify(blankUrl)}); })()`);
-    const blankDeadline = Date.now() + 10_000;
-    while (Date.now() < blankDeadline) {
-      try {
-        const path = await evalJs(`location.pathname`);
-        if (path === '/__bfcache-blank.html') break;
-      } catch {
-        // page transitioning
-      }
-      await new Promise((r) => setTimeout(r, 80));
-    }
-    const arrivedPath = await evalJs(`location.pathname`);
-    if (arrivedPath !== '/__bfcache-blank.html') {
-      throw new Error(`Failed to navigate to same-origin blank page, at ${arrivedPath}`);
-    }
-    await evalJs(`history.back()`);
-    const backDeadline = Date.now() + 10_000;
-    while (Date.now() < backDeadline) {
-      try {
-        const info = await evalJs(`({
-          path: location.pathname,
-          events: window.__pageshowEvents || [],
-        })`);
-        if (info.path === '/' && info.events.some((e) => e.persisted === true)) {
-          return info.events;
-        }
-      } catch {
-        // page transitioning
-      }
-      await new Promise((r) => setTimeout(r, 80));
-    }
-    const lastInfo = await evalJs(`({ path: location.pathname, events: window.__pageshowEvents || [] })`);
-    throw new Error(`Expected real history.back() BFCache restore with persisted===true, got: ${JSON.stringify(lastInfo)}`);
-  }
-
-  async function runHistory429BfcacheFlow({ pageBaseUrl, responder, enableHttpsInterception, expectedTransport }) {
-    let workerClockOffsetMs = 0;
-    return await runSingleMockedSession({
-      debugPort,
-      baseUrl: pageBaseUrl,
-      responder,
-      enableHttpsInterception,
-      getWorkerClockOffsetMs: () => workerClockOffsetMs,
-      async runBody({ evalJs }) {
-        await waitForComparable(evalJs, 20_000);
-        await waitUntil(() => responder.getHistoryRpcCalls() === 1, 10_000, 'history 429 first call');
-
-        // Edit T and Refresh quote (Gen 2) -> main succeeds, skipHistory=true, history RPC stays 1
-        await evalJs(`(() => {
-          const input = document.getElementById('cutline-target-input');
-          input.value = '0.01380';
-          input.dispatchEvent(new Event('input', { bubbles: true }));
-          const btn = [...document.querySelectorAll('#secondary-actions button')].find((b) => b.textContent?.trim() === 'Refresh quote');
-          if (!btn) throw new Error('Refresh quote button missing in history 429 flow');
-          btn.click();
-        })()`);
-        await waitForComparable(evalJs, 20_000);
-
-        // Real BFCache round-trip: navigate to same-origin blank page, then history.back()
-        const pageshowEvents = await navigateBlankAndHistoryBack(evalJs, pageBaseUrl);
-        await waitForComparable(evalJs, 20_000);
-        await new Promise((r) => setTimeout(r, 600));
-
-        const postBackCheck = await evalJs(`(() => {
-          const starts = (window.__workerSent || [])
-            .filter((e) => e.name === 'cutline-network' && e.msg?.type === 'start')
-            .map((e) => Boolean(e.msg.skipHistory));
-          return {
-            skipHistorySeq: starts,
-            targetLabel: document.querySelector('.target-control-label')?.textContent?.trim() || '',
-            targetVal: document.getElementById('cutline-target-input')?.value || '',
-            localStorageLen: localStorage.length,
-            sessionStorageLen: sessionStorage.length,
-            cookie: document.cookie,
-          };
-        })()`);
-
-        if (JSON.stringify(postBackCheck.skipHistorySeq) !== JSON.stringify([false, true, true])) {
-          throw new Error(
-            `R3 P1-1 regression: expected skipHistory [false, true, true] across initial/refresh/bfcache, got ${JSON.stringify(postBackCheck)}`,
-          );
-        }
-        if (responder.getHistoryRpcCalls() !== 1) {
-          throw new Error(
-            `R3 P1-1 regression: expected history RPC count 1 after BFCache restore, got ${responder.getHistoryRpcCalls()}`,
-          );
-        }
-        if (
-          postBackCheck.targetLabel !== 'Sample target' ||
-          postBackCheck.targetVal === '0.01380' ||
-          postBackCheck.localStorageLen !== 0 ||
-          postBackCheck.sessionStorageLen !== 0 ||
-          postBackCheck.cookie !== ''
-        ) {
-          throw new Error(`R3 P1-1 BFCache target/storage check failed: ${JSON.stringify(postBackCheck)}`);
-        }
-
-        await evalJs(`document.getElementById('primary-cta').click()`);
-        await new Promise((r) => setTimeout(r, 200));
-        const traceText = await evalJs(`document.getElementById('trace-region')?.textContent || ''`);
-        if (!traceText.includes('Earlier record rate-limited')) {
-          throw new Error(`Expected honest rate-limited notice in Trace after BFCache restore, got: ${traceText}`);
-        }
-        if (expectedTransport && !traceText.includes(expectedTransport)) {
-          throw new Error(`Expected Trace transport label '${expectedTransport}', got: ${traceText}`);
-        }
-
-        // Advance past 7200s Retry-After expiry -> history MUST refetch only after expiry
-        responder.setHistoryRpcStatus(200);
-        responder.setClockOffsetSec(7205);
-        workerClockOffsetMs = 7_205_000;
-        await evalJs(`(() => {
-          window.__origDateNowP11 = Date.now;
-          Date.now = () => window.__origDateNowP11() + 7205000;
-        })()`);
-        await new Promise((r) => setTimeout(r, 1300));
-        await evalJs(`document.getElementById('primary-cta').click()`);
-        await waitForComparable(evalJs, 20_000);
-        await waitUntil(() => responder.getHistoryRpcCalls() === 2, 10_000, 'history refetch after expiry');
-
-        const afterExpiryStarts = await evalJs(`(() => {
-          if (window.__origDateNowP11) {
-            Date.now = window.__origDateNowP11;
-            delete window.__origDateNowP11;
-          }
-          return (window.__workerSent || [])
-            .filter((e) => e.name === 'cutline-network' && e.msg?.type === 'start')
-            .map((e) => Boolean(e.msg.skipHistory));
-        })()`);
-        if (JSON.stringify(afterExpiryStarts) !== JSON.stringify([false, true, true, false])) {
-          throw new Error(
-            `R3 P1-1 expected skipHistory [false, true, true, false] after expiry, got ${JSON.stringify(afterExpiryStarts)}`,
-          );
-        }
-
-        return {
-          persistedCount: pageshowEvents.filter((e) => e.persisted).length,
-          skipHistoryBeforeExpiry: postBackCheck.skipHistorySeq,
-          skipHistoryAfterExpiry: afterExpiryStarts,
-          historyRpcCallsBeforeExpiry: 1,
-          historyRpcCallsAfterExpiry: responder.getHistoryRpcCalls(),
-          hasRateLimitedNotice: true,
-        };
-      },
-    });
-  }
-
-  // --- (C1) R3 P1-1 Direct: History 429 cooldown across Refresh + real BFCache history.back() + post-expiry refetch ---
-  const p12BaseSec = Math.floor(Date.now() / 1000);
-  const p12Responder = buildMockUpstreamResponder({
-    mockBaseSec: p12BaseSec,
-    quoteAmounts: [Q1_BEBOP_AMOUNT, Q2_BEBOP_AMOUNT, Q1_BEBOP_AMOUNT, Q2_BEBOP_AMOUNT],
-    historyRpcStatus: 429,
-    historyRetryAfter: '7200',
-  });
-  const p12DirectRun = await runHistory429BfcacheFlow({
-    pageBaseUrl: baseUrl,
-    responder: p12Responder,
-    enableHttpsInterception: true,
-    expectedTransport: 'Direct',
-  });
-
-  // --- (C2) R3 P1-1 Direct: Primary 429 cooldown survival across real BFCache history.back() + unlock on expiry ---
-  const primary429BaseSec = Math.floor(Date.now() / 1000);
-  const primary429Responder = buildMockUpstreamResponder({
-    mockBaseSec: primary429BaseSec,
-    quoteAmounts: [Q1_BEBOP_AMOUNT, Q2_BEBOP_AMOUNT],
-    primaryQuoteStatus: 429,
-    primaryRetryAfter: '4',
-  });
-  const primary429Run = await runSingleMockedSession({
-    debugPort,
-    baseUrl,
-    responder: primary429Responder,
-    async runBody({ evalJs }) {
-      await waitUntil(() => primary429Responder.getPrimaryQuoteCalls() === 1, 10_000, 'primary 429 first call');
-      const rateLimitedDeadline = Date.now() + 10_000;
-      while (Date.now() < rateLimitedDeadline) {
-        const st = await evalJs(`({
-          verdict: document.getElementById('verdict-heading')?.textContent?.trim() || '',
-          ctaDisabled: Boolean(document.getElementById('primary-cta')?.disabled),
-        })`);
-        if (st.verdict === 'Rate limited — try again shortly' && st.ctaDisabled) break;
-        await new Promise((r) => setTimeout(r, 80));
-      }
-
-      const pageshowEvents = await navigateBlankAndHistoryBack(evalJs, baseUrl);
-      await new Promise((r) => setTimeout(r, 500));
-
-      const afterBack = await evalJs(`({
-        verdict: document.getElementById('verdict-heading')?.textContent?.trim() || '',
-        ctaText: document.getElementById('primary-cta')?.textContent?.trim() || '',
-        ctaDisabled: Boolean(document.getElementById('primary-cta')?.disabled),
-        networkStartCount: (window.__workerSent || []).filter((e) => e.name === 'cutline-network' && e.msg?.type === 'start').length,
-        localStorageLen: localStorage.length,
-        sessionStorageLen: sessionStorage.length,
-        cookie: document.cookie,
-      })`);
-      if (
-        afterBack.verdict !== 'Rate limited — try again shortly' ||
-        afterBack.ctaText !== 'Refresh quote' ||
-        !afterBack.ctaDisabled ||
-        afterBack.networkStartCount !== 1 ||
-        primary429Responder.getPrimaryQuoteCalls() !== 1 ||
-        afterBack.localStorageLen !== 0 ||
-        afterBack.sessionStorageLen !== 0 ||
-        afterBack.cookie !== ''
-      ) {
-        throw new Error(
-          `R3 P1-1 primary 429 BFCache survival failed: calls=${primary429Responder.getPrimaryQuoteCalls()} state=${JSON.stringify(afterBack)}`,
-        );
-      }
-
-      // Wait for restarted unlock timer/watchdog to naturally unlock Refresh quote without auto-retrying
-      const unlockDeadline = Date.now() + 8_000;
-      while (Date.now() < unlockDeadline) {
-        const disabled = await evalJs(`Boolean(document.getElementById('primary-cta')?.disabled)`);
-        if (!disabled) break;
-        await new Promise((r) => setTimeout(r, 150));
-      }
-      const unlockedDisabled = await evalJs(`Boolean(document.getElementById('primary-cta')?.disabled)`);
-      if (unlockedDisabled || primary429Responder.getPrimaryQuoteCalls() !== 1) {
-        throw new Error(
-          `R3 P1-1 primary 429 unlock failed: disabled=${unlockedDisabled}, calls=${primary429Responder.getPrimaryQuoteCalls()}`,
-        );
-      }
-
-      // Now switch upstream back to 200 and manually click Refresh quote -> must succeed
-      primary429Responder.setPrimaryQuoteStatus(200);
-      await evalJs(`document.getElementById('primary-cta').click()`);
-      const recovered = await waitForComparable(evalJs, 20_000);
-      if (primary429Responder.getPrimaryQuoteCalls() !== 2 || recovered.verdict !== 'Below target') {
-        throw new Error(
-          `R3 P1-1 primary 429 recovery failed: calls=${primary429Responder.getPrimaryQuoteCalls()} state=${JSON.stringify(recovered)}`,
-        );
-      }
-      return {
-        persistedCount: pageshowEvents.filter((e) => e.persisted).length,
-        blockedDuringCooldownCalls: 1,
-        recoveredCalls: primary429Responder.getPrimaryQuoteCalls(),
-        recoveredVerdict: recovered.verdict,
-      };
-    },
-  });
-
-  // --- (C3) R3 P1-1 Relay parity: Real Vite relay build + real edge/readonly.ts + real BFCache history.back() ---
-  const tmpRelayDist = mkdtempSync(join(tmpdir(), 'cutline-relay-dist-'));
-  let relayServer = null;
-  let p12RelayRun = null;
-  const prevTransportEnv = process.env['VITE_CUTLINE_TRANSPORT'];
-  try {
-    process.env['VITE_CUTLINE_TRANSPORT'] = 'relay';
-    await viteBuild({
-      configFile: join(REPO_ROOT, 'vite.config.ts'),
-      mode: 'production',
-      logLevel: 'silent',
-      build: {
-        outDir: tmpRelayDist,
-        emptyOutDir: true,
-      },
-    });
-    if (prevTransportEnv === undefined) {
-      delete process.env['VITE_CUTLINE_TRANSPORT'];
-    } else {
-      process.env['VITE_CUTLINE_TRANSPORT'] = prevTransportEnv;
-    }
-
-    const relayBaseSec = Math.floor(Date.now() / 1000);
-    const relayResponder = buildMockUpstreamResponder({
-      mockBaseSec: relayBaseSec,
-      quoteAmounts: [Q1_BEBOP_AMOUNT, Q2_BEBOP_AMOUNT, Q1_BEBOP_AMOUNT, Q2_BEBOP_AMOUNT],
-      historyRpcStatus: 429,
-      historyRetryAfter: '7200',
-    });
-    const syntheticUpstreamFetch = async (url, init) => {
-      const method = (init?.method || 'GET').toUpperCase();
-      const body = typeof init?.body === 'string' ? init.body : null;
-      const reply = relayResponder.respond(String(url), method, body);
-      const headers = new Headers();
-      for (const h of reply.headers) {
-        headers.append(h.name, h.value);
-      }
-      return new Response(reply.body, { status: reply.status, headers });
-    };
-
-    const startedRelay = await startStaticServer(tmpRelayDist, {
-      relayHandler: (webReq) => handleReadonlyRelayRequest(webReq, {}, syntheticUpstreamFetch),
-    });
-    relayServer = startedRelay.server;
-    const relayBaseUrl = `http://127.0.0.1:${startedRelay.port}/`;
-
-    p12RelayRun = await runHistory429BfcacheFlow({
-      pageBaseUrl: relayBaseUrl,
-      responder: relayResponder,
-      enableHttpsInterception: false,
-      expectedTransport: 'Via site relay',
-    });
-  } finally {
-    if (prevTransportEnv === undefined) {
-      delete process.env['VITE_CUTLINE_TRANSPORT'];
-    } else {
-      process.env['VITE_CUTLINE_TRANSPORT'] = prevTransportEnv;
-    }
-    if (relayServer) relayServer.close();
-    rmSync(tmpRelayDist, { recursive: true, force: true });
-  }
-
-  // --- (D) R3 P2-1: 90s quote with stale H at +70s (consistent stale-block UI) -> +91s (Quote expired + Expired) ---
-  const p21BaseSec = Math.floor(Date.now() / 1000);
-  const p21Responder = buildMockUpstreamResponder({
-    mockBaseSec: p21BaseSec,
-    quoteAmounts: [Q1_BEBOP_AMOUNT],
-    quoteWindowSec: 90,
-  });
-  const p21StaleHRun = await runSingleMockedSession({
-    debugPort,
-    baseUrl,
-    responder: p21Responder,
-    async runBody({ evalJs }) {
-      await waitForComparable(evalJs, 20_000);
-
-      // Advance Date.now by +70s (H age > 60s, quote remaining = 20s > 0s)
-      await evalJs(`(() => {
-        window.__origDateNowP21 = Date.now;
-        Date.now = () => window.__origDateNowP21() + 70000;
-      })()`);
-      await new Promise((r) => setTimeout(r, 1400));
-
-      const at70s = await evalJs(`(() => ({
-        verdict: document.getElementById('verdict-heading')?.textContent?.trim() || '',
-        state: document.getElementById('verdict-heading')?.dataset?.state || '',
-        meta: document.getElementById('meta-line')?.textContent?.trim() || '',
-        wouldWrap: document.querySelector('.output-readout-value')?.textContent?.trim() || '',
-        ctaText: document.getElementById('primary-cta')?.textContent?.trim() || '',
-        ctaDisabled: Boolean(document.getElementById('primary-cta')?.disabled),
-      }))()`);
-
-      if (
-        at70s.verdict !== 'Block state stale' ||
-        at70s.verdict.includes('Quote expired') ||
-        at70s.state !== 'inactive' ||
-        at70s.wouldWrap !== '—' ||
-        !at70s.meta.includes('Block checked ') ||
-        !at70s.meta.includes('(stale)') ||
-        !at70s.meta.includes('Expires ') ||
-        at70s.meta.includes('Expired') ||
-        at70s.ctaText !== 'Refresh quote' ||
-        at70s.ctaDisabled
-      ) {
-        throw new Error(`R3 P2-1 regression at +70s: ${JSON.stringify(at70s)}`);
-      }
-
-      // Advance Date.now to +91s (quote remaining <= 0s) -> watchdog must switch BOTH heading & meta to Quote expired / Expired
-      await evalJs(`(() => {
-        Date.now = () => window.__origDateNowP21() + 91000;
-      })()`);
-      await new Promise((r) => setTimeout(r, 1400));
-
-      const at91s = await evalJs(`(() => {
-        const res = {
-          verdict: document.getElementById('verdict-heading')?.textContent?.trim() || '',
-          state: document.getElementById('verdict-heading')?.dataset?.state || '',
-          meta: document.getElementById('meta-line')?.textContent?.trim() || '',
-          wouldWrap: document.querySelector('.output-readout-value')?.textContent?.trim() || '',
-          ctaText: document.getElementById('primary-cta')?.textContent?.trim() || '',
-          ctaDisabled: Boolean(document.getElementById('primary-cta')?.disabled),
-        };
-        if (window.__origDateNowP21) {
-          Date.now = window.__origDateNowP21;
-          delete window.__origDateNowP21;
-        }
-        return res;
-      })()`);
-
-      if (
-        at91s.verdict !== 'Quote expired' ||
-        at91s.state !== 'inactive' ||
-        at91s.wouldWrap !== '—' ||
-        !at91s.meta.includes('Expired ') ||
-        at91s.meta.includes('Expires ') ||
-        at91s.ctaText !== 'Refresh quote' ||
-        at91s.ctaDisabled
-      ) {
-        throw new Error(`R3 P2-1 regression at +91s: ${JSON.stringify(at91s)}`);
-      }
-
-      return { at70s, at91s };
-    },
-  });
-
-  return {
-    t58Browser: {
-      requestsPerSession: canonA.length,
-      byteIdenticalRequests: true,
-      byteIdenticalWorkerMessages: true,
-      verdictA: sA.result.finalState.verdict,
-      verdictB: sB.result.finalState.verdict,
-    },
-    t59Browser: t59Run.result,
-    p11History429BfcacheDirect: p12DirectRun.result,
-    p11Primary429BfcacheDirect: primary429Run.result,
-    p11History429BfcacheRelay: p12RelayRun.result,
-    p21StaleH90sBrowser: p21StaleHRun.result,
-  };
 }
 
 main().catch((err) => {
-  console.error(err);
+  console.error(err instanceof Error ? err.stack || err.message : String(err));
   process.exit(1);
 });

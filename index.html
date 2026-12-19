@@ -6,72 +6,214 @@
     <meta name="referrer" content="no-referrer" />
     <meta
       name="description"
-      content="Check whether a live AnomaPay swap on BNB Chain meets your local target without sharing it."
+      content="Compare AnomaPay shielded swap routes on BNB Smart Chain and inspect what stays public before you sign."
     />
-    <title>Cutline: AnomaPay on BNB Chain</title>
+    <title>Cutline: What stays public?</title>
     <link rel="icon" type="image/svg+xml" href="./favicon.svg" />
     <link rel="stylesheet" href="./src/styles.css" />
   </head>
   <body>
     <header class="topbar">
-      <span class="wordmark">Cutline</span>
-      <span class="chain-label">AnomaPay on BNB Chain</span>
+      <div class="topbar-inner">
+        <span class="wordmark">Cutline</span>
+        <span class="scope-tag" id="topbar-scope">
+          <span class="scope-tag-desktop">Preview only · No wallet or broadcast</span>
+          <span class="scope-tag-mobile">Unsigned preview</span>
+        </span>
+      </div>
     </header>
 
     <main id="app" class="stage">
-      <h1 class="question">Does the swap meet your target?</h1>
-      <p id="meta-line" class="meta-line" aria-live="off">
-        10 USDT → SPYB · Reading BNB Chain
-      </p>
+      <section class="hero-section" aria-labelledby="hero-question">
+        <h1 id="hero-question" class="question">What stays public?</h1>
 
-      <section class="verdict-block" aria-labelledby="verdict-heading">
-        <h2 id="verdict-heading" class="verdict-headline" data-state="loading">
-          Reading BNB Chain
-        </h2>
-        <p id="delta-line" class="delta-line" data-verdict="none">&nbsp;</p>
-      </section>
+        <div class="input-strip" aria-label="Swap preview controls">
+          <fieldset class="radio-group" id="preset-group">
+            <legend class="sr-only">Sell amount in USDT</legend>
+            <label class="radio-opt"><input type="radio" name="preset" value="10" class="sr-only" /><span>10</span></label>
+            <label class="radio-opt"><input type="radio" name="preset" value="50" class="sr-only" /><span>50</span></label>
+            <label class="radio-opt is-checked"><input type="radio" name="preset" value="250" class="sr-only" checked /><span>250</span></label>
+            <span class="strip-unit" aria-hidden="true">USDT</span>
+          </fieldset>
 
-      <section id="ruler-section" class="ruler-section" aria-label="Target comparison scale">
-        <div id="ruler-mount"></div>
-        <p id="target-error" class="target-error" role="alert" hidden></p>
-      </section>
+          <span class="strip-divider" aria-hidden="true"></span>
 
-      <section class="foot-block">
-        <p class="privacy-note">
-          Your target stays in this tab. A venue would see the trade size.
-        </p>
-        <p class="boundary-note" aria-label="Sample balance, Before fees, No order sent">
-          <span>Sample balance</span>
-          <span>Before fees</span>
-          <span>No order sent</span>
-        </p>
-        <div class="action-row">
-          <button
-            id="primary-cta"
-            type="button"
-            class="primary-cta"
-            aria-expanded="false"
-            aria-controls="trace-region"
-          >
-            Trace this preview
-          </button>
+          <fieldset class="radio-group" id="asset-group">
+            <legend class="sr-only">Receive asset</legend>
+            <label class="radio-opt is-checked"><input type="radio" name="asset" value="SPYB" class="sr-only" checked /><span>SPYB</span></label>
+            <label class="radio-opt"><input type="radio" name="asset" value="WBNB" class="sr-only" /><span>WBNB</span></label>
+            <label class="radio-opt"><input type="radio" name="asset" value="NVDAB" class="sr-only" /><span>NVDAB</span></label>
+            <label class="radio-opt"><input type="radio" name="asset" value="AAPLB" class="sr-only" /><span>AAPLB</span></label>
+          </fieldset>
         </div>
-        <div id="secondary-actions" class="secondary-actions" hidden></div>
+
+        <div class="verdict-block">
+          <p class="route-meta">
+            <span id="hero-provider" class="route-provider">Fynd</span>
+            <span id="hero-pair" class="route-pair">250 USDT to SPYB</span>
+            <span id="hero-notice" class="route-notice" hidden></span>
+          </p>
+
+          <p id="wrap-figure" class="wrap-figure" data-state="loading">Reading BNB Chain</p>
+
+          <p id="last-observed-line" class="last-observed-line" hidden></p>
+
+          <p class="reason-row">
+            <span id="delta-reason" class="delta-reason">Checking live quotes and building locally in your browser.</span>
+            <button id="undo-btn" type="button" class="text-action" hidden>Undo</button>
+          </p>
+
+          <div class="cta-row">
+            <button id="primary-cta" type="button" class="primary-cta" disabled>
+              Reading BNB Chain
+            </button>
+          </div>
+        </div>
       </section>
 
-      <section
-        id="trace-region"
-        class="trace-region"
-        aria-label="Preview trace and independent mainnet verification"
-        hidden
-      ></section>
+      <section id="ledger-section" class="ledger-section" aria-label="Split boundary ledger">
+        <div class="ledger-head-row">
+          <div class="ledger-col-head ledger-col-public">
+            <span class="ledger-col-title">Public on BSC</span>
+            <span class="ledger-col-sep" aria-hidden="true">&middot;</span>
+            <span class="ledger-col-sub">GenericCallForwarder</span>
+          </div>
+          <div class="ledger-gutter" aria-hidden="true"></div>
+          <div class="ledger-col-head ledger-col-shielded">
+            <span class="ledger-col-title">Shielded in AnomaPay</span>
+            <span class="ledger-col-sep" aria-hidden="true">&middot;</span>
+            <span class="ledger-col-sub">ProtocolAdapter</span>
+          </div>
+        </div>
+
+        <div class="ledger-pair-row">
+          <div class="ledger-cell ledger-cell-public">
+            <span class="ledger-pair-context">Public on BSC</span>
+            <span class="ledger-row-text ledger-text-desktop" id="ledger-sell-desktop">Sell 250 USDT to SPYB</span>
+            <span class="ledger-row-text ledger-text-mobile" id="ledger-sell-mobile">250 USDT</span>
+          </div>
+          <div class="ledger-gutter" aria-hidden="true"></div>
+          <div class="ledger-cell ledger-cell-shielded">
+            <span class="ledger-pair-context">Shielded in AnomaPay</span>
+            <span class="ledger-row-text" id="ledger-input-note">Sample note</span>
+          </div>
+        </div>
+
+        <div class="ledger-pair-row">
+          <div class="ledger-cell ledger-cell-public">
+            <span class="ledger-pair-context">Public on BSC</span>
+            <span class="ledger-row-text ledger-text-desktop" id="ledger-router-desktop">Router Fynd</span>
+            <span class="ledger-row-text ledger-text-mobile" id="ledger-router-mobile">Fynd</span>
+          </div>
+          <div class="ledger-gutter" aria-hidden="true"></div>
+          <div class="ledger-cell ledger-cell-shielded">
+            <span class="ledger-pair-context">Shielded in AnomaPay</span>
+            <span class="ledger-row-text" id="ledger-owner-note">Owner in the note</span>
+          </div>
+        </div>
+
+        <div class="ledger-pair-row ledger-amount-row" id="ledger-amount-row">
+          <div class="ledger-cell ledger-cell-public ledger-amount-cell">
+            <span class="ledger-pair-context">Public on BSC</span>
+            <span class="ledger-amount-label ledger-text-desktop">Permit2 approval</span>
+            <span class="ledger-amount-label ledger-text-mobile">Approval</span>
+            <span class="ledger-amount-figure" id="ledger-approval-figure">
+              <span class="ledger-amount-num" id="ledger-approval-num">&hellip;</span>
+              <span class="ledger-amount-unit" id="ledger-approval-unit">SPYB</span>
+            </span>
+          </div>
+
+          <div class="ledger-bridge" id="ledger-bridge">
+            <span class="ledger-bridge-track ledger-bridge-track-left" aria-hidden="true">
+              <span class="ledger-bridge-pulse"></span>
+            </span>
+            <span class="ledger-bridge-label" id="ledger-same-label">Same amount</span>
+            <span class="ledger-bridge-track ledger-bridge-track-right" aria-hidden="true">
+              <span class="ledger-bridge-pulse"></span>
+            </span>
+          </div>
+
+          <div class="ledger-cell ledger-cell-shielded ledger-amount-cell">
+            <span class="ledger-pair-context">Shielded in AnomaPay</span>
+            <span class="ledger-amount-label">Wrap amount</span>
+            <span class="ledger-amount-figure" id="ledger-wrap-figure">
+              <span class="ledger-amount-num" id="ledger-wrap-num">&hellip;</span>
+              <span class="ledger-amount-unit" id="ledger-wrap-unit">SPYB</span>
+            </span>
+          </div>
+        </div>
+      </section>
+
+      <section class="ledger-after" aria-label="Summary and quote expiry">
+        <p class="takeaway-line" id="takeaway-line">
+          The amount is visible. The owner is not named in these calls.
+        </p>
+
+        <div class="offchain-meta-row" aria-live="off">
+          <p class="offchain-quote-line" id="offchain-quote-line">Off-chain quote loading</p>
+          <p class="offchain-expiry-line" id="offchain-expiry-line">
+            <span id="offchain-expiry-text">Quote expires soon</span>
+            <svg class="clock-icon" viewBox="0 0 16 16" width="14" height="14" fill="none" aria-hidden="true">
+              <circle cx="8" cy="8" r="6.25" stroke="currentColor" stroke-width="1.25" />
+              <path d="M8 4.5V8L10.25 9.5" stroke="currentColor" stroke-width="1.25" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+          </p>
+        </div>
+      </section>
+
+      <section class="inspector-section" aria-label="Proof Inspector">
+        <button
+          id="inspector-toggle"
+          type="button"
+          class="inspector-toggle"
+          aria-expanded="false"
+          aria-controls="inspector-panel"
+        >
+          <span class="inspector-toggle-label">Proof Inspector</span>
+          <svg class="inspector-chevron" viewBox="0 0 16 16" width="16" height="16" fill="none" aria-hidden="true">
+            <path d="M6 3.5L10.5 8L6 12.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+          </svg>
+        </button>
+
+        <div id="inspector-panel" class="inspector-panel" hidden>
+          <div class="inspector-tablist" role="tablist" aria-label="Proof Inspector views">
+            <button
+              id="tab-bundle"
+              type="button"
+              class="inspector-tab"
+              role="tab"
+              aria-selected="true"
+              aria-controls="panel-bundle"
+              tabindex="0"
+            >
+              Unsigned ARM bundle
+            </button>
+            <button
+              id="tab-receipt"
+              type="button"
+              class="inspector-tab"
+              role="tab"
+              aria-selected="false"
+              aria-controls="panel-receipt"
+              tabindex="-1"
+            >
+              BSC receipt
+            </button>
+          </div>
+
+          <div id="panel-bundle" class="inspector-tabpanel" role="tabpanel" aria-labelledby="tab-bundle"></div>
+          <div id="panel-receipt" class="inspector-tabpanel" role="tabpanel" aria-labelledby="tab-receipt" hidden></div>
+        </div>
+      </section>
 
       <div id="live-announcer" class="sr-only" aria-live="polite" aria-atomic="true"></div>
     </main>
 
     <footer class="scope-footer">
-      <p>Cutline compares a local target with a sample AnomaPay swap built from a live quote, before fees.</p>
-      <p>It uses no funded balance and submits no order, proof or transaction.</p>
+      <div class="scope-footer-inner">
+        <p>Local sample, fees excluded. No wallet, signature or broadcast.</p>
+        <p>Quote requests reveal the pair and size to the provider.</p>
+      </div>
     </footer>
 
     <script type="module" src="/src/main.ts"></script>
