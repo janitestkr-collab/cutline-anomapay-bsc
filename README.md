@@ -6,7 +6,16 @@
 - **Demo video (1:18, 1080p60):** [youtu.be/hgUJC3_Po8A](https://youtu.be/hgUJC3_Po8A)
 - **AnomaPay:** [anomapay.app](https://anomapay.app/) · [AnomaPay Introduction](https://docs.anoma.net/anoma-pay-introduction)
 
-Cutline is a single-page, wallet-free browser tool for **AnomaPay on BNB Smart Chain (chainId 56)**. Pick an amount of USDT (`10`, `50`, or `250`) and a target asset (`SPYB`, `WBNB`, `NVDAB`, or `AAPLB`). Cutline reads live quotes and current BSC `ProtocolAdapter` state, builds the unsigned shielded swap bundle locally in your browser with Anoma's real WebAssembly ARM bindings, and shows the exact line between what stays public on BSC and what enters your shielded note.
+Cutline is a single-page, wallet-free browser tool for **AnomaPay on BNB Smart Chain (chainId 56)**. Choose a preset or enter 1 to 100,000 USDT and select a receive token from the live BSC catalog. Cutline reads live quotes and current BSC `ProtocolAdapter` state, builds the unsigned shielded swap bundle locally in your browser with Anoma's real WebAssembly ARM bindings, and shows the exact line between what stays public on BSC and what enters your shielded note.
+
+### Local v2.5 workflow
+
+The live link, video and captures below document the submitted v2 release. Run the local build for these additions.
+
+- **Custom USDT** accepts up to 18 decimal places. Press **Set** or Enter to submit. The exact atomic amount is checked against the quote and passed to the local ARM build.
+- **All assets** searches symbols, names and contract addresses from `/configuration/all`. Each entry shows token decimals and providers shared with USDT. The four shortcuts keep their address pins. A listed provider may have no liquidity at a particular size. **Undo** restores the previous selection.
+- **Compare across sizes** requests 10, 50 and 250 USDT plus the active custom amount. Each amount goes to the quote service on demand. The two columns show verified quote floors in receive tokens. The higher floor leads by the absolute difference multiplied by a fresh USD price, before fees. Unavailable or expired routes show a dash. Without a recent price the token comparison remains available.
+- Select a size for a fresh quote and local ARM build. The table itself shows quotes only. A new quote can change before the preview finishes.
 
 ### Live deployment captures (`cutline.quiet-ledger-27a12e8884b5.workers.dev`)
 
@@ -57,7 +66,7 @@ Values below are exact 18-decimal atomic integers from one live quote response b
 | **Bebop** | `340662072212189581` (`≈0.340662 SPYB`) | `340662072212189581` (`≈0.340662 SPYB`) | `Bebop order fields checked (1 hook, unverified)` (`0x9586d0e8`) |
 
 - Switching from **Fynd** to **Bebop** on that snapshot lowers the off-chain headline quote by `0.000497216415175709 SPYB`, while increasing the verified wrap amount by **`+0.002914376471097943 SPYB`**.
-- All token amounts, comparisons (`Δwrap`, `Δquote`), rounding (`≈`), and optional USD conversions are computed in exact `BigInt` integer math—no floating-point `Number` round-trips.
+- Token amounts and differences stay in `BigInt` atomic units. USD estimates use the numeric price from the API and round to cents after multiplication.
 
 ## 3. Worker isolation and trust boundaries
 
@@ -94,7 +103,7 @@ Values below are exact 18-decimal atomic integers from one live quote response b
   - `Permit2`: `0x000000000022D473030F116dDEE9F6B43aC78BA3`
   - `BebopRouter`: `0xBeb0009ACa35087ce7cCF11637E24dd1Aad3bf2A` (`0x9586d0e8`)
   - `FyndRouter`: `0xee7ece626064bda1c6afdb8a281afe44eabd3242` (`0x0c1a0ee7`, `0x3c226834`, `0xfe745a0f`)
-- **Supported tokens (18 decimals):** `USDT`, `SPYB`, `WBNB`, `NVDAB`, `AAPLB`.
+- **Pinned tokens** include BSC USDT and the four receive shortcuts. Additional outputs use their exact symbol, address and decimal count, checked again against each new configuration.
 - **Independent example receipt:** `0xa27b9c2e305ed9f72028e8a987ef033e5173836f4963e03d48d077823e6f6c19` (BSC block `140,198,456`, 1 `ActionExecuted` + 1 `TransactionExecuted`, matched `1/1` in Galileo v2). This receipt is strictly independent of the swap preview.
 
 ## 6. Verification commands
@@ -103,7 +112,7 @@ Requires **Node.js 22+** and npm.
 
 ```bash
 npm run typecheck      # Strict TypeScript check (tsc --noEmit)
-npm test               # Offline unit + real ARM WASM test suite (77 tests, 0 outbound network)
+npm test               # Offline unit + real ARM WASM test suite (0 outbound network)
 npm run build          # Production build (network.worker.js, arm.worker.js, index_bg.wasm, 0 .map)
 npm run test:browser   # Headless Chrome CDP verification against dist/ with _headers CSP
 npm run test:live      # Read-only live mainnet integration smoke checks

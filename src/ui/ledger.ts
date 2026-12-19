@@ -70,6 +70,7 @@ export function formatHeroReasonText(
   wallNowMs: number = Date.now(),
 ): string {
   if (view.mode === 'dual' && view.comparison) {
+    const decimals = currentState.intent.token?.decimals ?? 18;
     const usdPrice = currentState.snapshot.price?.usdPrice ?? null;
 
     if (view.otherProvider && view.activeQuote && view.otherQuote && view.activeBuild && view.otherBuild) {
@@ -78,7 +79,7 @@ export function formatHeroReasonText(
 
       // Case 1: Lower-wrap provider active & alt.buy < cur.buy
       if (view.comparison.deltaWrap > 0n && view.comparison.deltaQuote < 0n) {
-        const absUsd = usdPrice !== null ? formatUsdEquivalent(view.comparison.deltaWrap, usdPrice) : null;
+        const absUsd = usdPrice !== null ? formatUsdEquivalent(view.comparison.deltaWrap, usdPrice, { decimals }) : null;
         const usdPart = absUsd ? ` (${absUsd})` : '';
         return `${altName} wraps ${deltaText} more${usdPart}: lower quote, higher minBuy wrap.`;
       }
@@ -88,11 +89,11 @@ export function formatHeroReasonText(
         const qPair = formatDistinctPair(
           view.otherQuote.buyAmount,
           view.activeQuote.buyAmount,
-          currentState.intent.asset,
+          currentState.intent.asset, decimals,
         );
         const altBuy = splitFormattedAmount(qPair.aText, currentState.intent.asset).num;
         const curBuy = splitFormattedAmount(qPair.bText, currentState.intent.asset).num;
-        const absUsd = usdPrice !== null ? formatUsdEquivalent(-view.comparison.deltaWrap, usdPrice) : null;
+        const absUsd = usdPrice !== null ? formatUsdEquivalent(-view.comparison.deltaWrap, usdPrice, { decimals }) : null;
         const usdPart = absUsd ? ` (${absUsd})` : '';
         return `${altName} quotes higher (${altBuy} vs ${curBuy}), but wraps ${deltaText} less at minBuy${usdPart}.`;
       }
@@ -103,7 +104,7 @@ export function formatHeroReasonText(
       const deltaFromBase = baseBuild ? view.activeBuild.outputM - baseBuild.outputM : 0n;
       const baseUsd =
         baseBuild && deltaFromBase !== 0n && usdPrice !== null
-          ? formatUsdEquivalent(deltaFromBase, usdPrice, { signed: true })
+          ? formatUsdEquivalent(deltaFromBase, usdPrice, { signed: true, decimals })
           : null;
       const usdPart = baseUsd ? ` (${baseUsd})` : '';
       return `${view.baselineLine}${usdPart}.`;
@@ -172,7 +173,7 @@ export function formatOffchainQuoteLine(state: CutlineState, view: DerivedCompar
     const pair = formatDistinctPair(
       view.activeQuote.buyAmount,
       view.activeBuild.outputM,
-      asset,
+      asset, state.intent.token?.decimals,
     );
     const quoteSplit = splitFormattedAmount(pair.aText, asset);
     const usdPart =
@@ -191,8 +192,8 @@ export function formatOffchainQuoteLine(state: CutlineState, view: DerivedCompar
   ) {
     const obs = state.lastObserved;
     const pName = providerLabel(obs.selectedProvider);
-    const lastWrap = formatTokenDisplay(obs.minBuyAmount, asset);
-    const lastQuote = formatTokenDisplay(obs.buyAmount, asset);
+    const lastWrap = formatTokenDisplay(obs.minBuyAmount, asset, { decimals: state.intent.token?.decimals ?? 18 });
+    const lastQuote = formatTokenDisplay(obs.buyAmount, asset, { decimals: state.intent.token?.decimals ?? 18 });
     const lastQuoteNum = splitFormattedAmount(lastQuote, asset).num;
     return `Last observed (${pName}): Quote ${lastQuoteNum} \u2192 Wrap ${lastWrap}`;
   }
@@ -323,7 +324,7 @@ export class SplitLedgerController {
       const pair = formatDistinctPair(
         view.activeQuote.buyAmount,
         view.activeBuild.outputM,
-        asset,
+        asset, state.intent.token?.decimals,
       );
       const wrapSplit = splitFormattedAmount(pair.bText, asset);
       this.els.approvalNum.textContent = wrapSplit.num;

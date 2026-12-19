@@ -10,6 +10,14 @@ export const DEFAULT_DECIMALS = 18;
 export const DEFAULT_DISPLAY_DECIMALS = 6;
 export const MAX_DISPLAY_DECIMALS = 8;
 
+/** BSC USDT has 18 decimals. Reject excess precision instead of rounding. */
+export function parseUsdt(raw: string): bigint | null {
+  if (!/^[1-9]\d{0,5}(?:\.\d{1,18})?$/.test(raw)) return null;
+  const [whole, fraction = ''] = raw.split('.');
+  const atomic = BigInt(whole + fraction.padEnd(18, '0'));
+  return atomic <= 100_000n * 10n ** 18n ? atomic : null;
+}
+
 export type IntegerParseResult =
   | { readonly ok: true; readonly value: bigint }
   | { readonly ok: false; readonly reason: string };
@@ -409,17 +417,15 @@ export function formatUsdEquivalent(
     return '≈$0.00';
   }
 
-  // Scale USD price to 1e8 integer units (pure BigInt multiplication afterward, zero intermediate token rounding)
-  const PRICE_SCALE = 100_000_000n;
-  const priceScaled = BigInt(Math.round(usdPrice * 1e8));
-  if (priceScaled <= 0n) {
-    return null;
-  }
+  // Preserve the price feed's significant digits even for sub-nanodollar tokens.
+  const [mantissa, exponent] = usdPrice.toExponential().split('e');
+  const digits = mantissa!.replace('.', '');
+  const power = Number(exponent) - (digits.length - 1) + 2 - decimals;
 
   const sign = atomicAmount < 0n ? -1 : 1;
   const abs = sign < 0 ? -atomicAmount : atomicAmount;
-  const numerator = abs * priceScaled * 100n; // in cents * (10^decimals * PRICE_SCALE)
-  const denominator = 10n ** BigInt(decimals) * PRICE_SCALE;
+  const numerator = abs * BigInt(digits) * 10n ** BigInt(Math.max(0, power));
+  const denominator = 10n ** BigInt(Math.max(0, -power));
   const cents = (numerator + denominator / 2n) / denominator;
 
   const signPrefix = sign < 0 ? '-' : signed ? '+' : '';

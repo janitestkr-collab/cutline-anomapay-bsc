@@ -277,6 +277,7 @@ describe('Delta Math, Display Formatting, USD Prices, Switching, Undo & Timing (
   });
 
   it('T28: Valid USD price applies once directly to atomic difference without pre-rounding distortion', () => {
+    assert.equal(formatUsdEquivalent(10n ** 19n, 1.25e-10, { decimals: 9 }), '≈$1.25');
     const nowSec = REF_RECEIVED_SEC;
     const freshIso = new Date((nowSec - 15) * 1000).toISOString();
     const check = verifyTokenPriceResponse(

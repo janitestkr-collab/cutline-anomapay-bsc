@@ -260,7 +260,7 @@ export function makeSyntheticQuoteResponse(options?: {
 }) {
   const asset = options?.asset ?? 'SPYB';
   const preset = options?.preset ?? 250;
-  const buyToken = ASSET_SPECS[asset].address;
+  const buyToken = ASSET_SPECS[asset]!.address;
   const sellAmount = presetToSellAmount(preset);
   const sellAmountStr = options?.sellAmountOverride ?? sellAmount.toString();
 
@@ -540,7 +540,7 @@ export function makeSyntheticPublicBuild(
       {
         index: 2,
         label: `${quote.buySymbol} approve -> Permit2`,
-        target: ASSET_SPECS[quote.asset].address,
+        target: ASSET_SPECS[quote.asset]!.address,
         selector: '0x095ea7b3',
         amountAtomic: quote.minBuyAmount,
         verificationNote: 'ERC-20 approve decoded.',

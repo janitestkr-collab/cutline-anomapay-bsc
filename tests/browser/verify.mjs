@@ -493,12 +493,13 @@ async function main() {
     const evalJs = async (expression) => {
       const r = await cdp.send('Runtime.evaluate', { expression, returnByValue: true, awaitPromise: true });
       if (r.exceptionDetails) {
-        throw new Error(`Eval error: ${r.exceptionDetails.text}`);
+        throw new Error(`Eval error: ${r.exceptionDetails.exception?.description ?? r.exceptionDetails.text}`);
       }
       return r.result?.value;
     };
 
     // 1. Initial 1440x900 live load (250 USDT -> SPYB, Fynd)
+    await evalJs(`document.readyState === 'loading' ? new Promise(resolve => document.addEventListener('DOMContentLoaded', () => resolve(true), {once:true})) : true`);
     const initial = await waitForActiveState(evalJs, 25_000);
     await new Promise((r) => setTimeout(r, 220));
     if (!initial.undoHidden) {
@@ -981,7 +982,7 @@ async function main() {
 
       const metrics = await evalJs(`(() => {
         const targets = [
-          ...document.querySelectorAll('.radio-opt'),
+          ...document.querySelectorAll('.radio-opt, .input-strip button, #custom-usdt'),
           document.getElementById('primary-cta'),
           document.getElementById('inspector-toggle'),
         ].filter(Boolean);
@@ -1150,6 +1151,50 @@ async function main() {
     }
     await cdp.send('Emulation.setEmulatedMedia', { features: [] });
 
+    // Verify a real custom build, on-demand size reads and catalog selection before lifecycle reset.
+    await evalJs(`(() => {
+      document.querySelector('#custom-usdt').value = '42.125';
+      document.querySelector('#custom-form').requestSubmit();
+    })()`);
+    const custom = await waitForActiveState(evalJs);
+    if (custom.pair !== '42.125 USDT to SPYB' || custom.wrapNum !== custom.approvalNum) {
+      throw new Error('Custom preview did not build the selected pair');
+    }
+    await cdp.send('Emulation.setDeviceMetricsOverride', {width: 360, height: 800, deviceScaleFactor: 1, mobile: true});
+    const sizes = await evalJs(`(async () => {
+      document.querySelector('#compare-sizes').click();
+      const end = Date.now() + 12000;
+      while (document.querySelector('#refresh-sizes').disabled && Date.now() < end)
+        await new Promise(r => setTimeout(r, 100));
+      const rows = [...document.querySelectorAll('#size-rows tr')].map(tr => [...tr.cells].map(td => td.textContent));
+      const sheet = document.querySelector('#ladder');
+      if (sheet.scrollWidth > sheet.clientWidth || document.documentElement.scrollWidth > innerWidth)
+        throw new Error('Mobile comparison overflow');
+      document.querySelector('#ladder').close();
+      return rows;
+    })()`);
+    if (sizes.map(r => r[0]).join() !== '10,50,250,42.125' || !sizes.some(r => r[1] !== '—' && r[2] !== '—')) {
+      const reason = await evalJs("document.querySelector('#size-status').textContent");
+      throw new Error('Live size comparison missing: ' + JSON.stringify({ sizes, reason, consoleErrors, pageErrors, workerCspViolations }));
+    }
+    const catalogCount = await evalJs(`(() => {
+      document.querySelector('#all-assets').click();
+      const count = document.querySelectorAll('#asset-list button').length;
+      const picker = document.querySelector('#catalog');
+      if (picker.scrollWidth > picker.clientWidth || document.documentElement.scrollWidth > innerWidth)
+        throw new Error('Mobile catalog overflow');
+      const filter = document.querySelector('#asset-filter');
+      filter.value = 'usdc';
+      filter.dispatchEvent(new Event('input'));
+      document.querySelector('#asset-list button')?.click();
+      return count;
+    })()`);
+    const catalogPreview = await waitForActiveState(evalJs);
+    if (catalogCount <= 4 || catalogPreview.pair !== '42.125 USDT to USDC') throw new Error('Catalog preview missing');
+    await evalJs("document.querySelector('#undo-btn').click()");
+    if ((await waitForActiveState(evalJs)).pair !== custom.pair) throw new Error('Catalog Undo lost custom amount');
+    await cdp.send('Emulation.setDeviceMetricsOverride', {width: 1440, height: 900, deviceScaleFactor: 1, mobile: false});
+
     // 7. Lifecycle: pagehide wipe -> pageshow(persisted=true) recovery -> expiry watchdog -> offline/online (L07)
     const afterPagehide = await evalJs(`(() => {
       window.dispatchEvent(new PageTransitionEvent('pagehide', { persisted: true }));
@@ -1266,6 +1311,7 @@ async function main() {
       JSON.stringify(
         {
           ok: true,
+          catalogCount, customPair: custom.pair, catalogPair: catalogPreview.pair, sizeRows: sizes.length,
           initialState: initial.state,
           initialProvider: initial.provider,
           initialWrap: initial.wrapFigure,

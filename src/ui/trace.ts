@@ -588,13 +588,13 @@ export class ProofInspectorController {
         const { quote: q, build: b } = row;
         const buyCell = el('td');
         buyCell.dataset['label'] = 'Off-chain quote';
-        buyCell.appendChild(el('div', undefined, `${formatUnitsExact(q.buyAmount)} ${q.buySymbol}`));
+        buyCell.appendChild(el('div', undefined, `${formatUnitsExact(q.buyAmount, state.intent.token?.decimals)} ${q.buySymbol}`));
         buyCell.appendChild(el('div', 'mono-value', `${q.buyAmount.toString()} atomic`));
         tr.appendChild(buyCell);
 
         const minCell = el('td');
         minCell.dataset['label'] = 'Wrap / Permit2';
-        minCell.appendChild(el('div', undefined, `${formatUnitsExact(b.outputM)} ${q.buySymbol}`));
+        minCell.appendChild(el('div', undefined, `${formatUnitsExact(b.outputM, state.intent.token?.decimals)} ${q.buySymbol}`));
         minCell.appendChild(el('div', 'mono-value', `${b.outputM.toString()} atomic`));
         tr.appendChild(minCell);
 

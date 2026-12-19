@@ -16,13 +16,14 @@ import {
   GENERIC_CALLS_TUPLE_ABI,
   type FyndObservedSelector,
 } from './abi.ts';
-import { parsePositiveIntegerString, parseZeroTxValue } from '../decision/units.ts';
+import { parseUsdt, parsePositiveIntegerString, parseZeroTxValue } from '../decision/units.ts';
 
-export type AssetId = 'SPYB' | 'WBNB' | 'NVDAB' | 'AAPLB';
-export type PresetUsdt = 10 | 50 | 250;
+export type AssetId = string;
+export type PresetUsdt = 10 | 50 | 250 | string;
 export type ProviderId = 'fynd' | 'bebop';
 
 export interface Intent {
+  readonly token?: { address: string; decimals: number } | undefined;
   readonly asset: AssetId;
   readonly preset: PresetUsdt;
   readonly preferredProvider: ProviderId;
@@ -42,7 +43,7 @@ export interface AssetSpec {
   readonly id: AssetId;
   readonly symbol: AssetId;
   readonly address: `0x${string}`;
-  readonly decimals: 18;
+  readonly decimals: number;
 }
 
 export const PINS = {
@@ -89,13 +90,18 @@ export const MAX_INITIAL_REMAINING_SEC: Readonly<Record<ProviderId, number>> = {
 export const MAX_CALLDATA_BYTES = 32_768;
 export const PRICE_FRESHNESS_MAX_SEC = 300; // 5 minutes (§2.1 #7)
 
+export const SymbolSchema = z.string().regex(/^[\p{L}\p{N}$._+-]{1,32}$/u).refine(s => s.toUpperCase() !== 'USDT');
+export const AmountSchema = z.union([z.literal(10), z.literal(50), z.literal(250), z.string().refine(s => parseUsdt(s) !== null)]);
+
 export const IntentSchema = z
   .object({
-    asset: z.enum(['SPYB', 'WBNB', 'NVDAB', 'AAPLB']),
-    preset: z.union([z.literal(10), z.literal(50), z.literal(250)]),
+    asset: SymbolSchema,
+    token: z.object({ address: z.string().refine(isValidEvmAddress), decimals: z.int().min(0).max(255) }).strict().optional(),
+    preset: AmountSchema,
     preferredProvider: z.enum(['fynd', 'bebop']),
   })
-  .strict();
+  .strict()
+  .refine(({asset, token}) => ALLOWED_ASSETS.includes(asset) ? !token : !!token);
 
 export function validateIntent(
   raw: unknown,
@@ -112,7 +118,9 @@ export function validateIntent(
 }
 
 export function presetToSellAmount(preset: PresetUsdt): bigint {
-  return BigInt(preset) * 10n ** 18n;
+  const atomic = parseUsdt(String(preset));
+  if (atomic === null) throw new RangeError('Enter 1 to 100000 USDT with up to 18 decimals.');
+  return atomic;
 }
 
 export function isValidEvmAddress(raw: string): raw is `0x${string}` {
@@ -247,11 +255,15 @@ export type ConfigProjectionResult =
   | { readonly ok: true; readonly config: ProjectedBscConfig }
   | { readonly ok: false; readonly code: string; readonly detail: string };
 
-export function projectBscConfiguration(raw: unknown, asset: AssetId): ConfigProjectionResult {
-  if (!ALLOWED_ASSETS.includes(asset)) {
-    return { ok: false, code: 'invalid_asset', detail: 'Unsupported asset requested.' };
-  }
+export interface CatalogAsset extends AssetSpec {
+  readonly name: string;
+  readonly providers: readonly ProviderId[];
+}
 
+type BscRow = z.infer<typeof RawConfigRowSchema>;
+type ConfigError = Extract<ConfigProjectionResult, {ok: false}>;
+
+function readBscRow(raw: unknown): {ok: true; row: BscRow} | ConfigError {
   const parsed = RawConfigAllSchema.safeParse(raw);
   if (!parsed.success) {
     return { ok: false, code: 'config_schema_invalid', detail: 'Configuration payload failed schema validation.' };
@@ -318,7 +330,21 @@ export function projectBscConfiguration(raw: unknown, asset: AssetId): ConfigPro
     };
   }
 
-  const spec = ASSET_SPECS[asset];
+  return { ok: true, row };
+}
+
+export function projectBscConfiguration(raw: unknown, asset: AssetId, token?: Intent['token']): ConfigProjectionResult {
+  const result = readBscRow(raw);
+  if (!result.ok) return result;
+  return projectPair(result.row, asset, token);
+}
+
+function projectPair(row: BscRow, asset: AssetId, token?: Intent['token']): ConfigProjectionResult {
+  const spec = ALLOWED_ASSETS.includes(asset) ? ASSET_SPECS[asset] : token && { ...token, symbol: asset };
+  if (!spec || !SymbolSchema.safeParse(asset).success || !isValidEvmAddress(spec.address) ||
+      !Number.isInteger(spec.decimals) || spec.decimals < 0 || spec.decimals > 255) {
+    return { ok: false, code: 'invalid_asset', detail: 'Unsupported asset requested.' };
+  }
 
   // Ensure USDT and selected output asset each appear uniquely by address and by symbol (T07)
   const matchingAByAddr = row.tokens.filter((t) => addressesMatch(t.address, PINS.usdtAddress));
@@ -328,7 +354,7 @@ export function projectBscConfiguration(raw: unknown, asset: AssetId): ConfigPro
   }
 
   const matchingBByAddr = row.tokens.filter((t) => addressesMatch(t.address, spec.address));
-  const matchingBBySym = row.tokens.filter((t) => t.symbol.toUpperCase() === spec.symbol);
+  const matchingBBySym = row.tokens.filter((t) => t.symbol.toUpperCase() === spec.symbol.toUpperCase());
   if (matchingBByAddr.length !== 1 || matchingBBySym.length !== 1 || matchingBByAddr[0] !== matchingBBySym[0]) {
     return { ok: false, code: 'token_b_invalid', detail: `${spec.symbol} token entry missing, duplicated, or mismatched.` };
   }
@@ -337,7 +363,7 @@ export function projectBscConfiguration(raw: unknown, asset: AssetId): ConfigPro
   const rawB = matchingBByAddr[0]!;
   if (
     rawA.decimals !== PINS.decimals ||
-    rawB.decimals !== PINS.decimals ||
+    rawB.decimals !== spec.decimals ||
     rawA.symbol !== 'USDT' ||
     rawB.symbol !== spec.symbol
   ) {
@@ -412,7 +438,7 @@ export function projectBscConfiguration(raw: unknown, asset: AssetId): ConfigPro
         observedProviders: [...providersA],
       },
       tokenBMeta: {
-        kind: rawB.kind ?? (asset === 'WBNB' ? 'token' : 'bstock'),
+        kind: rawB.kind ?? 'token',
         observedProviders: [...providersB],
       },
       supportedProviders,
@@ -420,20 +446,33 @@ export function projectBscConfiguration(raw: unknown, asset: AssetId): ConfigPro
   };
 }
 
-/**
- * Strictly allowlisted quote URL builder for the 12 (asset × preset) combinations (T02, T03).
- * Never accepts arbitrary URLs, custom sell amounts, or user wallet addresses.
- */
+/** Reuse the same pin and provider checks for discovery and every fresh quote. */
+export function projectCatalog(raw: unknown): CatalogAsset[] {
+  const parsed = readBscRow(raw);
+  if (!parsed.ok) return [];
+  const assets: CatalogAsset[] = [];
+  for (const token of parsed.row.tokens) {
+    const pair = projectPair(parsed.row, token.symbol, token);
+    if (!pair.ok) continue;
+    const { tokenB, supportedProviders } = pair.config;
+    const { symbol, name, decimals, address } = tokenB;
+    assets.push({ id: symbol, symbol, name, decimals, address, providers: supportedProviders });
+  }
+  return assets;
+}
+
+function resolveOutput(asset: AssetId | ProjectedToken) {
+  if (typeof asset !== 'string') return asset;
+  if (!ALLOWED_ASSETS.includes(asset)) throw new Error('Select a catalog token.');
+  return ASSET_SPECS[asset]!;
+}
+
 export function buildQuoteUrl(
-  asset: AssetId,
+  asset: AssetId | ProjectedToken,
   preset: PresetUsdt,
   baseUrl: string = ALLOWED_UPSTREAMS.payBase,
 ): string {
-  const checked = validateIntent({ asset, preset, preferredProvider: 'fynd' });
-  if (!checked.ok) {
-    throw new Error(checked.detail);
-  }
-  const spec = ASSET_SPECS[asset];
+  const spec = resolveOutput(asset);
   const params = new URLSearchParams({
     sell_token: PINS.usdtAddress,
     buy_token: spec.address,
@@ -447,13 +486,10 @@ export function buildQuoteUrl(
  * Strictly allowlisted optional USD price URL builder for the selected output asset (§2.1 #7).
  */
 export function buildTokenPriceUrl(
-  asset: AssetId,
+  asset: AssetId | ProjectedToken,
   baseUrl: string = ALLOWED_UPSTREAMS.payBase,
 ): string {
-  if (!ALLOWED_ASSETS.includes(asset)) {
-    throw new Error('Unsupported asset for token price lookup.');
-  }
-  const spec = ASSET_SPECS[asset];
+  const spec = resolveOutput(asset);
   return `${baseUrl}/tokens/prices?tokens=bsc:${spec.address}`;
 }
 
@@ -665,13 +701,14 @@ export function verifyFyndRouterCalldata(txData: string):
 function verifySingleProviderEntry(
   entry: z.infer<typeof RawQuoteEntrySchema>,
   provider: ProviderId,
-  asset: AssetId,
+  config: ProjectedBscConfig,
   preset: PresetUsdt,
   receivedAtSec: number,
   options?: { readonly skipWindowCheck?: boolean },
 ): ProviderQuoteOutcome {
   const expectedSellAmount = presetToSellAmount(preset);
-  const expectedBuyToken = ASSET_SPECS[asset].address;
+  const { asset } = config;
+  const expectedBuyToken = config.tokenB.address;
 
   if (!entry.quoteId || entry.quoteId.trim().length === 0) {
     return { status: 'rejected', code: 'quote_id_missing', detail: 'Quote ID missing.' };
@@ -897,7 +934,7 @@ export function verifyQuoteBatchResponse(
       continue;
     }
 
-    const result = verifySingleProviderEntry(list[0]!, provider, config.asset, preset, receivedAtSec, options);
+    const result = verifySingleProviderEntry(list[0]!, provider, config, preset, receivedAtSec, options);
     outcomes[provider] = result;
     if (result.status === 'verified') {
       verifiedQuotes.push(result.quote);
@@ -981,10 +1018,10 @@ export type TokenPriceVerificationResult =
  */
 export function verifyTokenPriceResponse(
   raw: unknown,
-  asset: AssetId,
+  output: AssetId | ProjectedToken,
   nowSec: number,
 ): TokenPriceVerificationResult {
-  if (!ALLOWED_ASSETS.includes(asset)) {
+  if (typeof output === 'string' && !ALLOWED_ASSETS.includes(output)) {
     return { ok: false, code: 'price_invalid_asset', detail: 'Unsupported asset.' };
   }
   const parsed = RawTokenPricesResponseSchema.safeParse(raw);
@@ -992,7 +1029,7 @@ export function verifyTokenPriceResponse(
     return { ok: false, code: 'price_schema_invalid', detail: 'Token price response failed schema validation.' };
   }
 
-  const expectedAddress = ASSET_SPECS[asset].address;
+  const { symbol: asset, address: expectedAddress } = resolveOutput(output);
   const matching = parsed.data.prices.filter(
     (item) => item.network === PINS.chain && addressesMatch(item.address, expectedAddress),
   );

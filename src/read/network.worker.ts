@@ -12,7 +12,8 @@
 import { z } from './zod-jitless.ts';
 import {
   ALLOWED_UPSTREAMS,
-  IntentSchema,
+  IntentSchema, AmountSchema, projectCatalog,
+  type CatalogAsset, type ProjectedBscConfig,
   buildQuoteUrl,
   buildTokenPriceUrl,
   computeSwapCallsDigest,
@@ -31,6 +32,7 @@ import {
   INSPECTOR_TIMEOUT_MS,
   ReadWireClient,
 } from './wire.ts';
+import { sizeRow, sizesFor, type SizeRow } from '../decision/ladder.ts';
 import { fetchBscLiveState } from './bsc.ts';
 import {
   inspectBscReceipt,
@@ -62,6 +64,11 @@ export const StartCompareSchema = z
   })
   .strict();
 
+const SizesSchema = StartCompareSchema.extend({
+  type: z.literal('compare_sizes'),
+  custom: AmountSchema.optional(),
+});
+
 export const CancelCompareSchema = z
   .object({
     type: z.literal('cancel_compare'),
@@ -86,6 +93,8 @@ export const CancelReceiptSchema = z
   .strict();
 
 export type NetworkWorkerOutMessage =
+  | { type: 'catalog'; generation: number; assets: CatalogAsset[] }
+  | { type: 'sizes'; generation: number; rows: SizeRow[]; price: VerifiedTokenPrice | null; cooldowns: Readonly<Record<string, number>> }
   | {
       readonly type: 'compare_read_ready';
       readonly generation: number;
@@ -134,10 +143,19 @@ if (isWorkerContext) {
     ctx.postMessage(msg);
   };
 
+  function readQuote(config: ProjectedBscConfig, preset: PresetUsdt, signal: AbortSignal) {
+    const key = `quote:${config.asset}:${preset}`;
+    return wire.requestJson({
+      url: buildQuoteUrl(config.tokenB, preset), method: 'GET', maxBytes: BYTE_LIMITS.quote,
+      signal, dedupeKey: key, rateLimitKey: key,
+    });
+  }
+
   async function runCompareGeneration(
     generation: number,
     intent: Intent,
     armPort: MessagePort | undefined,
+    sizes?: PresetUsdt[],
   ): Promise<void> {
     if (activeCompareController) {
       activeCompareController.abort();
@@ -169,30 +187,11 @@ if (isWorkerContext) {
 
     try {
       const configUrl = `${ALLOWED_UPSTREAMS.payBase}/configuration/all`;
-      const priceUrl = buildTokenPriceUrl(intent.asset, ALLOWED_UPSTREAMS.payBase);
-
-      // Step 1: Config + BSC pinned state (with single fallback) + optional USD price in parallel
-      const [configRes, bscRes, priceRes] = await Promise.all([
-        wire.requestJson({
-          url: configUrl,
-          method: 'GET',
-          maxBytes: BYTE_LIMITS.config,
-          signal: controller.signal,
-          dedupeKey: `config:${configUrl}`,
-          rateLimitKey: `config:${configUrl}`,
-        }),
-        fetchBscLiveState(wire, { signal: controller.signal }),
-        wire
-          .requestJson({
-            url: priceUrl,
-            method: 'GET',
-            maxBytes: BYTE_LIMITS.price,
-            signal: controller.signal,
-            dedupeKey: `price:${intent.asset}`,
-            rateLimitKey: `price:${intent.asset}`,
-          })
-          .catch(() => ({ ok: false as const, code: 'network_error' as const })),
-      ]);
+      const bscRead = fetchBscLiveState(wire, { signal: controller.signal });
+      const configRes = await wire.requestJson({
+        url: configUrl, method: 'GET', maxBytes: BYTE_LIMITS.config, signal: controller.signal,
+        dedupeKey: `config:${configUrl}`, rateLimitKey: `config:${configUrl}`,
+      });
 
       if (!isCurrent()) {
         emitTimeoutIfActive();
@@ -215,7 +214,8 @@ if (isWorkerContext) {
         return;
       }
 
-      const projected = projectBscConfiguration(configRes.data, intent.asset);
+      if (!sizes) post({ type: 'catalog', generation, assets: projectCatalog(configRes.data) });
+      const projected = projectBscConfiguration(configRes.data, intent.asset, intent.token);
       if (!projected.ok) {
         armPort?.close();
         post({
@@ -228,6 +228,13 @@ if (isWorkerContext) {
         return;
       }
 
+      const output = projected.config.tokenB;
+      const priceRead = wire.requestJson({
+        url: buildTokenPriceUrl(output), method: 'GET', maxBytes: BYTE_LIMITS.price,
+        signal: controller.signal, dedupeKey: `price:${intent.asset}`, rateLimitKey: `price:${intent.asset}`,
+      });
+      const bscRes = await bscRead;
+      if (!isCurrent()) return emitTimeoutIfActive();
       if (!bscRes.ok) {
         armPort?.close();
         post({
@@ -272,34 +279,23 @@ if (isWorkerContext) {
         return;
       }
 
-      // Optional USD price verification (stale/invalid -> null, never blocks comparison, T27)
-      let verifiedPrice: VerifiedTokenPrice | null = null;
-      if (priceRes.ok) {
-        const checkedPrice = verifyTokenPriceResponse(
-          priceRes.data,
-          intent.asset,
-          Math.floor(Date.now() / 1000),
-        );
-        if (checkedPrice.ok) {
-          verifiedPrice = checkedPrice.price;
-        }
-      }
-
-      // Step 2: Single quote request for the validated (asset, preset) pair
-      const quoteUrl = buildQuoteUrl(intent.asset, intent.preset, ALLOWED_UPSTREAMS.payBase);
-      const quoteRes = await wire.requestJson({
-        url: quoteUrl,
-        method: 'GET',
-        maxBytes: BYTE_LIMITS.quote,
-        signal: controller.signal,
-        dedupeKey: `quote:${intent.asset}:${intent.preset}`,
-        rateLimitKey: `quote:${intent.asset}:${intent.preset}`,
-      });
-
-      if (!isCurrent()) {
-        emitTimeoutIfActive();
+      const quoteReads = (sizes ?? [intent.preset]).map(size =>
+        readQuote(projected.config, size, controller.signal).then(result => ({
+          size, result, wall: Date.now(), mono: getCommonMonoMs(),
+        })));
+      const [priceRes, reads] = await Promise.all([priceRead, Promise.all(quoteReads)]);
+      if (!isCurrent()) return emitTimeoutIfActive();
+      const checkedPrice = priceRes.ok && verifyTokenPriceResponse(priceRes.data, output, Math.floor(Date.now() / 1000));
+      const verifiedPrice = checkedPrice && checkedPrice.ok ? checkedPrice.price : null;
+      if (sizes) {
+        const rows = reads.map(({ size, result, wall }) => sizeRow(size, result.ok
+          ? verifyQuoteBatchResponse(result.data, projected.config, size, Math.floor(wall / 1000))
+          : undefined));
+        post({ type: 'sizes', generation, rows, price: verifiedPrice, cooldowns: wire.exportCooldowns() });
         return;
       }
+
+      const { result: quoteRes, wall: receivedWallMs, mono: receivedMonoMs } = reads[0]!;
 
       if (!quoteRes.ok) {
         armPort?.close();
@@ -318,8 +314,6 @@ if (isWorkerContext) {
         return;
       }
 
-      const receivedWallMs = Date.now();
-      const receivedMonoMs = getCommonMonoMs();
       const receivedAtSec = Math.floor(receivedWallMs / 1000);
 
       const batch = verifyQuoteBatchResponse(
@@ -488,6 +482,13 @@ if (isWorkerContext) {
       return;
     }
 
+    const ladder = SizesSchema.safeParse(event.data);
+    if (ladder.success) {
+      const { generation, intent, custom, cooldowns } = ladder.data;
+      if (cooldowns) wire.importCooldowns(cooldowns);
+      void runCompareGeneration(generation, intent, undefined, sizesFor(typeof custom === 'string' ? custom : undefined));
+      return;
+    }
     const startCmp = StartCompareSchema.safeParse(event.data);
     if (startCmp.success) {
       if (startCmp.data.cooldowns) {

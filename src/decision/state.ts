@@ -1486,9 +1486,10 @@ export function deriveCompareView(
   const symbol = state.snapshot.asset;
   const usdPrice = state.snapshot.price?.usdPrice ?? null;
 
-  const wrapDisplay = formatTokenDisplay(activeBuild.outputM, symbol);
-  const quoteDisplay = formatTokenDisplay(activeQuote.buyAmount, symbol);
-  const wrapUsdDisplay = usdPrice !== null ? formatUsdEquivalent(activeBuild.outputM, usdPrice) : null;
+  const decimals = state.intent.token?.decimals ?? 18;
+  const wrapDisplay = formatTokenDisplay(activeBuild.outputM, symbol, { decimals });
+  const quoteDisplay = formatTokenDisplay(activeQuote.buyAmount, symbol, { decimals });
+  const wrapUsdDisplay = usdPrice !== null ? formatUsdEquivalent(activeBuild.outputM, usdPrice, { decimals }) : null;
 
   if (joined.length === 2) {
     const otherQuote = state.snapshot.quotes[otherProvider]!;
@@ -1498,7 +1499,7 @@ export function deriveCompareView(
       otherProvider,
       selected: { buyAmount: activeQuote.buyAmount, minBuyAmount: activeBuild.outputM },
       other: { buyAmount: otherQuote.buyAmount, minBuyAmount: otherBuild.outputM },
-      symbol,
+      symbol, decimals,
     });
     const baselineLine =
       state.baselineProvider && state.baselineProvider !== activeProvider
@@ -1506,12 +1507,12 @@ export function deriveCompareView(
             activeBuild.outputM,
             state.snapshot.builds[state.baselineProvider]!.outputM,
             state.baselineProvider,
-            symbol,
+            symbol, decimals,
           )
         : null;
     const deltaWrapUsdDisplay =
       usdPrice !== null
-        ? formatUsdEquivalent(comparison.deltaWrap, usdPrice, { signed: true })
+        ? formatUsdEquivalent(comparison.deltaWrap, usdPrice, { signed: true, decimals })
         : null;
 
     return {
@@ -1633,7 +1634,7 @@ export function buildPublicSummaryCopyText(
       const q = snapshot.quotes[p]!;
       const b = snapshot.builds[p]!;
       lines.push(
-        `${name}: quote=${formatUnitsExact(q.buyAmount)} ${q.buySymbol} (${q.buyAmount.toString()} atomic) | wrap/min=${formatUnitsExact(b.outputM)} ${q.buySymbol} (${b.outputM.toString()} atomic) | expires=${formatUtcDateTime(q.expirySec)} | scope=${q.verificationScope}`,
+        `${name}: quote=${formatUnitsExact(q.buyAmount, intent.token?.decimals)} ${q.buySymbol} (${q.buyAmount.toString()} atomic) | wrap/min=${formatUnitsExact(b.outputM, intent.token?.decimals)} ${q.buySymbol} (${b.outputM.toString()} atomic) | expires=${formatUtcDateTime(q.expirySec)} | scope=${q.verificationScope}`,
       );
     } else {
       const eff = getEffectiveProviderStatus(snapshot, p);

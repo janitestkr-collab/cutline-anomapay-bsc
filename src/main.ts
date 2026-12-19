@@ -30,6 +30,7 @@ import {
   type CutlineState,
   type DerivedCompareView,
 } from './decision/state.ts';
+import { mountTradeControls } from './ui/trade.ts';
 import { formatTokenDisplay } from './decision/units.ts';
 import {
   DEFAULT_INTENT,
@@ -54,6 +55,7 @@ let tickIntervalId: number | null = null;
 
 let ledgerController: SplitLedgerController | null = null;
 let inspectorController: ProofInspectorController | null = null;
+let trade: ReturnType<typeof mountTradeControls> | undefined;
 let lastAnnouncement = '';
 
 interface HeroElements {
@@ -129,6 +131,7 @@ function terminateInspectorWorker(): void {
 }
 
 function terminateAllWorkers(): void {
+  trade?.close();
   terminateCompareWorkers();
   terminateInspectorWorker();
 }
@@ -174,6 +177,7 @@ function renderUI(options?: {
   const view = deriveCompareView(state, wallNowMs, monoNowMs);
 
   if (heroEls) {
+    trade?.sync(state.intent);
     // 1. Native radio groups
     for (const input of heroEls.presetInputs) {
       const val = Number(input.value);
@@ -224,7 +228,7 @@ function renderUI(options?: {
         state.phase !== 'loading' &&
         state.phase !== 'building_locally'
       ) {
-        const lastWrap = formatTokenDisplay(state.lastObserved.minBuyAmount, state.lastObserved.asset);
+        const lastWrap = formatTokenDisplay(state.lastObserved.minBuyAmount, state.lastObserved.asset, { decimals: state.intent.token?.decimals ?? 18 });
         heroEls.lastObservedEl.textContent = `Last observed (${providerName(state.lastObserved.selectedProvider)}): ${lastWrap}`;
         heroEls.lastObservedEl.hidden = false;
       } else {
@@ -341,6 +345,10 @@ function handleCompareNetworkMessage(
     return;
   }
 
+  if (msg.type === 'catalog') {
+    trade?.catalog(msg.assets);
+    return;
+  }
   if (msg.type === 'compare_read_ready') {
     if (compareNetworkWorker === workerInstance) {
       compareNetworkWorker.terminate();
@@ -790,6 +798,10 @@ function mountDom(): boolean {
     announcerEl,
   };
 
+  trade = mountTradeControls(() => state, runChangeIntent, () => runRefresh(), (cooldowns) => {
+    state = { ...state, cooldowns: { ...state.cooldowns, ...cooldowns } };
+  });
+
   wireNativeRadioGroup(presetInputs, (input) => {
     const preset = Number(input.value) as PresetUsdt;
     if (preset === state.intent.preset) return;
@@ -799,7 +811,7 @@ function mountDom(): boolean {
   wireNativeRadioGroup(assetInputs, (input) => {
     const asset = input.value as AssetId;
     if (asset === state.intent.asset) return;
-    runChangeIntent({ ...state.intent, asset });
+    runChangeIntent({ asset, preset: state.intent.preset, preferredProvider: state.intent.preferredProvider });
   });
 
   primaryCtaBtn.addEventListener('click', () => {
@@ -977,6 +989,7 @@ if (typeof window !== 'undefined' && typeof document !== 'undefined') {
       stopWatchdog();
       clearGenerationTimeout();
       terminateAllWorkers();
+      trade?.reset();
       ledgerController?.dispose();
       clearAnnouncer();
       state = resetStateForPageLifecycle(state, Date.now(), DEFAULT_INTENT);

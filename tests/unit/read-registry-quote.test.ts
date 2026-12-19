@@ -9,7 +9,7 @@ import {
   PINS,
   buildQuoteUrl,
   presetToSellAmount,
-  projectBscConfiguration,
+  projectBscConfiguration, projectCatalog,
   validateIntent,
   verifyQuoteBatchResponse,
 } from '../../src/read/registry.ts';
@@ -38,7 +38,45 @@ import {
   makeSyntheticQuoteResponse,
 } from '../fixtures/synthetic.ts';
 
+import { parseUsdt } from '../../src/decision/units.ts';
+import { compareFloors, sizesFor, sizeRow } from '../../src/decision/ladder.ts';
+
 installOfflineWasmOnlyFetch();
+
+it('custom amounts preserve the final atomic unit through quote verification', () => {
+  const size = '12.000000000000000001';
+  assert.equal(parseUsdt('1'), 10n ** 18n);
+  assert.equal(parseUsdt('100000'), 10n ** 23n);
+  for (const bad of ['0.99', '1e3', '100000.000000000000000001', '1.0000000000000000001']) {
+    assert.equal(parseUsdt(bad), null);
+  }
+  assert.equal(new URL(buildQuoteUrl('SPYB', size)).searchParams.get('sell_amount'), '12000000000000000001');
+  const cfg = projectBscConfiguration(makeSyntheticConfigAll(), 'SPYB');
+  assert.ok(cfg.ok);
+  const batch = verifyQuoteBatchResponse(makeSyntheticQuoteResponse({preset: size}), cfg.config, size, REF_RECEIVED_SEC);
+  assert.equal(sizeRow(size, batch).fynd?.amount, REF_FYND_MIN);
+});
+
+it('catalog preserves symbol, address, decimals and the shared provider set', () => {
+  const raw = makeSyntheticConfigAll();
+  const tokens = raw.configurations[1]!['tokens'] as unknown[];
+  tokens.push({symbol: '币X', name: 'Test', address: '0x' + '1'.repeat(40), decimals: 9, swapProviders: ['fynd']});
+  const assets = projectCatalog(raw);
+  const item = assets.find(t => t.symbol === '币X')!;
+  assert.deepEqual(item.providers, ['fynd']);
+  assert.equal(item.decimals, 9);
+  assert.ok(!assets.some(t => t.symbol === 'USDT'));
+  assert.ok(projectBscConfiguration(raw, item.symbol, item).ok);
+  assert.ok(!projectBscConfiguration(raw, item.symbol, {...item, decimals: 18}).ok);
+});
+
+it('size comparison deduplicates equivalent amounts and removes expired floors', () => {
+  assert.deepEqual(sizesFor('50.0'), [10, 50, 250]);
+  assert.deepEqual(sizesFor('50.1'), [10, 50, 250, '50.1']);
+  const row = {size: '50.1', fynd: {amount: 1000000000n, expiry: 15}, bebop: {amount: 1500000000n, expiry: 12}};
+  assert.equal(compareFloors(row, 10, 9, 4).lead, 'Bebop ≈$2.00');
+  assert.equal(compareFloors(row, 12, 9, 4).lead, '—');
+});
 
 describe('Intent, Config Projection & Dual-Provider Quote Verification (T01–T23)', () => {
   it('T01: Empty initial load defaults to 250 USDT -> SPYB, preferredProvider=fynd, with zero unverified numbers', () => {
@@ -65,7 +103,7 @@ describe('Intent, Config Projection & Dual-Provider Quote Verification (T01–T2
         assert.equal(url.origin, 'https://pay.v2.prod.heliax.app');
         assert.equal(url.pathname, '/swap/bsc/quote');
         assert.equal(url.searchParams.get('sell_token'), PINS.usdtAddress);
-        assert.equal(url.searchParams.get('buy_token'), ASSET_SPECS[asset].address);
+        assert.equal(url.searchParams.get('buy_token'), ASSET_SPECS[asset]!.address);
         assert.equal(url.searchParams.get('sell_amount'), presetToSellAmount(preset).toString());
         assert.equal(url.searchParams.get('taker_address'), PINS.genericCallForwarderAddress);
         count++;

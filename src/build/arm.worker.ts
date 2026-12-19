@@ -11,7 +11,7 @@ import { z } from '../read/zod-jitless.ts';
 import type { Hex } from 'viem';
 import { buildSampleSwapLocally, getOrInitTransferBuilder } from './route.ts';
 import {
-  PINS,
+  PINS, AmountSchema, SymbolSchema, presetToSellAmount, addressesMatch,
   type ProjectedBscConfig,
   type ProviderId,
   type VerifiedProviderQuote,
@@ -33,7 +33,7 @@ const StrictProjectedTokenSchema = z
   .object({
     symbol: z.string().min(1).max(32),
     name: z.string().min(1).max(128),
-    decimals: z.literal(18),
+    decimals: z.int().min(0).max(255),
     address: EvmAddressSchema,
     feeEnabled: z.boolean(),
     network: z.literal('bsc'),
@@ -49,7 +49,7 @@ const StrictProjectedTokenMetaSchema = z
 
 const StrictProjectedConfigSchema = z
   .object({
-    asset: z.enum(['SPYB', 'WBNB', 'NVDAB', 'AAPLB']),
+    asset: SymbolSchema,
     network: z.literal('bsc'),
     chainId: z.literal(56),
     caip2ChainId: z.literal('eip155:56'),
@@ -84,8 +84,8 @@ const StrictProjectedConfigSchema = z
 const StrictBebopQuoteSchema = z
   .object({
     provider: z.literal('bebop'),
-    asset: z.enum(['SPYB', 'WBNB', 'NVDAB', 'AAPLB']),
-    preset: z.union([z.literal(10), z.literal(50), z.literal(250)]),
+    asset: SymbolSchema,
+    preset: AmountSchema,
     network: z.literal('bsc'),
     quoteId: z.string().min(1).max(256),
     expirySec: z.number().int().positive(),
@@ -108,8 +108,8 @@ const StrictBebopQuoteSchema = z
 const StrictFyndQuoteSchema = z
   .object({
     provider: z.literal('fynd'),
-    asset: z.enum(['SPYB', 'WBNB', 'NVDAB', 'AAPLB']),
-    preset: z.union([z.literal(10), z.literal(50), z.literal(250)]),
+    asset: SymbolSchema,
+    preset: AmountSchema,
     network: z.literal('bsc'),
     quoteId: z.string().min(1).max(256),
     expirySec: z.number().int().positive(),
@@ -194,6 +194,12 @@ export function validateArmPortPayload(
         code: 'channel_asset_mismatch',
         detail: 'Quote asset disagrees with config asset.',
       };
+    }
+    if (data.config.tokenA.decimals !== 18 || data.config.tokenB.symbol !== data.config.asset ||
+        !addressesMatch(item.quote.buyToken, data.config.tokenB.address) ||
+        !addressesMatch(item.quote.sellToken, PINS.usdtAddress) ||
+        item.quote.sellAmount !== presetToSellAmount(item.quote.preset)) {
+      return { ok: false, code: 'channel_pair_mismatch', detail: 'Build pair or amount changed.' };
     }
     seenProviders.add(item.quote.provider);
   }

@@ -562,7 +562,7 @@ export function verifySwapParametersInvariants(params: {
   }
 
   const sellFormatted = formatUnitsExact(quote.sellAmount);
-  const outFormatted = formatUnitsExact(outputM);
+  const outFormatted = formatUnitsExact(outputM, config.tokenB.decimals);
   const buySymbol = config.tokenB.symbol;
   const providerName = quote.provider === 'bebop' ? 'Bebop' : 'Fynd';
 

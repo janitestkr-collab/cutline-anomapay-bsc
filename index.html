@@ -32,6 +32,10 @@
             <label class="radio-opt"><input type="radio" name="preset" value="10" class="sr-only" /><span>10</span></label>
             <label class="radio-opt"><input type="radio" name="preset" value="50" class="sr-only" /><span>50</span></label>
             <label class="radio-opt is-checked"><input type="radio" name="preset" value="250" class="sr-only" checked /><span>250</span></label>
+            <form id="custom-form">
+              <input id="custom-usdt" type="text" inputmode="decimal" placeholder="Custom" aria-label="Custom USDT amount" autocomplete="off" required />
+              <button type="submit" aria-label="Apply custom amount">Set</button>
+            </form>
             <span class="strip-unit" aria-hidden="true">USDT</span>
           </fieldset>
 
@@ -44,7 +48,27 @@
             <label class="radio-opt"><input type="radio" name="asset" value="NVDAB" class="sr-only" /><span>NVDAB</span></label>
             <label class="radio-opt"><input type="radio" name="asset" value="AAPLB" class="sr-only" /><span>AAPLB</span></label>
           </fieldset>
+          <button type="button" id="all-assets" aria-haspopup="dialog">All assets</button>
+          <button type="button" id="compare-sizes" aria-haspopup="dialog">Compare across sizes</button>
         </div>
+
+        <dialog class="trade-sheet" id="catalog" aria-labelledby="catalog-title">
+          <header><h2 id="catalog-title">Receive asset</h2><button type="button">Close</button></header>
+          <input type="search" id="asset-filter" placeholder="Find by symbol, name or address" aria-label="Search assets" autofocus />
+          <p id="catalog-count" role="status"></p>
+          <div id="asset-list"></div>
+        </dialog>
+        <dialog class="trade-sheet" id="ladder" aria-labelledby="ladder-title">
+          <header><h2 id="ladder-title">Compare across sizes</h2><button type="button">Close</button></header>
+          <p id="size-status" role="status"></p>
+          <table>
+            <thead><tr><th>USDT</th><th>Fynd</th><th>Bebop</th><th>Higher floor</th></tr></thead>
+            <tbody id="size-rows"></tbody>
+          </table>
+          <p>Both the USDT input and the wrap floor are public on BSC. USD differences use a recent reference price, before fees. A dash means no current comparison.</p>
+          <p>Choose a size to build its local preview. Set a custom amount to include it here.</p>
+          <button type="button" id="refresh-sizes">Refresh sizes</button>
+        </dialog>
 
         <div class="verdict-block">
           <div class="verdict-main">
